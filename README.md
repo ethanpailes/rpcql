@@ -28,7 +28,7 @@ Manipulating strings to generate queries can make for hard to follow application
 and can lead to SQL injection vulnerabilities. By providing a script phase, rql
 aims to simplify application code and make it easier to avoid security vulnerabilities.
 
-Many queries don't require any metaprogrammning at all, and queries like that don't
+Many queries don't require any metaprogramming at all, and queries like that don't
 need to do any scripting in rql. They can instead just directly return a relation
 expression to go straight to query evaluation.
 
@@ -68,7 +68,7 @@ The syntax for a literal record looks like:
 {field1: <value>, field2: <value>}
 ```
 
-records also support several syntactic forms for generating records in terms of
+Records also support several syntactic forms for generating records in terms of
 other records. You can rename record fields with
 
 ```
@@ -88,7 +88,7 @@ fields in `old_rec`. Any other fields in `old_rec` will be gone. You can also
 remove fields from a record by subtracting them
 
 ```
-old_rec {-field_to_remove1, -field_to_remove2)
+old_rec {-field_to_remove1, -field_to_remove2}
 ```
 
 and you can add new fields by adding them with
@@ -118,7 +118,7 @@ The filter operation is equivalent to `WHERE` in SQL.
 ### Map
 
 ```
-rel.map(\r -> {foo: r.field1, bar: foo.field2})
+rel.map(\r -> {foo: r.field1, bar: r.field2})
 ```
 
 The map operation is the equivalent of `SELECT` in SQL.
