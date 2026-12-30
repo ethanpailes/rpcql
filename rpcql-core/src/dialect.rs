@@ -1,5 +1,5 @@
 use crate::catalog::Catalog;
-use crate::ir::RelGraph;
+use crate::ir::{ParamValue, RelGraph};
 use crate::ops::{BinOp, Literal, UnOp};
 use crate::types::{ScalarType, Type};
 use std::cmp::Ordering;
@@ -22,10 +22,34 @@ impl fmt::Display for DialectError {
 
 impl std::error::Error for DialectError {}
 
+/// Runtime shape of a bound parameter passed into `Dialect::lower_to_sql`
+/// (allows dialects without native array params, such as SQLite, to expand `in` lists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamShape {
+    Scalar,
+    List(usize),
+}
+
+impl ParamShape {
+    pub fn from_value<S>(val: &ParamValue<S>) -> Self {
+        match val {
+            ParamValue::Scalar(_) | ParamValue::Unknown => ParamShape::Scalar,
+            ParamValue::List(items) => ParamShape::List(items.len()),
+        }
+    }
+}
+
+/// Maps a positional SQL placeholder in `SqlQuery` back to `Vec<ParamValue<S>>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamBinding {
+    Whole(usize),
+    ListElem { param: usize, index: usize },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlQuery {
     pub sql: String,
-    pub param_count: usize,
+    pub param_bindings: Vec<ParamBinding>,
 }
 
 /// Compile-time, pure database dialect contract (no live DB connection required).
@@ -83,7 +107,11 @@ pub trait Dialect {
     fn load_schema_ddl(&self, ddl: &str) -> Result<Catalog, DialectError>;
 
     /// Lower a callback-free `RelGraph` into parameterized SQL for this dialect.
-    fn lower_to_sql(&self, graph: &RelGraph) -> Result<SqlQuery, DialectError>;
+    fn lower_to_sql(
+        &self,
+        graph: &RelGraph,
+        param_shapes: &[ParamShape],
+    ) -> Result<SqlQuery, DialectError>;
 }
 
 /// Script-phase execution contract supplying host scalar values and operations.
@@ -170,7 +198,11 @@ impl Dialect for MockDialect {
         ))
     }
 
-    fn lower_to_sql(&self, _graph: &RelGraph) -> Result<SqlQuery, DialectError> {
+    fn lower_to_sql(
+        &self,
+        _graph: &RelGraph,
+        _param_shapes: &[ParamShape],
+    ) -> Result<SqlQuery, DialectError> {
         Err(DialectError(
             "MockDialect does not support SQL lowering".to_string(),
         ))

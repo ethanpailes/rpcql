@@ -1,0 +1,15 @@
+[package]
+name = "rpcql-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rpcqlc"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rpcql-compiler = { path = "../rpcql-compiler" }
+rpcql-core = { path = "../rpcql-core" }
+rpcql-sqlite = { path = "../rpcql-sqlite" }
+serde_json.workspace = true

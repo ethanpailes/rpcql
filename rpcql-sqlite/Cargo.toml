@@ -1,0 +1,12 @@
+[package]
+name = "rpcql-sqlite"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rpcql-core = { path = "../rpcql-core" }
+rpcql-interp = { path = "../rpcql-interp" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+rpcql-compiler = { path = "../rpcql-compiler" }

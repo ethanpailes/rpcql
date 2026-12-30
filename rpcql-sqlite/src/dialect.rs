@@ -1,0 +1,170 @@
+use crate::sql;
+use rpcql_core::{
+    Catalog, Dialect, DialectError, FnSig, ParamShape, RelGraph, ScalarType, SqlQuery, TableSchema,
+    Type,
+};
+use std::collections::BTreeMap;
+
+/// SQLite compile-time dialect (`bool`, `int`, `real`, `text`, `blob`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SqliteDialect;
+
+impl Dialect for SqliteDialect {
+    fn name(&self) -> &str {
+        "sqlite"
+    }
+
+    fn is_scalar(&self, name: &str) -> bool {
+        matches!(name, "bool" | "int" | "real" | "text" | "blob")
+    }
+
+    fn is_numeric(&self, ty: &ScalarType) -> bool {
+        matches!(ty.as_str(), "int" | "real")
+    }
+
+    fn is_orderable(&self, ty: &ScalarType) -> bool {
+        self.is_scalar(ty.as_str())
+    }
+
+    fn is_equatable(&self, ty: &ScalarType) -> bool {
+        self.is_scalar(ty.as_str())
+    }
+
+    fn float_literal_type(&self) -> ScalarType {
+        ScalarType::new("real")
+    }
+
+    fn string_literal_type(&self) -> ScalarType {
+        ScalarType::new("text")
+    }
+
+    fn avg_return_type(&self, ty: &ScalarType) -> Option<ScalarType> {
+        if self.is_numeric(ty) {
+            Some(ScalarType::new("real"))
+        } else {
+            None
+        }
+    }
+
+    fn scalar_fn_sig(&self, name: &str) -> Option<FnSig> {
+        let text = Type::scalar("text");
+        let int = Type::int();
+        let real = Type::scalar("real");
+        let bool_t = Type::bool();
+        match name {
+            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "hex" => Some(FnSig {
+                params: vec![text.clone()],
+                ret: text,
+            }),
+            "length" | "unicode" => Some(FnSig {
+                params: vec![text],
+                ret: int,
+            }),
+            "instr" => Some(FnSig {
+                params: vec![text.clone(), text],
+                ret: int,
+            }),
+            "like" | "glob" => Some(FnSig {
+                params: vec![text.clone(), text],
+                ret: bool_t,
+            }),
+            "replace" => Some(FnSig {
+                params: vec![text.clone(), text.clone(), text.clone()],
+                ret: text,
+            }),
+            "substr" => Some(FnSig {
+                params: vec![text.clone(), int.clone(), int],
+                ret: text,
+            }),
+            "abs" => Some(FnSig {
+                params: vec![int.clone()],
+                ret: int,
+            }),
+            "round" => Some(FnSig {
+                params: vec![real.clone()],
+                ret: real,
+            }),
+            _ => None,
+        }
+    }
+
+    fn load_schema_ddl(&self, ddl: &str) -> Result<Catalog, DialectError> {
+        let conn = rusqlite::Connection::open_in_memory()
+            .map_err(|e| DialectError(format!("failed to open in-memory sqlite: {e}")))?;
+        conn.execute_batch(ddl)
+            .map_err(|e| DialectError(format!("failed to execute sqlite DDL: {e}")))?;
+
+        let mut catalog = Catalog::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .map_err(|e| DialectError(e.to_string()))?;
+        let table_names: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| DialectError(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DialectError(e.to_string()))?;
+
+        for table_name in table_names {
+            let pragma = format!("PRAGMA table_info({})", sql::quote_ident(&table_name));
+            let mut p_stmt = conn
+                .prepare(&pragma)
+                .map_err(|e| DialectError(e.to_string()))?;
+            let mut columns = BTreeMap::new();
+            let rows = p_stmt
+                .query_map([], |row| {
+                    let col_name: String = row.get(1)?;
+                    let col_type: String = row.get(2)?;
+                    let notnull: i64 = row.get(3)?;
+                    let pk: i64 = row.get(5)?;
+                    Ok((col_name, col_type, notnull, pk))
+                })
+                .map_err(|e| DialectError(e.to_string()))?;
+            for row in rows {
+                let (col_name, col_type, notnull, pk) =
+                    row.map_err(|e| DialectError(e.to_string()))?;
+                let base_ty = map_sqlite_declared_type(&col_type);
+                // SQLite reports `notnull = 0` on `INTEGER PRIMARY KEY` (rowid alias); treat PKs as non-null.
+                let is_non_null = notnull != 0 || pk > 0;
+                let ty = if is_non_null {
+                    base_ty
+                } else {
+                    Type::maybe(base_ty)
+                };
+                columns.insert(col_name, ty);
+            }
+            catalog.add_table(TableSchema::new(table_name, columns));
+        }
+        Ok(catalog)
+    }
+
+    fn lower_to_sql(
+        &self,
+        graph: &RelGraph,
+        param_shapes: &[ParamShape],
+    ) -> Result<SqlQuery, DialectError> {
+        sql::lower(graph, param_shapes)
+    }
+}
+
+/// Maps a SQLite declared column type string (using SQLite affinity rules) to an rpcql scalar type.
+fn map_sqlite_declared_type(decl: &str) -> Type {
+    let upper = decl.trim().to_ascii_uppercase();
+    if upper.contains("BOOL") {
+        Type::bool()
+    } else if upper.contains("INT") {
+        Type::int()
+    } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
+        Type::scalar("text")
+    } else if upper.contains("BLOB") {
+        Type::scalar("blob")
+    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        Type::scalar("real")
+    } else if upper.is_empty() {
+        Type::scalar("text")
+    } else {
+        // Fallback numeric affinity maps to `real`.
+        Type::scalar("real")
+    }
+}

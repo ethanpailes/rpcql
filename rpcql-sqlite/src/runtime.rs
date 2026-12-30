@@ -1,0 +1,313 @@
+use crate::dialect::SqliteDialect;
+use rpcql_core::{
+    BinOp, CompiledModule, Dialect, DialectError, HostRuntime, Literal, ParamBinding, ParamShape,
+    ParamValue, SqlQuery, Type, UnOp,
+};
+use rpcql_interp::{Budgets, Interpreter, RuntimeError, Value};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqliteScalar {
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl From<&SqliteScalar> for rusqlite::types::Value {
+    fn from(s: &SqliteScalar) -> Self {
+        match s {
+            SqliteScalar::Bool(b) => rusqlite::types::Value::Integer(if *b { 1 } else { 0 }),
+            SqliteScalar::Int(i) => rusqlite::types::Value::Integer(*i),
+            SqliteScalar::Real(f) => rusqlite::types::Value::Real(*f),
+            SqliteScalar::Text(t) => rusqlite::types::Value::Text(t.clone()),
+            SqliteScalar::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
+        }
+    }
+}
+
+/// `HostRuntime` implementation for SQLite scalar types.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SqliteRuntime;
+
+impl HostRuntime for SqliteRuntime {
+    type Scalar = SqliteScalar;
+
+    fn from_literal(&self, lit: &Literal) -> Result<Self::Scalar, String> {
+        match lit {
+            Literal::Bool(b) => Ok(SqliteScalar::Bool(*b)),
+            Literal::Int(i) => Ok(SqliteScalar::Int(*i)),
+            Literal::Float(f) => Ok(SqliteScalar::Real(*f)),
+            Literal::String(s) => Ok(SqliteScalar::Text(s.clone())),
+            Literal::Unknown | Literal::Unit => Err("not a scalar literal".to_string()),
+        }
+    }
+
+    fn as_bool(&self, val: &Self::Scalar) -> Option<bool> {
+        match val {
+            SqliteScalar::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_int(&self, val: &Self::Scalar) -> Option<i64> {
+        match val {
+            SqliteScalar::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn eval_unop(&self, op: UnOp, val: &Self::Scalar) -> Result<Self::Scalar, String> {
+        match (op, val) {
+            (UnOp::Neg, SqliteScalar::Int(i)) => i
+                .checked_neg()
+                .map(SqliteScalar::Int)
+                .ok_or_else(|| "integer overflow".to_string()),
+            (UnOp::Neg, SqliteScalar::Real(f)) => Ok(SqliteScalar::Real(-f)),
+            _ => Err(format!("unsupported unary op {op} on {val:?}")),
+        }
+    }
+
+    fn eval_binop(
+        &self,
+        op: BinOp,
+        left: &Self::Scalar,
+        right: &Self::Scalar,
+    ) -> Result<Self::Scalar, String> {
+        match (left, right) {
+            (SqliteScalar::Int(a), SqliteScalar::Int(b)) => {
+                let r = match op {
+                    BinOp::Add => a.checked_add(*b).ok_or("integer overflow")?,
+                    BinOp::Sub => a.checked_sub(*b).ok_or("integer overflow")?,
+                    BinOp::Mul => a.checked_mul(*b).ok_or("integer overflow")?,
+                    BinOp::Div => {
+                        if *b == 0 {
+                            return Err("division by zero".to_string());
+                        }
+                        a.checked_div(*b).ok_or("integer overflow")?
+                    }
+                    BinOp::Mod => {
+                        if *b == 0 {
+                            return Err("division by zero".to_string());
+                        }
+                        a.checked_rem(*b).ok_or("integer overflow")?
+                    }
+                    _ => return Err(format!("unsupported int op {op}")),
+                };
+                Ok(SqliteScalar::Int(r))
+            }
+            (SqliteScalar::Real(a), SqliteScalar::Real(b)) => {
+                let r = match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => {
+                        if *b == 0.0 {
+                            return Err("division by zero".to_string());
+                        }
+                        a / b
+                    }
+                    BinOp::Mod => {
+                        if *b == 0.0 {
+                            return Err("division by zero".to_string());
+                        }
+                        a % b
+                    }
+                    _ => return Err(format!("unsupported real op {op}")),
+                };
+                Ok(SqliteScalar::Real(r))
+            }
+            _ => Err(format!("unsupported binop {op} on {left:?} and {right:?}")),
+        }
+    }
+
+    fn cmp_scalar(&self, left: &Self::Scalar, right: &Self::Scalar) -> Result<Ordering, String> {
+        match (left, right) {
+            (SqliteScalar::Bool(a), SqliteScalar::Bool(b)) => Ok(a.cmp(b)),
+            (SqliteScalar::Int(a), SqliteScalar::Int(b)) => Ok(a.cmp(b)),
+            (SqliteScalar::Real(a), SqliteScalar::Real(b)) => a
+                .partial_cmp(b)
+                .ok_or_else(|| "cannot compare NaN".to_string()),
+            (SqliteScalar::Text(a), SqliteScalar::Text(b)) => Ok(a.cmp(b)),
+            (SqliteScalar::Blob(a), SqliteScalar::Blob(b)) => Ok(a.cmp(b)),
+            _ => Err(format!("cannot compare {left:?} and {right:?}")),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum SqliteError {
+    Runtime(RuntimeError),
+    Dialect(DialectError),
+    Sqlite(rusqlite::Error),
+    Decode(String),
+}
+
+impl fmt::Display for SqliteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Runtime(e) => write!(f, "script error: {e}"),
+            Self::Dialect(e) => write!(f, "sql lowering error: {e}"),
+            Self::Sqlite(e) => write!(f, "sqlite error: {e}"),
+            Self::Decode(msg) => write!(f, "row decode error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SqliteError {}
+
+impl From<RuntimeError> for SqliteError {
+    fn from(e: RuntimeError) -> Self {
+        Self::Runtime(e)
+    }
+}
+
+impl From<DialectError> for SqliteError {
+    fn from(e: DialectError) -> Self {
+        Self::Dialect(e)
+    }
+}
+
+impl From<rusqlite::Error> for SqliteError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+pub type SqliteRow = BTreeMap<String, Value<SqliteScalar>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryExecution {
+    pub sql: String,
+    pub rows: Vec<SqliteRow>,
+}
+
+/// Executes compiled `rpcql` queries against a `rusqlite::Connection`.
+pub struct SqliteRunner<'a> {
+    conn: &'a rusqlite::Connection,
+    budgets: Budgets,
+}
+
+impl<'a> SqliteRunner<'a> {
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self {
+            conn,
+            budgets: Budgets::default(),
+        }
+    }
+
+    pub fn with_budgets(mut self, budgets: Budgets) -> Self {
+        self.budgets = budgets;
+        self
+    }
+
+    pub fn execute(
+        &self,
+        module: &CompiledModule,
+        query: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<Vec<SqliteRow>, SqliteError> {
+        Ok(self.execute_with_sql(module, query, args)?.rows)
+    }
+
+    pub fn execute_with_sql(
+        &self,
+        module: &CompiledModule,
+        query: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<QueryExecution, SqliteError> {
+        let interp = Interpreter::new(module, &SqliteRuntime).with_budgets(self.budgets);
+        let eval_out = interp.eval_query(query, args)?;
+        let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+        let SqlQuery {
+            sql,
+            param_bindings,
+        } = SqliteDialect.lower_to_sql(&eval_out.graph, &shapes)?;
+
+        let mut bound_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(param_bindings.len());
+        for binding in param_bindings {
+            let sv = match binding {
+                ParamBinding::Whole(idx) => match &eval_out.params[idx] {
+                    ParamValue::Scalar(s) => rusqlite::types::Value::from(s),
+                    ParamValue::Unknown => rusqlite::types::Value::Null,
+                    ParamValue::List(_) => {
+                        return Err(SqliteError::Dialect(DialectError(
+                            "unexpected whole list param in SQLite".to_string(),
+                        )));
+                    }
+                },
+                ParamBinding::ListElem { param, index } => match &eval_out.params[param] {
+                    ParamValue::List(items) => match &items[index] {
+                        Some(s) => rusqlite::types::Value::from(s),
+                        None => rusqlite::types::Value::Null,
+                    },
+                    _ => {
+                        return Err(SqliteError::Dialect(DialectError(
+                            "expected list param for ListElem binding".to_string(),
+                        )));
+                    }
+                },
+            };
+            bound_vals.push(sv);
+        }
+
+        let col_specs: Vec<(String, Type)> = match &eval_out.return_type {
+            Type::Rel(inner) => match inner.as_ref() {
+                Type::Record(r) => r.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mapped = stmt.query_map(rusqlite::params_from_iter(bound_vals.iter()), |row| {
+            let mut out = Vec::with_capacity(col_specs.len());
+            for (i, (_, ty)) in col_specs.iter().enumerate() {
+                let raw: rusqlite::types::Value = row.get(i)?;
+                out.push((raw, ty.clone()));
+            }
+            Ok(out)
+        })?;
+
+        let mut rows = Vec::new();
+        for item in mapped {
+            let raw_cols = item?;
+            let mut rec = BTreeMap::new();
+            for ((name, _), (raw, ty)) in col_specs.iter().zip(raw_cols.into_iter()) {
+                let val = decode_value(raw, &ty)?;
+                rec.insert(name.clone(), val);
+            }
+            rows.push(rec);
+        }
+
+        Ok(QueryExecution { sql, rows })
+    }
+}
+
+fn decode_value(raw: rusqlite::types::Value, expected: &Type) -> Result<Value<SqliteScalar>, SqliteError> {
+    if matches!(raw, rusqlite::types::Value::Null) {
+        return Ok(Value::Unknown);
+    }
+    let base = expected.unwrap_maybe();
+    let scalar = match (base, raw) {
+        (Type::Scalar(s), rusqlite::types::Value::Integer(i)) if s.as_str() == "bool" => {
+            SqliteScalar::Bool(i != 0)
+        }
+        (Type::Scalar(s), rusqlite::types::Value::Integer(i)) if s.as_str() == "int" => SqliteScalar::Int(i),
+        (Type::Scalar(s), rusqlite::types::Value::Integer(i)) if s.as_str() == "real" => {
+            SqliteScalar::Real(i as f64)
+        }
+        (Type::Scalar(s), rusqlite::types::Value::Real(f)) if s.as_str() == "real" => SqliteScalar::Real(f),
+        (Type::Scalar(s), rusqlite::types::Value::Text(t)) if s.as_str() == "text" => SqliteScalar::Text(t),
+        (Type::Scalar(s), rusqlite::types::Value::Blob(b)) if s.as_str() == "blob" => SqliteScalar::Blob(b),
+        (_, other) => {
+            return Err(SqliteError::Decode(format!(
+                "cannot decode sqlite value {other:?} as `{expected}`"
+            )));
+        }
+    };
+    Ok(Value::Scalar(scalar))
+}

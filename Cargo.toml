@@ -4,11 +4,15 @@ members = [
     "rpcql-core",
     "rpcql-compiler",
     "rpcql-interp",
+    "rpcql-sqlite",
+    "rpcql-cli",
 ]
 default-members = [
     "rpcql-core",
     "rpcql-compiler",
     "rpcql-interp",
+    "rpcql-sqlite",
+    "rpcql-cli",
 ]
 exclude = [
     "fuzz",
