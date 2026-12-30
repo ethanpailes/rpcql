@@ -20,8 +20,12 @@ rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type c
 A relation callback `\p -> qexpr` constructs a fragment of a query expression. When `qexpr` references a variable or field path bound in an enclosing **script** scope (for example, `v` or `opts.min_age`):
 
 - **Capture by value (snapshotting)**: The captured expression is evaluated **immediately** when the callback expression is evaluated in the script phase, and its value is attached to the query expression as a **bound query parameter** (never interpolated as text). Subsequent reassignment of a `var` binding in the script phase does **not** affect previously constructed relation expressions.
-- **Capturable types**: Values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`), as well as `List<S>` and `List<Maybe<S>>` (used solely as the right-hand side of `in` inside `qexpr`), may be captured across the stage boundary. (Capturing a field `opts.min_age` or `opts.ids` of a script `struct` is valid as long as the field's type is capturable; the field value itself is captured, not the whole `struct`.)
-- **No script functions in queries**: Calling a user-defined script `fn` (or a script lambda) inside `qexpr` is a compile-time error. Only built-in operators, built-in scalar functions available in both phases (`is_unknown`), built-in aggregate functions (in aggregate contexts), and host-engine scalar functions may appear in `qexpr`. To reuse query predicates or transformations, write a script `fn` that accepts/returns a `rel R` or returns a relation callback `\R -> T`.
+- **Capturable types**: Values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`), `List<S>` and `List<Maybe<S>>` (used solely as the right-hand side of `in` inside `qexpr`), and query callbacks `\T -> U` (used solely as the callee of a call `cb(...)` inside `qexpr`) may be captured across the stage boundary. (Capturing a field `opts.min_age` or `opts.ids` of a script `struct` is valid as long as the field's type is capturable; the field value itself is captured, not the whole `struct`.)
+- **No script functions in queries; callback inlining**: Calling a user-defined script `fn` (or a script lambda) inside `qexpr` is a compile-time error. Only built-in operators, built-in scalar functions available in both phases (`is_unknown`), built-in aggregate functions (in aggregate contexts), host-engine scalar functions, and captured `\T -> U` query callbacks may appear in `qexpr`.
+  - When a captured callback `cb: \T -> U` is invoked as `cb(arg)` inside `qexpr` (with `cb(a, b)` passing `(a, b)` and `cb()` passing `()`), it is eliminated during the **script phase** via capture-avoiding AST substitution (inlining/beta-reduction), preserving any bound parameters `cb` itself already captured. No callbacks remain when the relation expression is lowered to SQL or relational algebra.
+  - Because a callback can only capture already-constructed callback values from enclosing scopes, callbacks cannot call themselves recursively and substitution always terminates.
+  - Substitution has **inlining (call-by-name)** semantics: if `cb` references its parameter more than once, an argument containing a non-deterministic host function (e.g. `random()`) may be evaluated multiple times.
+  - To reuse query predicates or transformations, write a script `fn` that accepts/returns a `rel R` or returns a relation callback `\R -> T` (for instance, building a dynamic `OR` predicate across a `for` loop).
 
 ### 1.2 Value Semantics
 
@@ -33,11 +37,11 @@ All script values (scalars, `Maybe<T>`, tuples, `struct`s, `enum`s, `List<T>`, a
 ### 1.3 Purity, Termination, and Runtime Errors
 
 - **Purity**: The script phase has no side effects (no I/O, no network calls, no database access, no global mutable state).
-- **Termination**: Because scripts support `while` loops and recursive `fn`s, termination is not guaranteed statically. Embedders should enforce an execution-step / recursion-depth budget and abort the script phase with a runtime error if exceeded.
+- **Termination & size budgets**: Because scripts support `while` loops, recursive `fn`s, and callback inlining (which can duplicate ASTs if a callback uses its parameter multiple times), termination and query size are not guaranteed statically. Embedders should enforce execution-step, recursion-depth, and query-AST-node budgets and abort the script phase with a runtime error if exceeded.
 - **Script-phase runtime errors** abort query execution before touching the database. Standard causes include:
   - Negative argument to `limit(n)` or `offset(n)`.
   - Division or remainder by zero in script arithmetic (or integer overflow, per host scalar rules).
-  - Step/recursion budget exhaustion.
+  - Step, recursion, or query-AST-node budget exhaustion.
 - **Query-phase runtime errors** (e.g. database division by zero, overflow, serialization failure, or query timeout) are reported by the host database engine.
 
 ---
@@ -418,7 +422,7 @@ q.group_by((:k1, :k2, ...), \r -> proj)
   - At the **group level** (outside any aggregate function call):
     - `r.k` is valid only if $k \in K$, and has type `R[k]`. Referencing `r.f` for $f \notin K$ directly is a compile-time error.
     - Calling an aggregate function `agg(e)` is valid; its argument `e` is checked at the **row level**.
-    - Operators, literals, `if`/`else`, record literals/updates, captured script variables, and host scalar functions remain valid and combine group-level values.
+    - Operators, literals, `if`/`else`, record literals/updates, captured script variables, host scalar functions, and captured `\T -> U` callbacks (when passed only group-level arguments) remain valid and combine group-level values.
   - At the **row level** (inside an aggregate function argument):
     - `r.f` is valid for **any** field $f \in \mathrm{dom}(R)$, with type `R[f]`.
     - Calling another aggregate function (nested aggregation, e.g. `sum(max(r.x))`) is a compile-time error.

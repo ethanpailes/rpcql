@@ -482,7 +482,7 @@ q_primary_expr = literal
 q_call         = IDENT "(" ( qexpr ( "," qexpr )* ","? )? ")" ;
 ```
 
-`q_call` invokes a built-in query-available scalar function (such as `is_unknown`), a built-in aggregate function (only valid in an aggregate context inside `group_by` or `aggregate`), or a host-engine scalar function. Script `fn` calls are not permitted inside `qexpr`.
+`q_call` invokes a built-in query-available scalar function (such as `is_unknown`), a built-in aggregate function (only valid in an aggregate context inside `group_by` or `aggregate`), a host-engine scalar function, or a captured `\T -> U` query callback bound in an enclosing script scope (where `cb(a, b)` passes the tuple `(a, b)` and `cb()` passes `()`). User-defined script `fn` calls are not permitted inside `qexpr`.
 
 ### 7.6 Record Literals and Record Updates
 
