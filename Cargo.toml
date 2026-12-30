@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "rpcql",
     "rpcql-core",
     "rpcql-compiler",
     "rpcql-interp",
@@ -10,6 +11,7 @@ members = [
     "rpcql-gen",
 ]
 default-members = [
+    "rpcql",
     "rpcql-core",
     "rpcql-compiler",
     "rpcql-interp",

@@ -1,0 +1,14 @@
+[package]
+name = "rpcql"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rpcql"
+path = "src/main.rs"
+
+# Thin project orchestrator: shells out to `rpcqlc` and `rpcql-gen` with zero `rpcql-*` deps.
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+toml = "0.8"

@@ -1,0 +1,261 @@
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_FILE_NAME: &str = "rpcql.toml";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dialect {
+    Postgres,
+    Sqlite,
+}
+
+impl Dialect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    Rust,
+}
+
+impl Lang {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+        }
+    }
+
+    pub fn file_extension(self) -> &'static str {
+        match self {
+            Self::Rust => "rs",
+        }
+    }
+
+    pub fn default_out_dir(self) -> &'static str {
+        match self {
+            Self::Rust => "src/rpcql",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub dialect: Dialect,
+    #[serde(default = "default_schema")]
+    pub schema: PathBuf,
+    #[serde(default = "default_queries")]
+    pub queries: PathBuf,
+    #[serde(default)]
+    pub postgres: PostgresConfig,
+    #[serde(default)]
+    pub codegen: CodegenConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostgresConfig {
+    pub sql_out: PathBuf,
+    pub versioned: bool,
+}
+
+impl Default for PostgresConfig {
+    fn default() -> Self {
+        Self {
+            sql_out: PathBuf::from("rpcql/sql"),
+            versioned: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodegenConfig {
+    pub lang: Lang,
+    pub driver: Option<String>,
+    pub out: Option<PathBuf>,
+    pub rust: RustCodegenConfig,
+}
+
+impl Default for CodegenConfig {
+    fn default() -> Self {
+        Self {
+            lang: Lang::Rust,
+            driver: None,
+            out: None,
+            rust: RustCodegenConfig::default(),
+        }
+    }
+}
+
+impl CodegenConfig {
+    pub fn out_dir(&self) -> PathBuf {
+        self.out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(self.lang.default_out_dir()))
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RustCodegenConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    pub postgres: RustDialectConfig,
+    pub sqlite: RustDialectConfig,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RustDialectConfig {
+    pub types: BTreeMap<String, String>,
+}
+
+/// Wire format passed to `rpcql-gen --config <tmp>`.
+#[derive(Serialize)]
+struct GenToolConfig<'a> {
+    rust: &'a RustCodegenConfig,
+}
+
+impl ProjectConfig {
+    pub fn render_gen_config(&self) -> Result<String, String> {
+        let cfg = GenToolConfig {
+            rust: &self.codegen.rust,
+        };
+        toml::to_string(&cfg)
+            .map_err(|e| format!("failed to serialize codegen config: {e}"))
+    }
+}
+
+fn default_schema() -> PathBuf {
+    PathBuf::from("schema.sql")
+}
+
+fn default_queries() -> PathBuf {
+    PathBuf::from("rpcql/queries")
+}
+
+pub struct LoadedProject {
+    pub root: PathBuf,
+    pub config: ProjectConfig,
+}
+
+impl LoadedProject {
+    pub fn resolve(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        }
+    }
+}
+
+pub fn load_project(explicit_config: Option<&Path>) -> Result<LoadedProject, String> {
+    let config_path = match explicit_config {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(format!("config file `{}` not found", p.display()));
+            }
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| format!("failed to determine current directory: {e}"))?
+                    .join(p)
+            }
+        }
+        None => discover_config()?,
+    };
+
+    let raw = fs::read_to_string(&config_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", config_path.display()))?;
+    let config: ProjectConfig = toml::from_str(&raw)
+        .map_err(|e| format!("failed to parse `{}`: {e}", config_path.display()))?;
+
+    let root = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    Ok(LoadedProject { root, config })
+}
+
+fn discover_config() -> Result<PathBuf, String> {
+    let start = std::env::current_dir()
+        .map_err(|e| format!("failed to determine current directory: {e}"))?;
+    for dir in start.ancestors() {
+        let candidate = dir.join(CONFIG_FILE_NAME);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "could not find `{CONFIG_FILE_NAME}` in `{}` or any parent directory (run `rpcql init` to create one)",
+        start.display()
+    ))
+}
+
+pub fn render_init_template(
+    dialect: Dialect,
+    lang: Lang,
+    schema: &str,
+    driver: Option<&str>,
+) -> String {
+    let schema_lit = toml::Value::String(schema.to_string()).to_string();
+    let driver_line = match driver {
+        Some(d) => format!("driver = {}", toml::Value::String(d.to_string())),
+        None => match (lang, dialect) {
+            (Lang::Rust, Dialect::Postgres) => {
+                "# driver = \"tokio-postgres\" # options: tokio-postgres, postgres, sqlx".to_string()
+            }
+            (Lang::Rust, Dialect::Sqlite) => "# driver = \"rusqlite\"".to_string(),
+        },
+    };
+    let postgres_section = match dialect {
+        Dialect::Postgres => "\
+[postgres]
+sql_out = \"rpcql/sql\"
+versioned = true
+
+",
+        Dialect::Sqlite => "",
+    };
+
+    let example_type = match dialect {
+        Dialect::Postgres => "uuid = \"uuid::Uuid\"",
+        Dialect::Sqlite => "blob = \"bytes::Bytes\"",
+    };
+
+    format!(
+        "\
+dialect = \"{dialect}\"
+schema = {schema_lit}
+queries = \"rpcql/queries\"
+
+{postgres_section}[codegen]
+lang = \"{lang}\"
+{driver_line}
+# out = \"{default_out}\"
+
+# Optional Rust-specific settings (forwarded to rpcql-gen):
+# [codegen.rust]
+# client_name = \"MyClient\"
+# [codegen.rust.{dialect}.types]
+# {example_type}
+",
+        dialect = dialect.as_str(),
+        lang = lang.as_str(),
+        default_out = lang.default_out_dir(),
+    )
+}
