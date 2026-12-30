@@ -11,7 +11,7 @@ rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type c
 1. **Static Checking (Compile Time)**
    The compiler parses the module, resolves `import` declarations against the host database catalog, checks all types, staging boundaries, and aggregate contexts, and rejects ill-typed programs before executing any code.
 2. **Script Phase**
-   The caller invokes a `query` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (an abstract query plan/IR). No database tables are read or mutated during this phase. Every top-level `query` must return an **explicitly projected** column list (e.g. constructed via a record literal in `map`, `group_by`, `aggregate`, or a projecting `join`, optionally followed by `filter`, `sort`, `limit`, `offset`, `distinct`, set operations, or record updates on an already-explicit relation); unprojected table scans (`SELECT *`) are permitted only in intermediate expressions and helper `fn`s, not as top-level `query` results.
+   The caller invokes a `query` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (an abstract query plan/IR). No database tables are read or mutated during this phase. Every top-level `query` must return an **explicitly projected** column list (see §2.3); unprojected table scans (`SELECT *`) are permitted only in intermediate expressions and helper `fn`s, not as top-level `query` results.
 3. **Query Phase**
    The host engine compiles (e.g. lowers to SQL) and executes the returned relation expression against the live database, returning the resulting multiset of records.
 
@@ -82,8 +82,9 @@ Database tables are **not** implicitly in scope; they must be imported via:
 ### 2.3 Entry Points (`query`)
 
 A module may declare zero or more `query` items. A `query` obeys the same typing and scoping rules as a `fn`, except:
-- Its parameter types must be serializable/accepted by the embedding RPC host (scalars, `Maybe<T>`, `List<T>`, tuples, `struct`s, and `enum`s composed thereof — not `rel`, `fn`, or `\`).
-- Its return type annotation is optional (inferred from the body when omitted) and must resolve to `rel R` for some concrete record type `R` (no unresolved generic type parameters in the return type when invoked). If any field type remains ambiguous (e.g. an unconstrained `unknown`), it is a compile-time error. Because every `query` entry point's signature is fully resolved statically, compilers can export the resolved interface (parameter types, referenced `struct`s/`enum`s, and return record types) for downstream code generators.
+- Its parameter types must be serializable/accepted by the embedding RPC host (scalars, `Maybe<T>`, `List<T>`, tuples, `struct`s, and `enum`s composed thereof — not `*T`, records, `rel`, `fn`, or `\`).
+- Its return type annotation is optional (inferred from the body when omitted) and must resolve to `rel R` for some concrete record type `R` (no unresolved generic type parameters in the return type when invoked). If any field type remains ambiguous (e.g. an unconstrained `unknown`), it is a compile-time error. Because every `query` entry point's signature is fully resolved statically, compilers export the resolved interface (including `format_version`, `dialect`, a canonical `content_hash`, parameter types, transitively referenced `struct`s/`enum`s, and return record types) for downstream code generators.
+- **Explicit output projection**: Every top-level `query` must return a relation whose column shape is statically **explicit** (no `SELECT *` at entry points). A base table scan is **implicit**; a relation becomes **explicit** when produced by a record literal (e.g. in `map`, `group_by`, `aggregate`, or a 3-argument projecting join). It stays explicit across `filter`, `sort`, `limit`, `offset`, `distinct`, record updates applied to an already-explicit relation, and set operations, 2-argument flat-merge joins, `if`/`match` branches, or multiple `return` paths where **every** contributing relation is explicit. Any implicit path reaching the top-level `query` return (including returning a base table, a record update on an unprojected table, or an unprojected 2-argument join) is a compile-time error.
 - **Doc comments**: `///` doc comments attached to `query`, `fn`, `type`, `struct`, `enum`, struct fields, and enum variants have no effect on typing or runtime execution, and are preserved in the exported JSON interface metadata for downstream code generators.
 
 ---
@@ -530,7 +531,10 @@ An embedding supplies the following to the rpcql compiler and runtime:
 2. **Table catalog**: Mapping from table names to record types `R` (with nullable columns represented as `Maybe<T>`).
 3. **Scalar functions**: Signatures of host-provided functions callable inside `qexpr` (e.g. `lower`, `like`, `abs`, `now`).
 4. **Aggregate functions**: Implementations of the standard aggregates in §6.5, plus any engine-specific aggregates.
-5. **Query compilation & parameterization**: Every cross-stage captured value must be bound as a parameterized query value (or equivalent injection-safe encoding), never spliced into raw SQL text.
+5. **Query compilation & parameterization**: Every cross-stage captured value must be bound as a parameterized query value (or equivalent injection-safe encoding), never spliced into raw SQL text. Backends should prune unreferenced columns from base table scans so dropping an unread column does not break existing queries.
+6. **Runtime schema compatibility verification**: The compiler records each module's **referenced schema footprint** (only the tables and columns reachable from its queries; a `count()`-only query records the table with zero columns) alongside the full compile-time catalog. When a compiled module is first loaded against a live database (keyed by module `content_hash`), the runtime verifies the live catalog against the referenced footprint:
+   - **Allowed**: extra tables, extra columns on existing tables, and safe nullability narrowing (`Maybe<T>` → `T`, e.g. `SET NOT NULL`).
+   - **Rejected**: missing referenced tables, missing referenced columns, incompatible base column types, and unsafe nullability widening (`T` → `Maybe<T>`, e.g. `DROP NOT NULL`).
 
 ---
 

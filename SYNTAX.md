@@ -548,3 +548,5 @@ old_rec {
    Because enum variants are always qualified as `Enum::Variant`, a bare `IDENT` in a pattern is unambiguously a variable binding (never a unit variant).
 9. **`let ... else` initializer restriction**:
    To avoid `else` attaching to an `if` inside the initializer, the `expr` in `let pat = expr else block;` must not be an unparenthesized block-ending expression (`if`, `match`, `while`, `for`, or `block`); wrap it in parentheses if needed.
+10. **Return-type `record_type_update` vs. body `block`**:
+   Immediately before a `fn`, `query`, or `script_lambda` body block, a trailing `{ ... }` on the return type (e.g. `fn f() -> rel User { -deleted_at } { ... }`) is parsed as a `record_type_update` only when its matching `}` is immediately followed by another `{`. Otherwise `{` begins the body block.
