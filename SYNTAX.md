@@ -55,8 +55,9 @@ IDENT_CONT  = IDENT_START | "0".."9" ;
 ```text
 break    continue  else      enum      false     fn
 for      if        import    in        let       match
-query    rel       return    schema    struct    true
-type     typeof    unknown   var       while
+mod      modify    query     rel       return    schema
+struct   true      type      typeof    unknown   var
+while
 ```
 
 **Contextual keywords** (valid as `IDENT` elsewhere; carry special meaning only in `sort_key`):
@@ -118,7 +119,8 @@ item           = import_decl
                | DOC_COMMENT* struct_decl
                | DOC_COMMENT* enum_decl
                | DOC_COMMENT* fn_decl
-               | DOC_COMMENT* query_decl ;
+               | DOC_COMMENT* query_decl
+               | DOC_COMMENT* modify_decl ;
 ```
 
 ### 3.1 Table Imports
@@ -154,18 +156,20 @@ type_params     = "<" IDENT ( "," IDENT )* ","? ">" ;
 
 `struct` and `enum` declare **nominal** scripting types (used for RPC parameters and helper state). `enum` is a Rust-style tagged union supporting unit, tuple, and struct variants; variants are always referenced qualified with `::` (e.g. `SortBy::Name`, `DateFilter::After(ts)`). Structural record types are written with `{ ... }` in `type_expr` and may be named with `type`.
 
-### 3.3 Functions and Queries
+### 3.3 Functions, Queries, and Modifications
 
 ```ebnf
 fn_decl        = "fn" IDENT type_params? "(" param_list? ")" ( "->" type_expr )? block ;
 query_decl     = "query" IDENT type_params? "(" param_list? ")" ( "->" type_expr )? block ;
+modify_decl    = "modify" IDENT type_params? "(" param_list? ")" ( "->" type_expr )? block ;
 
 param_list     = param ( "," param )* ","? ;
 param          = pattern ":" type_expr ;
 ```
 
 - `fn` defines a script helper function. If `-> type_expr` is omitted, the return type is inferred from the body (a block with no trailing expression and no value-bearing `return` infers `()`).
-- `query` defines an RPC query entry point. Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a relation type `rel R`.
+- `query` defines a read-only RPC query entry point. Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a relation type `rel R`.
+- `modify` defines a write RPC entry point (`insert` or `update`). Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a modification type `mod int` (affected-row count) or `mod rel R` (when `.returning(...)` is attached).
 - Functions always conceptually take a **single parameter**:
   - `fn f() -> T` desugars to a single parameter of type `()`.
   - `fn f(a: A, b: B) -> T` desugars to a single tuple parameter `(a, b): (A, B)`.
@@ -179,12 +183,14 @@ param          = pattern ":" type_expr ;
 type_expr          = fn_type
                    | callback_type
                    | rel_type
+                   | mod_type
                    | ptr_type
                    | postfix_type ;
 
 fn_type            = "fn" "(" type_list? ")" "->" type_expr ;
 callback_type      = "\" type_expr "->" type_expr ;
 rel_type           = "rel" postfix_type ;
+mod_type           = "mod" ( rel_type | postfix_type ) ;
 ptr_type           = "*" type_expr ;
 
 postfix_type       = primary_type record_type_update* ;
@@ -217,6 +223,7 @@ type_list          = type_expr ( "," type_expr )* ","? ;
 
 **Notes**:
 - `rel` binds looser than record type updates, so `rel User {-deleted_at}` parses as `rel (User {-deleted_at})`.
+- `mod` wraps either a `rel_type` (e.g. `mod rel { id: int }`) or a `postfix_type` (specifically `mod int`).
 - `fn(A, B) -> C` desugars to `fn((A, B)) -> C`; `fn() -> C` desugars to `fn(()) -> C`.
 - Multi-parameter relation callbacks use a tuple type: `\(R1, R2) -> bool`.
 - `->` is right-associative: `fn(A) -> fn(B) -> C` parses as `fn(A) -> (fn(B) -> C)`.
@@ -226,7 +233,7 @@ type_list          = type_expr ( "," type_expr )* ","? ;
 
 ## 5. Patterns
 
-**Irrefutable patterns** (`pattern`) are used in `let` (without `else`), `var`, `for`, `fn`/`query` parameters, and `\` callbacks (struct destructuring applies only to script `struct`s, not records inside `\r -> ...`).
+**Irrefutable patterns** (`pattern`) are used in `let` (without `else`), `var`, `for`, `fn`/`query`/`modify` parameters, and `\` callbacks (struct destructuring applies only to script `struct`s, not records inside `\r -> ...`).
 
 ```ebnf
 pattern        = "_"
@@ -307,7 +314,7 @@ expr_stmt      = expr ";" ;
 ```
 
 - `let` introduces an immutable binding; `var` introduces a mutable binding.
-- A trailing `expr` without a trailing `;` supplies the block's value (and acts as an implicit return when the block is a `fn` or `query` body). If omitted, the block evaluates to `()`.
+- A trailing `expr` without a trailing `;` supplies the block's value (and acts as an implicit return when the block is a `fn`, `query`, or `modify` body). If omitted, the block evaluates to `()`.
 - `block_expr_stmt` (`if`, `match`, `while`, `for`, or bare `{ ... }`) does not require a trailing `;` when used as a statement.
 
 ---
@@ -316,7 +323,7 @@ expr_stmt      = expr ";" ;
 
 rpcql has two syntactic/semantic expression contexts that share core operators and literals:
 
-- **Script expressions** (`expr`): evaluated during the script phase. May contain control flow (`if`, `match`, `while`, `for`), blocks, script lambdas (`fn`), `struct` and `enum` literals, `List` literals, relation values, and relation operations (`rel.op(...)`). May **not** contain standalone record literals or record updates.
+- **Script expressions** (`expr`): evaluated during the script phase. May contain control flow (`if`, `match`, `while`, `for`), blocks, script lambdas (`fn`), `struct` and `enum` literals, `List` literals, relation values, modification values, and relation/modification operations (`rel.op(...)`, `mod.returning(...)`). May **not** contain standalone record literals or record updates (except as the direct argument to `.insert({ ... })`).
 - **Query expressions** (`qexpr`): appear inside relation callbacks (`\r -> ...`) and compile into the database query expression. May contain literals, operators, field access, conditional `if`/`else`, host-engine function calls, record literals, and record updates. May **not** contain blocks with statements, `match`, loops (`while`, `for`), `let`/`var`, script lambdas, or `struct`/`enum` literals.
 
 ### 7.1 Operator Precedence and Associativity
@@ -333,7 +340,7 @@ Listed from **lowest** to **highest** precedence:
 | 6 | `+`, `-` | Left | Addition, subtraction |
 | 7 | `*`, `/`, `%` | Left | Multiplication, division, remainder |
 | 8 | `!`, `-`, `&`, `*` | Right (prefix) | Logical NOT, unary negation, address-of, dereference |
-| 9 | `e(args)`, `e.f`, `e.0`, `e.op(...)`, `e { ... }` | Left (postfix) | Call, field/tuple access, relation op, record update |
+| 9 | `e(args)`, `e.f`, `e.0`, `e.op(...)`, `e { ... }` | Left (postfix) | Call, field/tuple access, relation/modification op, record update |
 
 Comparison operators are non-associative, so `a < b < c` is a syntax error; write `a < b && b < c`.
 
@@ -385,7 +392,7 @@ unary_expr     = ( "!" | "-" | "&" | "*" ) unary_expr
 
 postfix_expr   = primary_expr postfix_op* ;
 postfix_op     = "(" arg_list? ")"             /* function call */
-               | "." rel_op_call               /* relation operation (only on rel) */
+               | "." rel_op_call               /* relation or modification op (only on rel / mod) */
                | "." IDENT                     /* struct field access */
                | "." INT_LIT ;                 /* tuple element access */
 
@@ -413,14 +420,15 @@ literal        = INT_LIT | FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
 
 **Notes**:
 - For `script_lambda`, a single-expression body uses `->` (e.g. `fn(x) -> x + 1`). When both a return type and a single-expression body are desired, use a block: `fn(x: int) -> int { x + 1 }`. (More precisely: `fn(params) -> expr` and `fn(params) ( "->" type_expr )? block`.)
-- Methods on non-relation values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R`.
+- Methods on non-relation/non-modification values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R` (or `mod T` for `returning`).
 
-### 7.4 Relation Operations
+### 7.4 Relation and Modification Operations
 
 ```ebnf
 rel_op_call    = "group_by" "(" group_keys "," query_callback ","? ")"
                | "aggregate" "(" query_callback ","? ")"
                | "sort" "(" sort_key ( "," sort_key )* ","? ")"
+               | "insert" "(" ( record_lit | expr ) ","? ")"
                | IDENT "(" arg_list? ")" ;
 
 group_keys     = field_selector
@@ -446,6 +454,10 @@ Standard `IDENT "(" arg_list? ")"` relation operations in v1 are:
 - `union_all(other)`
 - `intersect(other)`
 - `except(other)`
+
+Standard `IDENT "(" arg_list? ")"` modification operations in v1 are (in addition to `insert` above):
+- `update(updater)` (where `updater` is a query callback `\R -> R`)
+- `returning(proj)` (where `proj` is a query callback `\R -> S`)
 
 `group_by` and `aggregate` require an inline `query_callback` literal (rather than an arbitrary callback expression) so that aggregate-context rules can be checked statically against the grouping keys.
 
@@ -549,4 +561,6 @@ old_rec {
 9. **`let ... else` initializer restriction**:
    To avoid `else` attaching to an `if` inside the initializer, the `expr` in `let pat = expr else block;` must not be an unparenthesized block-ending expression (`if`, `match`, `while`, `for`, or `block`); wrap it in parentheses if needed.
 10. **Return-type `record_type_update` vs. body `block`**:
-   Immediately before a `fn`, `query`, or `script_lambda` body block, a trailing `{ ... }` on the return type (e.g. `fn f() -> rel User { -deleted_at } { ... }`) is parsed as a `record_type_update` only when its matching `}` is immediately followed by another `{`. Otherwise `{` begins the body block.
+   Immediately before a `fn`, `query`, `modify`, or `script_lambda` body block, a trailing `{ ... }` on the return type (e.g. `fn f() -> rel User { -deleted_at } { ... }`) is parsed as a `record_type_update` only when its matching `}` is immediately followed by another `{`. Otherwise `{` begins the body block.
+11. **`insert({ ... })` vs. block expression**:
+   Inside `.insert(...)`, if the first token after `(` is `{`, it is always parsed as a `record_lit` (whose field values are `qexpr`s), never as a script block. To pass a `rel` value computed by a block, bind it to a variable or parenthesize the block: `t.insert(({ let q = ...; q }))`.

@@ -11,13 +11,13 @@ rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type c
 1. **Static Checking (Compile Time)**
    The compiler parses the module, resolves `import` declarations against the host database catalog, checks all types, staging boundaries, and aggregate contexts, and rejects ill-typed programs before executing any code.
 2. **Script Phase**
-   The caller invokes a `query` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (an abstract query plan/IR). No database tables are read or mutated during this phase. Every top-level `query` must return an **explicitly projected** column list (see §2.3); unprojected table scans (`SELECT *`) are permitted only in intermediate expressions and helper `fn`s, not as top-level `query` results.
-3. **Query Phase**
-   The host engine compiles (e.g. lowers to SQL) and executes the returned relation expression against the live database, returning the resulting multiset of records.
+   The caller invokes a `query` or `modify` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (`rel R`, for `query`) or a **modification expression** (`mod int` or `mod rel R`, for `modify`) — an abstract query/modification plan/IR. No database tables are read or mutated during this phase. Every top-level `query` (and every `.returning(...)` clause on a `modify`) must return an **explicitly projected** column list (see §2.3); unprojected table scans (`SELECT *` / `RETURNING *`) are permitted only in intermediate expressions and helper `fn`s, not as top-level entry-point results.
+3. **Database Phase (Query / Modification Phase)**
+   The host engine compiles (e.g. lowers to SQL) and executes the returned relation or modification expression against the live database, returning either the resulting multiset of records (`rel R` / `mod rel R`) or the affected-row count (`mod int`).
 
 ### 1.1 Staging Boundary & Cross-Stage Capture
 
-A relation callback `\p -> qexpr` constructs a fragment of a query expression. When `qexpr` references a variable or field path bound in an enclosing **script** scope (for example, `v` or `opts.min_age`):
+A relation callback `\p -> qexpr` (or the `record_lit` argument of `.insert({ ... })`) constructs a fragment of a database query or modification expression. When `qexpr` references a variable or field path bound in an enclosing **script** scope (for example, `v` or `opts.min_age`):
 
 - **Capture by value (snapshotting)**: The captured expression is evaluated **immediately** when the callback expression is evaluated in the script phase, and its value is attached to the query expression as a **bound query parameter** (never interpolated as text). Subsequent reassignment of a `var` binding in the script phase does **not** affect previously constructed relation expressions.
 - **Capturable types**: Values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`), `List<S>` and `List<Maybe<S>>` (used solely as the right-hand side of `in` inside `qexpr`), and query callbacks `\T -> U` (used solely as the callee of a call `cb(...)` inside `qexpr`) may be captured across the stage boundary. (Capturing a field `opts.min_age`, `opts.ids`, or a dereferenced pointer `*min_id` / `opts_ptr.min_age` of a script `struct` or pointer is valid as long as the resulting type is capturable; the value itself is snapshotted, not the whole `struct` or pointer.)
@@ -29,7 +29,7 @@ A relation callback `\p -> qexpr` constructs a fragment of a query expression. W
 
 ### 1.2 Value Semantics & Non-Null Pointers (`*T`)
 
-By default, all script values (scalars, `Maybe<T>`, tuples, `struct`s, `enum`s, `List<T>`, and `rel R`) have **value semantics**:
+By default, all script values (scalars, `Maybe<T>`, tuples, `struct`s, `enum`s, `List<T>`, `rel R`, and `mod T`) have **value semantics**:
 - Assigning, passing, or capturing a value copies it logically (no implicit aliasing between bindings).
 - `let` vs. `var` controls whether a binding can be reassigned. There is no borrow checker.
 - `List<T>` operations (such as `append`) return new lists rather than mutating in place.
@@ -41,9 +41,9 @@ When shared mutable reference semantics are desired in the script phase, rpcql p
   - **Aliasing**: Taking `&x` on a `var x` moves `x` into the arena so mutations through `*p` or `p.a` are visible through `x` (and vice versa). Copying `let t = x;` still copies `x`'s current value.
   - `&anon_expr` (e.g. `&Foo { a: 1 }` or `&(x + 1)`) allocates a fresh mutable arena cell initialized with `anon_expr`'s value and returns a `*T` pointing to it.
 - **Mutability**: All `*T` are mutable pointers (there is no `*const T` vs. `*mut T`). `let p: *int = &x;` forbids reseating `p = &y;`, while `*p = 2;` and `p.a = 2;` are permitted.
-- **Dereferencing (`*p`) & auto-deref**: `*p` reads the pointed-to value (or writes it on the LHS of `=`). The `.` operator automatically dereferences pointers for field access (`p.a`), tuple indexing (`p.0`), field assignment (`p.a = 2`), and relation operations (`q.filter(...)`).
+- **Dereferencing (`*p`) & auto-deref**: `*p` reads the pointed-to value (or writes it on the LHS of `=`). The `.` operator automatically dereferences pointers for field access (`p.a`), tuple indexing (`p.0`), field assignment (`p.a = 2`), and relation/modification operations (`q.filter(...)`, `m.returning(...)`).
 - **Equality**: `==` and `!=` on `*T` (and `Maybe<*T>`) compare pointer identity (same arena cell and field path). Ordering (`<`, `<=`, `>`, `>=`) is not defined on pointers.
-- **Script phase only**: `*T` cannot appear in record field types or `query` RPC parameter types. Dereferencing a captured pointer (`*p`, `p.a`) inside `qexpr` snapshots the dereferenced value at callback creation time.
+- **Script phase only**: `*T` cannot appear in record field types or `query`/`modify` RPC parameter types. Dereferencing a captured pointer (`*p`, `p.a`) inside `qexpr` snapshots the dereferenced value at callback creation time.
 
 ### 1.3 Purity, Termination, and Runtime Errors
 
@@ -61,7 +61,7 @@ When shared mutable reference semantics are desired in the script phase, rpcql p
 
 ### 2.1 Lexical Scoping
 
-- Top-level `type`, `struct`, `enum`, `fn`, and `query` declarations are visible throughout the module (mutually recursive declarations are allowed).
+- Top-level `type`, `struct`, `enum`, `fn`, `query`, and `modify` declarations are visible throughout the module (mutually recursive declarations are allowed).
 - Top-level names within the same namespace (types vs. values) must be unique.
 - Inside blocks, `let` and `var` introduce lexically scoped bindings visible from the statement after their declaration to the end of the enclosing block.
 - Inner bindings may shadow outer bindings (including `let` re-binding the same name in the same block).
@@ -79,13 +79,16 @@ Database tables are **not** implicitly in scope; they must be imported via:
 - A table imported inside a block is scoped to that block and follows normal shadowing rules.
 - Imported table bindings are immutable (they cannot be assigned to, though they may be shadowed).
 
-### 2.3 Entry Points (`query`)
+### 2.3 Entry Points (`query` and `modify`)
 
-A module may declare zero or more `query` items. A `query` obeys the same typing and scoping rules as a `fn`, except:
-- Its parameter types must be serializable/accepted by the embedding RPC host (scalars, `Maybe<T>`, `List<T>`, tuples, `struct`s, and `enum`s composed thereof — not `*T`, records, `rel`, `fn`, or `\`).
-- Its return type annotation is optional (inferred from the body when omitted) and must resolve to `rel R` for some concrete record type `R` (no unresolved generic type parameters in the return type when invoked). If any field type remains ambiguous (e.g. an unconstrained `unknown`), it is a compile-time error. Because every `query` entry point's signature is fully resolved statically, compilers export the resolved interface (including `format_version`, `dialect`, a canonical `content_hash`, parameter types, transitively referenced `struct`s/`enum`s, and return record types) for downstream code generators.
-- **Explicit output projection**: Every top-level `query` must return a relation whose column shape is statically **explicit** (no `SELECT *` at entry points). A base table scan is **implicit**; a relation becomes **explicit** when produced by a record literal (e.g. in `map`, `group_by`, `aggregate`, or a 3-argument projecting join). It stays explicit across `filter`, `sort`, `limit`, `offset`, `distinct`, record updates applied to an already-explicit relation, and set operations, 2-argument flat-merge joins, `if`/`match` branches, or multiple `return` paths where **every** contributing relation is explicit. Any implicit path reaching the top-level `query` return (including returning a base table, a record update on an unprojected table, or an unprojected 2-argument join) is a compile-time error.
-- **Doc comments**: `///` doc comments attached to `query`, `fn`, `type`, `struct`, `enum`, struct fields, and enum variants have no effect on typing or runtime execution, and are preserved in the exported JSON interface metadata for downstream code generators.
+A module may declare zero or more `query` and `modify` items. Both obey the same typing and scoping rules as a `fn`, except:
+- Their parameter types must be serializable/accepted by the embedding RPC host (scalars, `Maybe<T>`, `List<T>`, tuples, `struct`s, and `enum`s composed thereof — not `*T`, records, `rel`, `mod`, `fn`, or `\`).
+- Their return type annotation is optional (inferred from the body when omitted):
+  - A `query` entry point must resolve to `rel R` for some concrete record type `R` (read-only; returning `mod ...` from a `query` is a compile-time error).
+  - A `modify` entry point must resolve to `mod int` (affected-row count) or `mod rel R` (for some concrete record type `R`, when `.returning(...)` is attached). Returning a bare `rel R` from a `modify` is a compile-time error.
+  - In both cases, no unresolved generic type parameters may remain in the return type when invoked; if any field type remains ambiguous (e.g. an unconstrained `unknown`), it is a compile-time error. Because every entry point's signature is fully resolved statically, compilers export the resolved interface (including `format_version`, `dialect`, a canonical `content_hash`, parameter types, transitively referenced `struct`s/`enum`s, and entry-point signatures for both queries and modifications) for downstream code generators.
+- **Explicit output projection**: Every top-level `query` and every `.returning(...)` projection (producing `mod rel R`) must return a relation whose column shape is statically **explicit** (no `SELECT *` or `RETURNING *` at entry points). A base table scan is **implicit**; a relation becomes **explicit** when produced by a record literal (e.g. in `map`, `group_by`, `aggregate`, a 3-argument projecting join, or `returning`). It stays explicit across `filter`, `sort`, `limit`, `offset`, `distinct`, record updates applied to an already-explicit relation, and set operations, 2-argument flat-merge joins, `if`/`match` branches, or multiple `return` paths where **every** contributing relation is explicit. Any implicit path reaching the top-level `query` return or `.returning(...)` result is a compile-time error.
+- **Doc comments**: `///` doc comments attached to `query`, `modify`, `fn`, `type`, `struct`, `enum`, struct fields, and enum variants have no effect on typing or runtime execution, and are preserved in the exported JSON interface metadata for downstream code generators.
 
 ---
 
@@ -107,6 +110,7 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
 | Pointer | `*T` | Non-null mutable arena pointer; **script phase only** |
 | Record | `{f1: T1, f2: T2, ...}` | Structural; **query/relation phase only** |
 | Relation | `rel R` | Multiset of records of record type `R` |
+| Modification | `mod int`, `mod rel R` | Pending single-table `insert` or `update` (value in script phase) |
 | Script function | `fn(T) -> U` | First-class script function or lambda |
 | Query callback | `\T -> U` | First-class relation-expression callback |
 
@@ -114,7 +118,7 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
 
 - **Records** exist only as the row type `R` of a `rel R` and as values inside `qexpr`.
   - Records are **structurally typed** and **field-order independent**: `{a: int, b: string}` and `{b: string, a: int}` are the same type.
-  - In v1, every field type `Ti` of a record must be a valid database column type: a host-engine scalar type `S` (including `bool`, `int`) or `Maybe<S>`. Nested records, `struct`s, `enum`s, tuples, `List<T>`, `rel`, `fn`, and `\` are not allowed as record field types in v1 (unless the host engine exposes a composite type such as `json` as an opaque scalar).
+  - In v1, every field type `Ti` of a record must be a valid database column type: a host-engine scalar type `S` (including `bool`, `int`) or `Maybe<S>`. Nested records, `struct`s, `enum`s, tuples, `List<T>`, `rel`, `mod`, `fn`, and `\` are not allowed as record field types in v1 (unless the host engine exposes a composite type such as `json` as an opaque scalar).
 - **Structs** exist only in the script phase.
   - Structs are **nominally typed**: two distinct `struct` declarations with identical fields are distinct types.
   - Struct fields may hold any script-phase type (scalars, `Maybe<T>`, `List<T>`, tuples, other `struct`s, `enum`s, `rel R`, etc.).
@@ -130,13 +134,14 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
 - `typeof(e)` resolves statically at compile time to the type of the script expression `e` without evaluating `e` (for an imported table `users`, `typeof(users)` is `rel R_users`). `e` must be well-typed and unambiguous in the enclosing scope where `typeof(e)` appears (e.g. a `fn` parameter typed `typeof(users)` references a module-level `import schema::users;`, not another parameter of the same `fn`).
 - Tuples are equal iff they have the same arity and pairwise-equal element types.
 - `rel R1 == rel R2` iff `R1 == R2`.
+- `mod T1 == mod T2` iff `T1 == T2`.
 - `fn(A1) -> B1 == fn(A2) -> B2` iff `A1 == A2` and `B1 == B2`.
 - `\A1 -> B1 == \A2 -> B2` iff `A1 == A2` and `B1 == B2`.
 - `Maybe<T1> == Maybe<T2>` iff `flatten(T1) == flatten(T2)` (see §4.1).
 
 ### 3.4 Polymorphism and Type Inference
 
-- v1 supports **plain parametric polymorphism** (Hindley-Milner style) via type parameters `<T, U, ...>` on `fn`, `type`, `struct`, `enum`, and (where instantiated by the caller) `query`.
+- v1 supports **plain parametric polymorphism** (Hindley-Milner style) via type parameters `<T, U, ...>` on `fn`, `type`, `struct`, `enum`, and (where instantiated by the caller) `query` and `modify`.
   - A generic function `fn paginate<R>(q: rel R, n: int, off: int) -> rel R` works for any record type `R` because `rel R` constrains `R` to be a record type without inspecting its fields.
   - v1 does **not** include **row polymorphism** (generic helpers that require, add, or drop specific fields on an open record type). All record-type field accesses and record updates must operate on a known record type.
 - **Type inference**:
@@ -144,9 +149,9 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
   - Lambda parameters (`fn(x) -> ...`) and callback parameters (`\r -> ...`) have their types inferred from context (e.g. `rel.filter(\r -> ...)` immediately binds `r: R`).
   - Generic type arguments at function call sites are inferred from the argument types (and return context where needed).
   - Inline type ascription `(e : T)` (available in both script and query phases) is a pure compile-time check/hint with no runtime cast or conversion; `e` must unify with `T` (including implicit widening `U -> Maybe<U>`). It disambiguates unconstrained expressions such as `(unknown : Maybe<string>)` or `([] : List<int>)` without annotating an enclosing `let` or `query`.
-  - Top-level `fn` and `query` parameter types must be explicitly annotated.
-  - All return types (`fn`, `query`, `script_lambda`, and `query_callback`) are optional and inferred when omitted; every `return` statement and the trailing block expression must unify to a single type (a block with no trailing expression and no `return expr;` infers `()`). An explicit `-> type_expr` may be supplied to pin the contract, and is required when the return type is otherwise ambiguous or for polymorphically recursive `fn`s (monomorphically recursive and mutually recursive `fn`s are inferred normally).
-- **Branch unification**: All arms of an `if`/`else` or `match` expression must unify to a single type (including matching record schemas when returning `rel R`, and widening `T` to `Maybe<T>` when another arm has type `Maybe<T>`).
+  - Top-level `fn`, `query`, and `modify` parameter types must be explicitly annotated.
+  - All return types (`fn`, `query`, `modify`, `script_lambda`, and `query_callback`) are optional and inferred when omitted; every `return` statement and the trailing block expression must unify to a single type (a block with no trailing expression and no `return expr;` infers `()`). An explicit `-> type_expr` may be supplied to pin the contract, and is required when the return type is otherwise ambiguous or for polymorphically recursive `fn`s (monomorphically recursive and mutually recursive `fn`s are inferred normally).
+- **Branch unification**: All arms of an `if`/`else` or `match` expression must unify to a single type (including matching record schemas when returning `rel R` or `mod rel R`, and widening `T` to `Maybe<T>` when another arm has type `Maybe<T>`).
 
 ### 3.5 Single-Parameter Functions & Tuple Desugaring
 
@@ -293,7 +298,7 @@ In contrast, `==` and `!=` in `filter`, `join` predicates, and `if` use 3VL equa
 - `for pat in list_expr { body }`: evaluates `list_expr` (must have type `List<T>`) once, then iterates its elements in order, binding `pat` for each element. Evaluates to `()`.
 - `while cond { body }`: repeatedly evaluates `cond: bool` and executes `body` while `true`. Evaluates to `()`.
 - `break` exits the innermost enclosing `while` or `for` loop. `continue` advances to the next iteration of the innermost loop. Using either outside a loop is a compile-time error.
-- `return expr` exits the enclosing `fn` or `query` (or `script_lambda`) immediately with `expr`. Bare `return;` returns `()`.
+- `return expr` exits the enclosing `fn`, `query`, or `modify` (or `script_lambda`) immediately with `expr`. Bare `return;` returns `()`.
 - `match scrutinee { arm1, arm2, ... }` (script phase only):
   - Evaluates `scrutinee` once, then tests arms strictly **top-to-bottom**. The first matching arm evaluates its body, which becomes the value of the `match` expression.
   - **Exhaustiveness**: Every `match` must be statically exhaustive (compile-time error if any possible value of the scrutinee's type is uncovered): all variants of an `enum`, both `true` and `false` for `bool`, `unknown` plus exhaustive coverage of `T` for `Maybe<T>`, component-wise for tuples/structs, and a catch-all (`_` or `IDENT`) for open scalar types (`int`, `float`, `string`, etc.). A `match` on an empty `enum` is exhaustive with zero arms. Guarded arms do **not** count toward exhaustiveness.
@@ -523,22 +528,77 @@ q1.except(q2)
 
 ---
 
-## 7. Host Database Engine Contract
+## 7. Modification-Phase Operations
+
+A **modification expression** is an immutable script-phase value (with value semantics, just like `rel R`) representing a single pending `INSERT` or `UPDATE` statement against one base table. Constructing a modification expression does not touch the database; it executes only when returned from a `modify` entry point.
+
+### 7.1 `insert`
+
+```text
+table.insert({ col1: expr1, col2: expr2, ... })
+table.insert(rel_expr)
+```
+
+Let `table` be a **base table** imported via `import schema::...` with record type `R`. Calling `.insert(...)` on a derived relation (such as a filtered, mapped, or joined relation) is a compile-time error.
+
+- **Single-row form (`record_lit`)**: Each `expri` is checked as a `qexpr` with no row parameters in scope (only literals, operators, `is_unknown`, host scalar functions, captured script values/callbacks, and type ascriptions). Lowers to a parameterized `INSERT INTO table (col1, col2, ...) VALUES ($1, $2, ...)`. If `{}` is supplied (valid only when every column is optional), lowers to `INSERT INTO table DEFAULT VALUES`.
+- **Query-source form (`rel_expr`)**: `rel_expr` is a script expression of type `rel S` whose column shape is statically **explicit** (see §2.3). Inserts one row per row yielded by `rel_expr` (preserving multiplicity), lowering to `INSERT INTO table (col1, col2, ...) SELECT ...`. (In SQL, `rel_expr` evaluates against the pre-insert snapshot of `table` if `table` is also read by `rel_expr`.)
+- **Column validity rules** (both forms; violations are compile-time errors):
+  1. Every supplied column name `col` must exist in `R`. (Duplicate column names in `record_lit` are a compile-time error per §3.6.)
+  2. `col` must **not** be a generated (`GENERATED ALWAYS`) column.
+  3. The supplied value's type must unify with `R[col]` (including implicit widening `T -> Maybe<T>`).
+  4. Every **required** column of `table` — non-nullable (not `Maybe<T>`), no `DEFAULT`, and not generated — must be supplied.
+- **Omitted optional columns**:
+  - A column with a `DEFAULT` (nullable or non-nullable) receives its database default value.
+  - A nullable column (`Maybe<T>`) without a `DEFAULT` receives `NULL` (`unknown`).
+  - Explicitly supplying `unknown` for a nullable column with a `DEFAULT` inserts `NULL`, not the default (matching SQL).
+- **Type**: `mod int` (evaluates to the number of inserted rows).
+
+### 7.2 `update`
+
+```text
+target.update(updater)
+```
+
+- **Target restriction**: `target` must statically resolve to a single imported base table `table` (of record type `R`) with **at least one** `.filter(...)` applied and **no** other relational operations (`map`, joins, `group_by`, `aggregate`, `sort`, `limit`, `offset`, `distinct`, or set operations). Calling `.update(...)` on an unfiltered base table is a compile-time error to prevent accidental full-table updates; write `table.filter(\_ -> true).update(...)` explicitly when updating every row is intended. Multiple chained `.filter(...)` predicates are combined with `&&`.
+- **Updater (`updater`)**: Must have type `\R -> R`. After script-phase callback inlining, `updater`'s body must reduce to the input row parameter `r` followed by zero or more `record_update` assignment clauses (e.g. `r { status: "sold", featured: false }`, or dynamically composed via `prev(r) { col: val }`).
+  - Removals (`-col`), renames (`a => b`), unknown column names, and replacing `r` with a fresh `record_lit` are compile-time errors.
+  - Every assigned column `col` must **not** be a generated (`GENERATED ALWAYS`) column, and its assigned expression must unify with `R[col]` (including implicit widening `T -> Maybe<T>`).
+  - Simultaneous semantics (§3.6) apply within a `record_update` block: in `r { a: r.b, b: r.a }`, both right-hand sides read the pre-update row (matching SQL `SET a = b, b = a`).
+  - Only columns actually assigned appear in the emitted `SET` clause; untouched columns are left unchanged (and not added to the module's referenced schema footprint unless read).
+  - **Empty update**: An inline empty updater (`\r -> r` or `\r -> r {}`) is a compile-time error. If a dynamically composed updater assigns zero columns at runtime (for example, a PATCH handler where every optional field is skipped), no `UPDATE` statement is executed and the modification evaluates to `0` (for `mod int`) or an empty relation (for `mod rel S`).
+- **Type**: `mod int` (evaluates to the number of updated rows).
+
+### 7.3 `returning`
+
+```text
+mod_expr.returning(proj)
+```
+
+- **Receiver**: `mod_expr` must be a modification expression of type `mod int` whose target base table (with row type `R`) is statically known and unique (i.e. an `insert` or `update` expression, not a modification that already has `.returning(...)` attached and not a merged `if`/`match` targeting two different tables; when branching across different tables, attach `.returning(...)` inside each branch).
+- **Projection (`proj`)**: Must have type `\R -> S` and produce an **explicit** record projection `S` (no `RETURNING *`; see §2.3).
+- **Semantics**: Evaluates `proj` against each inserted row (for `insert`) or post-update row (for `update`), including any database-computed `DEFAULT` or `GENERATED` values, and returns the resulting multiset of records. Lowers to SQL `RETURNING ...`.
+- **Type**: `mod rel S`.
+- **Order**: Unordered (matching SQL `RETURNING`).
+
+---
+
+## 8. Host Database Engine Contract
 
 An embedding supplies the following to the rpcql compiler and runtime:
 
 1. **Scalar types**: Names (lowercase), literal compatibility, equality/ordering support, and arithmetic/numeric signatures (including mappings for required `bool` and `int`, and the result type of `avg`).
-2. **Table catalog**: Mapping from table names to record types `R` (with nullable columns represented as `Maybe<T>`).
+2. **Table catalog**: Mapping from table names to record types `R` (with nullable columns represented as `Maybe<T>`), plus per-column metadata indicating whether each column has a `DEFAULT` and whether it is `GENERATED ALWAYS` (used to validate `insert` and `update` in §7).
 3. **Scalar functions**: Signatures of host-provided functions callable inside `qexpr` (e.g. `lower`, `like`, `abs`, `now`).
 4. **Aggregate functions**: Implementations of the standard aggregates in §6.5, plus any engine-specific aggregates.
 5. **Query compilation & parameterization**: Every cross-stage captured value must be bound as a parameterized query value (or equivalent injection-safe encoding), never spliced into raw SQL text. Backends should prune unreferenced columns from base table scans so dropping an unread column does not break existing queries.
-6. **Runtime schema compatibility verification**: The compiler records each module's **referenced schema footprint** (only the tables and columns reachable from its queries; a `count()`-only query records the table with zero columns) alongside the full compile-time catalog. When a compiled module is first loaded against a live database (keyed by module `content_hash`), the runtime verifies the live catalog against the referenced footprint:
-   - **Allowed**: extra tables, extra columns on existing tables, and safe nullability narrowing (`Maybe<T>` → `T`, e.g. `SET NOT NULL`).
+6. **Runtime schema compatibility verification**: The compiler records each module's **referenced schema footprint** (only the tables and columns reachable from its `query` and `modify` entry points — read in filters/joins/projections/updaters/returning, or written in `insert`/`update`; a `count()`-only query or `DEFAULT VALUES` insert records the table with zero columns) alongside the full compile-time catalog. When a compiled module is first loaded against a live database (keyed by module `content_hash`), the runtime verifies the live catalog against the referenced footprint:
+   - **Allowed**: extra tables, extra columns on existing tables, and safe nullability narrowing (`Maybe<T>` → `T`, e.g. `SET NOT NULL`). *(Note: adding a new required `NOT NULL` column without a `DEFAULT` to a table targeted by an older `insert` cannot be satisfied by the old `insert` and will fail at execution time or during runtime check.)*
    - **Rejected**: missing referenced tables, missing referenced columns, incompatible base column types, and unsafe nullability widening (`T` → `Maybe<T>`, e.g. `DROP NOT NULL`).
 
 ---
 
-## 8. Deferred / Future Extensions
+## 9. Deferred / Future Extensions
 
 The following are intentionally out of scope for v1, and v1 is designed not to preclude adding them later:
 
@@ -548,12 +608,12 @@ The following are intentionally out of scope for v1, and v1 is designed not to p
 - **Recursive queries** (`WITH RECURSIVE`).
 - **Nested record / tuple / relation fields** inside record types.
 - **First-class field accessors** (`Field<R, T>`).
-- **Data modification** (`insert`, `update`, `delete`).
+- **Additional data modification forms**: `delete`, upsert (`on_conflict`), dynamic-length batch `VALUES` inserts, and multi-statement transactional `modify` blocks.
 - **Explicit table aliases** in imports (e.g. `import schema::users as u;`) and multi-schema namespaces.
 
 ---
 
-## 9. Worked Example
+## 10. Worked Example
 
 ```rust
 import schema::users;
