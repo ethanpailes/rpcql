@@ -1,9 +1,9 @@
 use rpcql_core::{
-    AggKind, BinOp, DialectError, JoinKind, Literal, ParamBinding, ParamShape, RelGraph, RelId,
-    RelNode, RelNodeKind, RowId, ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp,
-    UnknownsOrder,
+    compute_needed_cols, expand_record, AggKind, BinOp, DialectError, JoinKind, Literal,
+    ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId, ScalarIr,
+    ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp, UnknownsOrder,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// Lowers a callback-free `RelGraph` into parameterized SQLite SQL (`?1, ?2, ...`).
@@ -29,12 +29,16 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         .map(|&id| (id, format!("__cte_{}", id.0)))
         .collect();
 
+    let needed_cols = compute_needed_cols(graph)?;
+
     let mut emitter = Emitter {
         graph,
         param_shapes,
         cte_names,
         emitted_ctes: HashSet::new(),
+        needed_cols,
         bindings: Vec::new(),
+        next_alias: 0,
     };
 
     let mut sql = String::new();
@@ -52,7 +56,7 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         sql.push(' ');
     }
 
-    let root_sql = emitter.emit_node_ref(graph.root)?;
+    let root_sql = emitter.emit_node_ref(graph.root, None)?;
     sql.push_str(&root_sql);
 
     Ok(SqlQuery {
@@ -97,21 +101,57 @@ struct Emitter<'a> {
     param_shapes: &'a [ParamShape],
     cte_names: HashMap<RelId, String>,
     emitted_ctes: HashSet<RelId>,
+    needed_cols: HashMap<RelId, BTreeSet<String>>,
     bindings: Vec<ParamBinding>,
+    next_alias: u32,
 }
 
 impl<'a> Emitter<'a> {
-    fn emit_node_ref(&mut self, id: RelId) -> Result<String, DialectError> {
+    fn fresh_alias(&mut self) -> String {
+        let id = self.next_alias;
+        self.next_alias += 1;
+        format!("_p{id}")
+    }
+
+    fn node_cols(&self, id: RelId) -> Vec<String> {
+        self.needed_cols
+            .get(&id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn emit_node_ref(
+        &mut self,
+        id: RelId,
+        only_cols: Option<&[String]>,
+    ) -> Result<String, DialectError> {
         if self.emitted_ctes.contains(&id) {
             let name = &self.cte_names[&id];
-            return Ok(format!("SELECT * FROM {}", quote_ident(name)));
+            let select = match only_cols {
+                Some(cols) => select_cols_plain(cols),
+                None => select_cols_plain(&self.node_cols(id)),
+            };
+            return Ok(format!("SELECT {select} FROM {}", quote_ident(name)));
         }
-        self.emit_node_inline(id)
+        let inner = self.emit_node_inline(id)?;
+        if let Some(cols) = only_cols {
+            let full = self.node_cols(id);
+            if cols != full.as_slice() {
+                let alias = self.fresh_alias();
+                return Ok(format!(
+                    "SELECT {} FROM ({inner}) AS {}",
+                    select_cols_qualified(&alias, cols),
+                    quote_ident(&alias)
+                ));
+            }
+        }
+        Ok(inner)
     }
 
     fn emit_node_inline(&mut self, id: RelId) -> Result<String, DialectError> {
         let n = node(self.graph, id);
-        let cols = record_columns(&n.row_type);
+        let cols = self.node_cols(id);
+        let col_set: HashSet<&str> = cols.iter().map(String::as_str).collect();
         match &n.kind {
             RelNodeKind::Scan { table } => {
                 let select = select_cols_plain(&cols);
@@ -119,7 +159,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Filter { input, row, pred } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let where_sql = self.emit_scalar(pred, &rows)?;
@@ -131,11 +171,11 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Map { input, row, proj } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &rows)?;
+                let select = self.emit_select_map(&fields, &col_set, &rows)?;
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
@@ -153,15 +193,15 @@ impl<'a> Emitter<'a> {
             } => {
                 let l_alias = row_alias(*left_row);
                 let r_alias = row_alias(*right_row);
-                let l_sub = self.emit_node_ref(*left)?;
-                let r_sub = self.emit_node_ref(*right)?;
+                let l_sub = self.emit_node_ref(*left, None)?;
+                let r_sub = self.emit_node_ref(*right, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*left_row, l_alias.clone());
                 rows.insert(*right_row, r_alias.clone());
 
                 let select = if let Some(p) = proj {
                     let fields = expand_record(p)?;
-                    self.emit_select_map(&fields, &rows)?
+                    self.emit_select_map(&fields, &col_set, &rows)?
                 } else if cols.is_empty() {
                     "1 AS \"__empty\"".to_string()
                 } else {
@@ -229,11 +269,11 @@ impl<'a> Emitter<'a> {
                 proj,
             } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &rows)?;
+                let select = self.emit_select_map(&fields, &col_set, &rows)?;
                 let group_by: Vec<String> = keys
                     .iter()
                     .map(|k| format!("{}.{}", quote_ident(&alias), quote_ident(k)))
@@ -246,11 +286,11 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Aggregate { input, row, proj } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &rows)?;
+                let select = self.emit_select_map(&fields, &col_set, &rows)?;
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
@@ -258,7 +298,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Sort { input, keys } => {
                 let alias = format!("_s{}", id.0);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let select = select_cols_qualified(&alias, &cols);
                 let order: Vec<String> = keys
                     .iter()
@@ -282,7 +322,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Limit { input, count } => {
                 let alias = format!("_s{}", id.0);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, Some(&cols))?;
                 Ok(format!(
                     "SELECT * FROM ({sub}) AS {} LIMIT {count}",
                     quote_ident(&alias)
@@ -290,7 +330,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Offset { input, count } => {
                 let alias = format!("_s{}", id.0);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, Some(&cols))?;
                 // SQLite requires `LIMIT -1` when specifying `OFFSET` without `LIMIT`.
                 Ok(format!(
                     "SELECT * FROM ({sub}) AS {} LIMIT -1 OFFSET {count}",
@@ -299,7 +339,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Distinct { input } => {
                 let alias = format!("_s{}", id.0);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let select = select_cols_qualified(&alias, &cols);
                 Ok(format!(
                     "SELECT DISTINCT {select} FROM ({sub}) AS {}",
@@ -307,8 +347,14 @@ impl<'a> Emitter<'a> {
                 ))
             }
             RelNodeKind::SetOp { kind, left, right } => {
-                let l_sub = self.emit_node_ref(*left)?;
-                let r_sub = self.emit_node_ref(*right)?;
+                let all_cols = record_columns(&n.row_type);
+                let req = if matches!(kind, SetOpKind::UnionAll) {
+                    cols.as_slice()
+                } else {
+                    all_cols.as_slice()
+                };
+                let l_sub = self.emit_node_ref(*left, Some(req))?;
+                let r_sub = self.emit_node_ref(*right, Some(req))?;
                 let op = match kind {
                     SetOpKind::Union => "UNION",
                     SetOpKind::UnionAll => "UNION ALL",
@@ -326,15 +372,19 @@ impl<'a> Emitter<'a> {
     fn emit_select_map(
         &mut self,
         fields: &BTreeMap<String, ScalarIr>,
+        keep: &HashSet<&str>,
         rows: &HashMap<RowId, String>,
     ) -> Result<String, DialectError> {
-        if fields.is_empty() {
-            return Ok("1 AS \"__empty\"".to_string());
-        }
         let mut parts = Vec::with_capacity(fields.len());
         for (name, expr) in fields {
+            if !keep.contains(name.as_str()) {
+                continue;
+            }
             let e = self.emit_scalar(expr, rows)?;
             parts.push(format!("{e} AS {}", quote_ident(name)));
+        }
+        if parts.is_empty() {
+            return Ok("1 AS \"__empty\"".to_string());
         }
         Ok(parts.join(", "))
     }
@@ -482,68 +532,6 @@ impl<'a> Emitter<'a> {
                 "unsupported ScalarIr node in scalar SQL context: {other:?}"
             ))),
         }
-    }
-}
-
-fn expand_record(s: &ScalarIr) -> Result<BTreeMap<String, ScalarIr>, DialectError> {
-    match &s.kind {
-        ScalarIrKind::RecordLit(items) => {
-            Ok(items.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        }
-        ScalarIrKind::Row(rid) => {
-            let Type::Record(rec) = &s.ty else {
-                return Err(DialectError("expected record type on Row".to_string()));
-            };
-            Ok(rec
-                .fields
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        ScalarIr {
-                            kind: ScalarIrKind::Col {
-                                row: *rid,
-                                field: k.clone(),
-                            },
-                            ty: v.clone(),
-                        },
-                    )
-                })
-                .collect())
-        }
-        ScalarIrKind::RecordUpdate {
-            base,
-            assigns,
-            removes,
-            renames,
-        } => {
-            let base_map = expand_record(base)?;
-            let removed: HashSet<&str> = removes.iter().map(String::as_str).collect();
-            let renamed_from: HashSet<&str> = renames.iter().map(|(f, _)| f.as_str()).collect();
-            let assigned: HashSet<&str> = assigns.iter().map(|(k, _)| k.as_str()).collect();
-
-            let mut out = BTreeMap::new();
-            for (k, v) in &base_map {
-                if !removed.contains(k.as_str())
-                    && !renamed_from.contains(k.as_str())
-                    && !assigned.contains(k.as_str())
-                {
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-            for (from, to) in renames {
-                if let Some(v) = base_map.get(from) {
-                    out.insert(to.clone(), v.clone());
-                }
-            }
-            for (k, v) in assigns {
-                out.insert(k.clone(), v.clone());
-            }
-            Ok(out)
-        }
-        other => Err(DialectError(format!(
-            "expected record expression in projection, found {other:?}"
-        ))),
     }
 }
 

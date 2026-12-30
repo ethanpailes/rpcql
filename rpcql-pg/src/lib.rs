@@ -5,7 +5,9 @@ pub mod runtime;
 pub mod schema;
 pub mod sql;
 
-pub use codegen::{emit_sql_wrappers, pg_sql_type};
+pub use codegen::{
+    emit_sql_wrappers, emit_sql_wrappers_versioned, emit_sql_wrappers_with_schema, pg_sql_type,
+};
 pub use dialect::PgDialect;
 pub use runtime::{decode_query_args_json, decode_value, PgRuntime, PgScalar};
 pub use schema::{

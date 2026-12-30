@@ -148,6 +148,45 @@ query get_items(ids: List<int>) {
     assert!(wrappers.contains("'catalog_mod'"));
     assert!(wrappers.contains("CREATE OR REPLACE FUNCTION rpcql.\"get_items\"(\"ids\" BIGINT[])"));
 
+    // `--pg-versioned` places wrapper functions in `rpcql_<hash12>`.
+    let ver_sql_path = dir.join("wrappers_versioned.sql");
+    let ver_status = Command::new(bin)
+        .args([
+            "compile",
+            src_path.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "--ddl",
+            ddl_path.to_str().unwrap(),
+            "--pg-sql-out",
+            ver_sql_path.to_str().unwrap(),
+            "--pg-versioned",
+        ])
+        .status()
+        .unwrap();
+    assert!(ver_status.success());
+    let hash = module.content_hash().unwrap();
+    let ver_sql = fs::read_to_string(&ver_sql_path).unwrap();
+    let ver_schema = format!("rpcql_{}", &hash[..12]);
+    assert!(ver_sql.contains(&format!("CREATE SCHEMA IF NOT EXISTS \"{ver_schema}\";")));
+    assert!(ver_sql.contains(&format!("\"{ver_schema}\".\"get_items\"")));
+
+    // `--schema-json` rejects mismatched `format_version`.
+    let bad_schema = dir.join("bad_schema.json");
+    fs::write(&bad_schema, r#"{"format_version": 999, "tables": {}}"#).unwrap();
+    let bad_ver = Command::new(bin)
+        .args([
+            "compile",
+            src_path.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "--schema-json",
+            bad_schema.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_ver.status.success());
+
     // `--pg-sql-out` must be rejected when targeting sqlite.
     let bad = Command::new(bin)
         .args([

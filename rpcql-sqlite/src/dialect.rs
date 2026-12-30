@@ -93,50 +93,7 @@ impl Dialect for SqliteDialect {
             .map_err(|e| DialectError(format!("failed to open in-memory sqlite: {e}")))?;
         conn.execute_batch(ddl)
             .map_err(|e| DialectError(format!("failed to execute sqlite DDL: {e}")))?;
-
-        let mut catalog = Catalog::new();
-        let mut stmt = conn
-            .prepare(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            )
-            .map_err(|e| DialectError(e.to_string()))?;
-        let table_names: Vec<String> = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|e| DialectError(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| DialectError(e.to_string()))?;
-
-        for table_name in table_names {
-            let pragma = format!("PRAGMA table_info({})", sql::quote_ident(&table_name));
-            let mut p_stmt = conn
-                .prepare(&pragma)
-                .map_err(|e| DialectError(e.to_string()))?;
-            let mut columns = BTreeMap::new();
-            let rows = p_stmt
-                .query_map([], |row| {
-                    let col_name: String = row.get(1)?;
-                    let col_type: String = row.get(2)?;
-                    let notnull: i64 = row.get(3)?;
-                    let pk: i64 = row.get(5)?;
-                    Ok((col_name, col_type, notnull, pk))
-                })
-                .map_err(|e| DialectError(e.to_string()))?;
-            for row in rows {
-                let (col_name, col_type, notnull, pk) =
-                    row.map_err(|e| DialectError(e.to_string()))?;
-                let base_ty = map_sqlite_declared_type(&col_type);
-                // SQLite reports `notnull = 0` on `INTEGER PRIMARY KEY` (rowid alias); treat PKs as non-null.
-                let is_non_null = notnull != 0 || pk > 0;
-                let ty = if is_non_null {
-                    base_ty
-                } else {
-                    Type::maybe(base_ty)
-                };
-                columns.insert(col_name, ty);
-            }
-            catalog.add_table(TableSchema::new(table_name, columns));
-        }
-        Ok(catalog)
+        introspect_connection(&conn)
     }
 
     fn lower_to_sql(
@@ -146,6 +103,53 @@ impl Dialect for SqliteDialect {
     ) -> Result<SqlQuery, DialectError> {
         sql::lower(graph, param_shapes)
     }
+}
+
+/// Introspects all user tables and views on an open SQLite connection into a `Catalog`.
+pub(crate) fn introspect_connection(conn: &rusqlite::Connection) -> Result<Catalog, DialectError> {
+    let mut catalog = Catalog::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .map_err(|e| DialectError(e.to_string()))?;
+    let table_names: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(|e| DialectError(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| DialectError(e.to_string()))?;
+
+    for table_name in table_names {
+        let pragma = format!("PRAGMA table_info({})", sql::quote_ident(&table_name));
+        let mut p_stmt = conn
+            .prepare(&pragma)
+            .map_err(|e| DialectError(e.to_string()))?;
+        let mut columns = BTreeMap::new();
+        let rows = p_stmt
+            .query_map([], |row| {
+                let col_name: String = row.get(1)?;
+                let col_type: String = row.get(2)?;
+                let notnull: i64 = row.get(3)?;
+                let pk: i64 = row.get(5)?;
+                Ok((col_name, col_type, notnull, pk))
+            })
+            .map_err(|e| DialectError(e.to_string()))?;
+        for row in rows {
+            let (col_name, col_type, notnull, pk) =
+                row.map_err(|e| DialectError(e.to_string()))?;
+            let base_ty = map_sqlite_declared_type(&col_type);
+            // SQLite reports `notnull = 0` on `INTEGER PRIMARY KEY` (rowid alias); treat PKs as non-null.
+            let is_non_null = notnull != 0 || pk > 0;
+            let ty = if is_non_null {
+                base_ty
+            } else {
+                Type::maybe(base_ty)
+            };
+            columns.insert(col_name, ty);
+        }
+        catalog.add_table(TableSchema::new(table_name, columns));
+    }
+    Ok(catalog)
 }
 
 /// Maps a SQLite declared column type string (using SQLite affinity rules) to an rpcql scalar type.

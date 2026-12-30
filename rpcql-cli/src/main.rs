@@ -1,5 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rpcql_core::{Catalog, Dialect};
+use rpcql_core::{Catalog, Dialect, FORMAT_VERSION};
 use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
 use std::fs;
@@ -57,6 +57,11 @@ struct CompileArgs {
     /// Module name stored in `rpcql.modules` when using `--pg-sql-out` (defaults to source file stem).
     #[arg(long = "module-name")]
     module_name: Option<String>,
+
+    /// Emit PostgreSQL wrapper functions into a content-hash versioned schema (`rpcql_<hash12>`)
+    /// so old and new versions can coexist during rolling deploys (requires `--pg-sql-out`).
+    #[arg(long = "pg-versioned", requires = "pg_sql_out")]
+    pg_versioned: bool,
 }
 
 fn main() -> ExitCode {
@@ -76,8 +81,16 @@ fn load_catalog(args: &CompileArgs, dialect: &dyn Dialect) -> Result<Catalog, St
     if let Some(json_path) = &args.schema_json {
         let raw = fs::read_to_string(json_path)
             .map_err(|e| format!("failed to read `{}`: {e}", json_path.display()))?;
-        serde_json::from_str::<Catalog>(&raw)
-            .map_err(|e| format!("failed to parse schema JSON `{}`: {e}", json_path.display()))
+        let catalog = serde_json::from_str::<Catalog>(&raw)
+            .map_err(|e| format!("failed to parse schema JSON `{}`: {e}", json_path.display()))?;
+        if catalog.format_version != FORMAT_VERSION {
+            return Err(format!(
+                "schema JSON `{}` has format_version {}, expected {FORMAT_VERSION}",
+                json_path.display(),
+                catalog.format_version
+            ));
+        }
+        Ok(catalog)
     } else if !args.ddl.is_empty() {
         let mut combined = String::new();
         for p in &args.ddl {
@@ -147,8 +160,12 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
                     .map(String::from)
             })
             .unwrap_or_else(|| "default".to_string());
-        let sql = rpcql_pg::emit_sql_wrappers(&mod_name, &output.module)
-            .map_err(|e| format!("failed to emit PostgreSQL wrapper SQL: {e}"))?;
+        let sql = if args.pg_versioned {
+            rpcql_pg::emit_sql_wrappers_versioned(&mod_name, &output.module)
+        } else {
+            rpcql_pg::emit_sql_wrappers(&mod_name, &output.module)
+        }
+        .map_err(|e| format!("failed to emit PostgreSQL wrapper SQL: {e}"))?;
         fs::write(sql_path, sql)
             .map_err(|e| format!("failed to write `{}`: {e}", sql_path.display()))?;
     }

@@ -7,32 +7,124 @@ use rpcql_core::{
     Catalog, CompiledModule, Dialect, ParamBinding, ParamShape, ParamValue, SqlQuery,
     FORMAT_VERSION,
 };
-use rpcql_interp::Interpreter;
+use rpcql_interp::{Budgets, Interpreter};
 use rpcql_pg::{
     attach_full_schema_hint, decode_query_args_json, verify_module_pg_schema, PgColumnInfo,
     PgDialect, PgRuntime, PgScalar, PG_INTROSPECT_SQL,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 ::pgrx::pg_module_magic!(name, version);
 
+static GUC_MAX_STEPS: pgrx::guc::GucSetting<i32> =
+    pgrx::guc::GucSetting::<i32>::new(100_000);
+static GUC_MAX_CALL_DEPTH: pgrx::guc::GucSetting<i32> =
+    pgrx::guc::GucSetting::<i32>::new(128);
+static GUC_MAX_AST_NODES: pgrx::guc::GucSetting<i32> =
+    pgrx::guc::GucSetting::<i32>::new(50_000);
+static GUC_MAX_ARENA_CELLS: pgrx::guc::GucSetting<i32> =
+    pgrx::guc::GucSetting::<i32>::new(10_000);
+
+#[pgrx::pg_guard]
+pub extern "C-unwind" fn _PG_init() {
+    pgrx::guc::GucRegistry::define_int_guc(
+        c"rpcql.max_steps",
+        c"Maximum script-phase interpreter steps per query.",
+        c"Maximum number of script-phase evaluation steps permitted per rpcql query invocation.",
+        &GUC_MAX_STEPS,
+        1,
+        i32::MAX,
+        pgrx::guc::GucContext::Userset,
+        pgrx::guc::GucFlags::default(),
+    );
+    pgrx::guc::GucRegistry::define_int_guc(
+        c"rpcql.max_call_depth",
+        c"Maximum script-phase call depth per query.",
+        c"Maximum script function recursion depth permitted per rpcql query invocation.",
+        &GUC_MAX_CALL_DEPTH,
+        1,
+        i32::MAX,
+        pgrx::guc::GucContext::Userset,
+        pgrx::guc::GucFlags::default(),
+    );
+    pgrx::guc::GucRegistry::define_int_guc(
+        c"rpcql.max_ast_nodes",
+        c"Maximum expanded callback AST nodes per query.",
+        c"Maximum number of AST nodes allowed during query callback beta-reduction.",
+        &GUC_MAX_AST_NODES,
+        1,
+        i32::MAX,
+        pgrx::guc::GucContext::Userset,
+        pgrx::guc::GucFlags::default(),
+    );
+    pgrx::guc::GucRegistry::define_int_guc(
+        c"rpcql.max_arena_cells",
+        c"Maximum pointer arena cells per query.",
+        c"Maximum number of script-phase pointer arena allocations per rpcql query invocation.",
+        &GUC_MAX_ARENA_CELLS,
+        1,
+        i32::MAX,
+        pgrx::guc::GucContext::Userset,
+        pgrx::guc::GucFlags::default(),
+    );
+}
+
+fn current_budgets() -> Budgets {
+    Budgets {
+        max_steps: GUC_MAX_STEPS.get().max(1) as usize,
+        max_call_depth: GUC_MAX_CALL_DEPTH.get().max(1) as usize,
+        max_ast_nodes: GUC_MAX_AST_NODES.get().max(1) as usize,
+        max_arena_cells: GUC_MAX_ARENA_CELLS.get().max(1) as usize,
+    }
+}
+
+type ModuleKey = (String, String);
+
+#[derive(Default)]
+struct ModuleCache {
+    committed: HashMap<ModuleKey, Rc<CompiledModule>>,
+    pending: HashMap<ModuleKey, Rc<CompiledModule>>,
+    xact_callbacks_registered: bool,
+}
+
 thread_local! {
-    /// Maps each module name to the SHA-256 content hash of the `CompiledModule` whose schema
-    /// was last verified in this PostgreSQL backend. Verification runs lazily on first use (and
-    /// again whenever the module's stored content hash changes) rather than in `_PG_init()`,
-    /// because `_PG_init()` has no database connection under `shared_preload_libraries` (and
-    /// `rpcql.modules` may not exist yet during `CREATE EXTENSION`).
-    static VERIFIED_MODULES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// Per-backend cache of verified, deserialized `CompiledModule`s keyed by
+    /// `(module_name, content_hash)`. Entries inserted during an uncommitted transaction live
+    /// in `pending` until commit so rolled-back transactions cannot poison the cache.
+    static MODULE_CACHE: RefCell<ModuleCache> = RefCell::new(ModuleCache::default());
+}
+
+fn register_cache_xact_callbacks() {
+    pgrx::register_xact_callback(pgrx::PgXactCallbackEvent::Commit, || {
+        MODULE_CACHE.with(|c| {
+            if let Ok(mut cache) = c.try_borrow_mut() {
+                let pending = std::mem::take(&mut cache.pending);
+                cache.committed.extend(pending);
+                cache.xact_callbacks_registered = false;
+            }
+        });
+    });
+    pgrx::register_xact_callback(pgrx::PgXactCallbackEvent::Abort, || {
+        MODULE_CACHE.with(|c| {
+            if let Ok(mut cache) = c.try_borrow_mut() {
+                cache.pending.clear();
+                cache.xact_callbacks_registered = false;
+            }
+        });
+    });
 }
 
 pgrx::extension_sql!(
     r#"
     CREATE SCHEMA IF NOT EXISTS rpcql;
     CREATE TABLE IF NOT EXISTS rpcql.modules (
-        name TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
         format_version INTEGER NOT NULL,
-        payload JSONB NOT NULL
+        payload JSONB NOT NULL,
+        PRIMARY KEY (name, content_hash)
     );
     "#,
     name = "rpcql_modules_table",
@@ -45,69 +137,97 @@ mod rpcql {
 
     /// Executes a compiled `rpcql` query stored in `rpcql.modules`.
     ///
-    /// Called by the typed `CREATE OR REPLACE FUNCTION rpcql."<query>"(...)` wrappers
-    /// emitted by `rpcqlc compile --dialect postgres --pg-sql-out ...`.
+    /// Called by the typed `CREATE OR REPLACE FUNCTION` wrappers emitted by
+    /// `rpcqlc compile --dialect postgres --pg-sql-out ...`.
     #[pg_extern(name = "_exec", stable)]
     fn rpcql_exec(
         module_name: &str,
+        content_hash: &str,
         query_name: &str,
         args: pgrx::JsonB,
     ) -> pgrx::iter::SetOfIterator<'static, pgrx::JsonB> {
-        let rows = match crate::exec_inner(module_name, query_name, args.0) {
+        let rows = match crate::exec_inner(module_name, content_hash, query_name, args.0) {
             Ok(rows) => rows,
             Err(msg) => pgrx::error!("rpcql: {msg}"),
         };
         pgrx::iter::SetOfIterator::new(rows)
     }
 
-    /// Verifies that the live PostgreSQL catalog is compatible with `module_name`'s
+    /// Verifies that the live PostgreSQL catalog is compatible with `(module_name, content_hash)`'s
     /// `referenced_schema` (ignoring extra columns and allowing `Maybe<T>` -> `T`), raising a
     /// PostgreSQL `ERROR` on mismatch. Always bypasses and updates the per-backend cache.
     #[pg_extern(name = "check_schema", stable)]
-    fn rpcql_check_schema(module_name: &str) {
-        let res = crate::load_module(module_name).and_then(|(m, hash)| {
+    fn rpcql_check_schema(module_name: &str, content_hash: &str) {
+        let key = (module_name.to_string(), content_hash.to_string());
+        let res = crate::load_module_uncached(module_name, content_hash).and_then(|m| {
             crate::verify_live_module_schema(&m)?;
-            Ok(hash)
+            Ok(std::rc::Rc::new(m))
         });
         match res {
-            Ok(hash) => {
-                crate::VERIFIED_MODULES.with(|m| {
-                    m.borrow_mut().insert(module_name.to_string(), hash);
-                });
+            Ok(module) => {
+                crate::cache_verified_module(key, module);
             }
             Err(msg) => {
-                crate::VERIFIED_MODULES.with(|m| m.borrow_mut().remove(module_name));
+                crate::MODULE_CACHE.with(|c| {
+                    let mut cache = c.borrow_mut();
+                    cache.committed.remove(&key);
+                    cache.pending.remove(&key);
+                });
                 pgrx::error!("rpcql: {msg}");
             }
         }
     }
 }
 
-fn ensure_schema_verified(
+fn cache_verified_module(key: ModuleKey, module: Rc<CompiledModule>) {
+    let need_callbacks = MODULE_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.pending.insert(key, module);
+        if !cache.xact_callbacks_registered {
+            cache.xact_callbacks_registered = true;
+            true
+        } else {
+            false
+        }
+    });
+    if need_callbacks {
+        register_cache_xact_callbacks();
+    }
+}
+
+fn get_verified_module(
     module_name: &str,
     content_hash: &str,
-    module: &CompiledModule,
-) -> Result<(), String> {
-    let already_verified = VERIFIED_MODULES
-        .with(|m| m.borrow().get(module_name).map(String::as_str) == Some(content_hash));
-    if already_verified {
-        return Ok(());
-    }
-    verify_live_module_schema(module)?;
-    VERIFIED_MODULES.with(|m| {
-        m.borrow_mut()
-            .insert(module_name.to_string(), content_hash.to_string());
+) -> Result<Rc<CompiledModule>, String> {
+    let cached = MODULE_CACHE.with(|c| {
+        let cache = c.borrow();
+        let key = (module_name.to_string(), content_hash.to_string());
+        cache
+            .committed
+            .get(&key)
+            .or_else(|| cache.pending.get(&key))
+            .cloned()
     });
-    Ok(())
+    if let Some(module) = cached {
+        return Ok(module);
+    }
+    let module = load_module_uncached(module_name, content_hash)?;
+    verify_live_module_schema(&module)?;
+    let rc = Rc::new(module);
+    cache_verified_module(
+        (module_name.to_string(), content_hash.to_string()),
+        Rc::clone(&rc),
+    );
+    Ok(rc)
 }
 
 fn exec_inner(
     module_name: &str,
+    content_hash: &str,
     query_name: &str,
     args_json: serde_json::Value,
 ) -> Result<Vec<pgrx::JsonB>, String> {
-    let (module, content_hash) = load_module(module_name)?;
-    ensure_schema_verified(module_name, &content_hash, &module)?;
+    let module = get_verified_module(module_name, content_hash)?;
 
     let query = module
         .queries
@@ -116,7 +236,7 @@ fn exec_inner(
         .ok_or_else(|| format!("unknown query `{query_name}` in module `{module_name}`"))?;
     let typed_args = decode_query_args_json(&module, query, &args_json)?;
 
-    let interp = Interpreter::new(&module, &PgRuntime);
+    let interp = Interpreter::new(&module, &PgRuntime).with_budgets(current_budgets());
     let eval_out = interp
         .eval_query(query_name, typed_args)
         .map_err(|e| format!("script error: {e}"))?;
@@ -149,8 +269,8 @@ fn exec_inner(
     })
 }
 
-fn load_module(module_name: &str) -> Result<(CompiledModule, String), String> {
-    let payload_json = load_module_payload(module_name)?;
+fn load_module_uncached(module_name: &str, expected_hash: &str) -> Result<CompiledModule, String> {
+    let payload_json = load_module_payload(module_name, expected_hash)?;
     let module: CompiledModule = serde_json::from_value(payload_json)
         .map_err(|e| format!("failed to deserialize module `{module_name}`: {e}"))?;
     if module.format_version != FORMAT_VERSION {
@@ -165,10 +285,15 @@ fn load_module(module_name: &str) -> Result<(CompiledModule, String), String> {
             module.dialect
         ));
     }
-    let hash = module
+    let actual_hash = module
         .content_hash()
         .map_err(|e| format!("failed to hash module `{module_name}`: {e}"))?;
-    Ok((module, hash))
+    if actual_hash != expected_hash {
+        return Err(format!(
+            "module `{module_name}` content hash mismatch: expected `{expected_hash}`, payload hashes to `{actual_hash}`"
+        ));
+    }
+    Ok(module)
 }
 
 fn introspect_tables(catalog: &Catalog) -> Result<Vec<PgColumnInfo>, String> {
@@ -226,20 +351,26 @@ fn verify_live_module_schema(module: &CompiledModule) -> Result<(), String> {
     Ok(())
 }
 
-fn load_module_payload(module_name: &str) -> Result<serde_json::Value, String> {
+fn load_module_payload(
+    module_name: &str,
+    content_hash: &str,
+) -> Result<serde_json::Value, String> {
     let found: Option<pgrx::JsonB> = pgrx::Spi::connect(|client| {
-        let args = [pgrx::datum::DatumWithOid::from(module_name)];
+        let args = [
+            pgrx::datum::DatumWithOid::from(module_name),
+            pgrx::datum::DatumWithOid::from(content_hash),
+        ];
         let table = client.select(
-            "SELECT payload FROM rpcql.modules WHERE name = $1",
+            "SELECT payload FROM rpcql.modules WHERE name = $1 AND content_hash = $2",
             Some(1),
             &args,
         )?;
         table.first().get_one::<pgrx::JsonB>()
     })
     .map_err(|e| format!("failed to load module `{module_name}`: {e}"))?;
-    found
-        .map(|jb| jb.0)
-        .ok_or_else(|| format!("module `{module_name}` is not installed in rpcql.modules"))
+    found.map(|jb| jb.0).ok_or_else(|| {
+        format!("module `{module_name}` (hash `{content_hash}`) is not installed in rpcql.modules")
+    })
 }
 
 fn build_spi_args(
@@ -251,15 +382,13 @@ fn build_spi_args(
         let arg = match binding {
             ParamBinding::Whole(idx) => match &params[*idx] {
                 ParamValue::Scalar(s) => scalar_to_spi_arg(s),
-                ParamValue::Unknown => {
-                    pgrx::datum::DatumWithOid::null_oid(pgrx::pg_sys::UNKNOWNOID)
-                }
+                ParamValue::Unknown => pgrx::datum::DatumWithOid::null::<String>(),
                 ParamValue::List(items) => list_to_spi_arg(items)?,
             },
             ParamBinding::ListElem { param, index } => match &params[*param] {
                 ParamValue::List(items) => match &items[*index] {
                     Some(s) => scalar_to_spi_arg(s),
-                    None => pgrx::datum::DatumWithOid::null_oid(pgrx::pg_sys::UNKNOWNOID),
+                    None => pgrx::datum::DatumWithOid::null::<String>(),
                 },
                 _ => return Err("expected list param for ListElem binding".to_string()),
             },
@@ -274,6 +403,9 @@ fn scalar_to_spi_arg(s: &PgScalar) -> pgrx::datum::DatumWithOid<'static> {
         PgScalar::Bool(b) => pgrx::datum::DatumWithOid::from(*b),
         PgScalar::Int(i) => pgrx::datum::DatumWithOid::from(*i),
         PgScalar::Float8(f) => pgrx::datum::DatumWithOid::from(*f),
+        // Non-primitive scalars (and all `Maybe<T>` params) carry an explicit
+        // `CAST($k AS <TYPE>)` emitted by `rpcql-pg`, and `text`-mapped columns (including
+        // PostgreSQL ENUMs) are cast to `TEXT` at scan time.
         PgScalar::Text(t)
         | PgScalar::Numeric(t)
         | PgScalar::Uuid(t)
@@ -375,7 +507,7 @@ fn list_to_spi_arg(
 mod tests {
     use pgrx::prelude::*;
     use rpcql_core::Dialect;
-    use rpcql_pg::{emit_sql_wrappers, PgDialect};
+    use rpcql_pg::{emit_sql_wrappers, emit_sql_wrappers_versioned, PgDialect};
 
     const TEST_DDL: &str = r#"
 CREATE TYPE user_status AS ENUM ('active', 'paused');
@@ -476,9 +608,10 @@ INSERT INTO orders (order_id, user_id, amount) VALUES
 
     #[pg_test]
     fn end_to_end_generated_wrappers_and_schema_check() {
-        install_fixture("e2e_mod");
+        let module = install_fixture("e2e_mod");
+        let hash = module.content_hash().unwrap();
 
-        pgrx::Spi::run("SELECT rpcql.check_schema('e2e_mod');").unwrap();
+        pgrx::Spi::run(&format!("SELECT rpcql.check_schema('e2e_mod', '{hash}');")).unwrap();
 
         let summary: Vec<(i64, String, i64, Option<i64>)> = pgrx::Spi::connect(|client| {
             let table = client.select(
@@ -606,27 +739,250 @@ INSERT INTO orders (order_id, user_id, amount) VALUES
     }
 
     #[pg_test]
-    fn schema_verified_once_per_backend_and_invalidated_by_content_hash() {
-        let mut module = install_fixture("once_mod");
+    fn schema_verified_once_per_backend_and_keyed_by_content_hash() {
+        let module_v1 = install_fixture("once_mod");
+        let hash_v1 = module_v1.content_hash().unwrap();
         let c1 = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.by_ids(ARRAY[1]::bigint[])")
             .unwrap();
         assert_eq!(c1, Some(1));
 
-        // Dropping a referenced column `age` is not re-checked while the module hash is unchanged.
+        // Dropping a referenced column `age` is not re-checked while `(name, hash_v1)` is cached.
         pgrx::Spi::run("ALTER TABLE users DROP COLUMN age;").unwrap();
         let c2 = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.by_ids(ARRAY[1]::bigint[])")
             .unwrap();
         assert_eq!(c2, Some(1));
 
-        // Updating the stored module changes its content hash, triggering re-verification.
-        module.queries[0].doc = Some("Updated doc".to_string());
-        let updated_json = serde_json::to_string(&module).unwrap();
-        pgrx::Spi::run(&format!(
-            "UPDATE rpcql.modules SET payload = '{updated_json}'::jsonb WHERE name = 'once_mod'"
-        ))
-        .unwrap();
-        let err = crate::exec_inner("once_mod", "by_ids", serde_json::json!([[1]])).unwrap_err();
+        // Installing a v2 module with a different content hash misses the cache and fails fast.
+        let mut module_v2 = module_v1;
+        module_v2.queries[0].doc = Some("Updated doc".to_string());
+        let hash_v2 = module_v2.content_hash().unwrap();
+        assert_ne!(hash_v1, hash_v2);
+        let wrappers_v2 = emit_sql_wrappers("once_mod", &module_v2).unwrap();
+        pgrx::Spi::run(&wrappers_v2).unwrap();
+        let err = crate::exec_inner("once_mod", &hash_v2, "by_ids", serde_json::json!([[1]]))
+            .unwrap_err();
         assert!(err.contains("missing column `users.age`"), "got: {err}");
+    }
+
+    #[pg_test]
+    fn postgres_type_matrix_joins_and_null_in_lists() {
+        let ddl = r#"
+CREATE TYPE color AS ENUM ('red', 'blue');
+
+CREATE TABLE things (
+    id BIGSERIAL PRIMARY KEY,
+    flag BOOLEAN NOT NULL,
+    ratio DOUBLE PRECISION NOT NULL,
+    price NUMERIC(10, 2) NOT NULL,
+    label TEXT NOT NULL,
+    raw BYTEA NOT NULL,
+    uid UUID NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    tstz TIMESTAMPTZ NOT NULL,
+    d DATE NOT NULL,
+    tm TIME NOT NULL,
+    iv INTERVAL NOT NULL,
+    js JSON NOT NULL,
+    jsb JSONB NOT NULL,
+    ip INET NOT NULL,
+    c color NOT NULL
+);
+
+CREATE TABLE left_t (k INT PRIMARY KEY, lv TEXT NOT NULL);
+CREATE TABLE right_t (k INT PRIMARY KEY, rv TEXT NOT NULL);
+"#;
+        pgrx::Spi::run(ddl).unwrap();
+        pgrx::Spi::run(
+            r#"
+INSERT INTO things (flag, ratio, price, label, raw, uid, ts, tstz, d, tm, iv, js, jsb, ip, c) VALUES (
+    true,
+    1.5,
+    19.99,
+    'widget',
+    E'\\xdeadbeef'::bytea,
+    '550e8400-e29b-41d4-a716-446655440000'::uuid,
+    '2026-01-02 03:04:05'::timestamp,
+    '2026-01-02 03:04:05+00'::timestamptz,
+    '2026-01-02'::date,
+    '03:04:05'::time,
+    '1 day 2 hours'::interval,
+    '{"a":1}'::json,
+    '{"b":2}'::jsonb,
+    '10.0.0.1'::inet,
+    'red'::color
+);
+INSERT INTO left_t VALUES (1, 'l1'), (2, 'l2');
+INSERT INTO right_t VALUES (2, 'r2'), (3, 'r3');
+"#,
+        )
+        .unwrap();
+
+        let src = r#"
+import table things;
+import table left_t;
+import table right_t;
+
+query match_all_types(
+    flag: bool,
+    ratio: float8,
+    price: numeric,
+    label: text,
+    raw: bytea,
+    uid: uuid,
+    ts: timestamp,
+    tstz: timestamptz,
+    d: date,
+    tm: time,
+    iv: interval,
+    jsb: jsonb,
+    ip: inet,
+    c: text,
+    colors: List<text>,
+    uids: List<uuid>,
+) {
+    things
+        .filter(\t ->
+            t.flag == flag
+            && t.ratio == ratio
+            && t.price == price
+            && t.label == label
+            && t.raw == raw
+            && t.uid == uid
+            && t.ts == ts
+            && t.tstz == tstz
+            && t.d == d
+            && t.tm == tm
+            && t.iv == iv
+            && t.jsb == jsb
+            && t.ip == ip
+            && t.c == c
+            && t.c in colors
+            && t.uid in uids
+        )
+        .map(\t -> {
+            id: t.id,
+            raw: t.raw,
+            uid: t.uid,
+            price: t.price,
+            jsb: t.jsb,
+            echo: label,
+        })
+}
+
+query with_maybe_ids(ids: List<Maybe<int>>) {
+    things.filter(\t -> t.id in ids).map(\t -> { id: t.id })
+}
+
+query count_only() {
+    things.aggregate(\_ -> { n: count() })
+}
+
+query outer_j() {
+    left_t.outer_join(right_t, \(l, r) -> l.k == r.k).sort(:k asc).map(\r -> { k: r.k, lv: r.lv, rv: r.rv })
+}
+
+query right_j() {
+    left_t.right_join(right_t, \(l, r) -> l.k == r.k).sort(:k asc).map(\r -> { k: r.k })
+}
+"#;
+        let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+        let compiled = rpcql_compiler::compile(src, &cat, &PgDialect).unwrap_or_else(|errs| {
+            panic!(
+                "compile failed:\n{}",
+                errs.iter().map(|e| e.format(src)).collect::<Vec<_>>().join("\n")
+            )
+        });
+        let wrappers = emit_sql_wrappers("types_mod", &compiled.module).unwrap();
+        pgrx::Spi::run(&wrappers).unwrap();
+
+        let (raw, echo): (Option<Vec<u8>>, Option<String>) = pgrx::Spi::get_two(
+            r#"SELECT raw, echo FROM rpcql.match_all_types(
+                true,
+                1.5,
+                19.99,
+                'widget',
+                E'\\xdeadbeef'::bytea,
+                '550e8400-e29b-41d4-a716-446655440000'::uuid,
+                '2026-01-02 03:04:05'::timestamp,
+                '2026-01-02 03:04:05+00'::timestamptz,
+                '2026-01-02'::date,
+                '03:04:05'::time,
+                '1 day 2 hours'::interval,
+                '{"b":2}'::jsonb,
+                '10.0.0.1'::inet,
+                'red',
+                ARRAY['red', 'blue']::text[],
+                ARRAY['550e8400-e29b-41d4-a716-446655440000'::uuid]
+            )"#,
+        )
+        .unwrap();
+        assert_eq!(raw.as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
+        assert_eq!(echo.as_deref(), Some("widget"));
+
+        // `in` list with NULL + match returns 1; all-NULL returns 0.
+        let one = pgrx::Spi::get_one::<i64>(
+            "SELECT count(*) FROM rpcql.with_maybe_ids(ARRAY[1, NULL]::bigint[])",
+        )
+        .unwrap();
+        assert_eq!(one, Some(1));
+        let zero = pgrx::Spi::get_one::<i64>(
+            "SELECT count(*) FROM rpcql.with_maybe_ids(ARRAY[NULL, NULL]::bigint[])",
+        )
+        .unwrap();
+        assert_eq!(zero, Some(0));
+
+        // `count()`-only query works even when a column is dropped.
+        let cnt = pgrx::Spi::get_one::<i64>("SELECT n FROM rpcql.count_only()").unwrap();
+        assert_eq!(cnt, Some(1));
+
+        let outer_cnt = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.outer_j()").unwrap();
+        assert_eq!(outer_cnt, Some(3));
+        let right_cnt = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.right_j()").unwrap();
+        assert_eq!(right_cnt, Some(2));
+    }
+
+    #[pg_test]
+    fn versioned_wrappers_coexist_and_guc_budgets_apply() {
+        pgrx::Spi::run("CREATE TABLE items (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        pgrx::Spi::run("INSERT INTO items (name) VALUES ('one');").unwrap();
+
+        let ddl = "CREATE TABLE items (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL);";
+        let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+
+        let m1 = rpcql_compiler::compile(
+            r#"import table items; query get_one() { items.map(\i -> { id: i.id }) }"#,
+            &cat,
+            &PgDialect,
+        )
+        .unwrap();
+        let m2 = rpcql_compiler::compile(
+            r#"import table items; query get_one() { items.map(\i -> { id: i.id, name: i.name }) }
+               query spin(n: int) { var i = 0; while i < n { i = i + 1; } items.map(\x -> { id: x.id }) }"#,
+            &cat,
+            &PgDialect,
+        )
+        .unwrap();
+
+        let h1 = m1.module.content_hash().unwrap();
+        let h2 = m2.module.content_hash().unwrap();
+        let s1 = format!("rpcql_{}", &h1[..12]);
+        let s2 = format!("rpcql_{}", &h2[..12]);
+
+        pgrx::Spi::run(&emit_sql_wrappers_versioned("app", &m1.module).unwrap()).unwrap();
+        pgrx::Spi::run(&emit_sql_wrappers_versioned("app", &m2.module).unwrap()).unwrap();
+
+        // Both return shapes coexist without `cannot change return type of existing function`.
+        let id1 = pgrx::Spi::get_one::<i64>(&format!("SELECT id FROM \"{s1}\".get_one()")).unwrap();
+        let (id2, name2): (Option<i64>, Option<String>) =
+            pgrx::Spi::get_two(&format!("SELECT id, name FROM \"{s2}\".get_one()")).unwrap();
+        assert_eq!(id1, Some(1));
+        assert_eq!((id2, name2.as_deref()), (Some(1), Some("one")));
+
+        // GUC budget caps script execution.
+        pgrx::Spi::run("SET LOCAL rpcql.max_steps = 5;").unwrap();
+        let err = crate::exec_inner("app", &h2, "spin", serde_json::json!([1000])).unwrap_err();
+        assert!(err.contains("step budget"), "got: {err}");
     }
 }
 

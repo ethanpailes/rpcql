@@ -334,3 +334,42 @@ query cte_and_ptr() {
     assert!(exec.sql.starts_with("WITH "), "expected CTE in SQL, got: {}", exec.sql);
     assert_eq!(exec.rows.len(), 2);
 }
+
+#[test]
+fn sqlite_prunes_unused_columns_and_verifies_schema() {
+    let (conn, cat) = setup_db();
+    let src = r#"
+import table users;
+query names() {
+    users.sort(:user_id asc).map(\u -> { name: u.name })
+}
+"#;
+    let compiled = compile(src, &cat, &SqliteDialect).unwrap();
+    let runner = SqliteRunner::new(&conn);
+    assert_eq!(runner.execute(&compiled.module, "names", vec![]).unwrap().len(), 3);
+
+    // Dropping an unreferenced column (`age`) and adding a new column stays compatible and runnable.
+    conn.execute_batch("ALTER TABLE users DROP COLUMN age; ALTER TABLE users ADD COLUMN bio TEXT;")
+        .unwrap();
+    let fresh_runner = SqliteRunner::new(&conn);
+    let exec = fresh_runner
+        .execute_with_sql(&compiled.module, "names", vec![])
+        .unwrap();
+    assert!(!exec.sql.contains("\"age\""), "expected pruned SQL, got: {}", exec.sql);
+    assert_eq!(exec.rows.len(), 3);
+
+    // Dropping a referenced column (`name`) fails schema verification on a fresh runner.
+    conn.execute_batch("ALTER TABLE users DROP COLUMN name;").unwrap();
+    let err = SqliteRunner::new(&conn)
+        .execute(&compiled.module, "names", vec![])
+        .unwrap_err();
+    assert!(err.to_string().contains("missing column `users.name`"), "got: {err}");
+
+    // Dialect/version mismatch is rejected.
+    let mut bad_mod = compiled.module.clone();
+    bad_mod.dialect = "postgres".to_string();
+    assert!(runner.verify_schema(&bad_mod).is_err());
+    let mut bad_ver = compiled.module;
+    bad_ver.format_version = 999;
+    assert!(runner.verify_schema(&bad_ver).is_err());
+}

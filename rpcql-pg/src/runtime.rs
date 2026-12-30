@@ -394,7 +394,11 @@ fn decode_scalar(name: &str, jv: &serde_json::Value) -> Result<PgScalar, String>
                     .collect::<Result<Vec<u8>, _>>()?;
                 Ok(PgScalar::Bytea(bytes))
             } else if let Some(s) = jv.as_str() {
-                Ok(PgScalar::Bytea(s.as_bytes().to_vec()))
+                if let Some(hex) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("\\X")) {
+                    Ok(PgScalar::Bytea(decode_hex(hex)?))
+                } else {
+                    Ok(PgScalar::Bytea(s.as_bytes().to_vec()))
+                }
             } else {
                 Err(format!("expected bytea, got {jv}"))
             }
@@ -406,5 +410,30 @@ fn decode_scalar(name: &str, jv: &serde_json::Value) -> Result<PgScalar, String>
                 .map(String::from)
                 .unwrap_or_else(|| jv.to_string()),
         }),
+    }
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(format!("invalid bytea hex string (odd length): `{hex}`"));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])
+            .ok_or_else(|| format!("invalid hex digit in bytea: `{}`", pair[0] as char))?;
+        let lo = hex_nibble(pair[1])
+            .ok_or_else(|| format!("invalid hex digit in bytea: `{}`", pair[1] as char))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }

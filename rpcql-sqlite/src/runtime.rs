@@ -1,11 +1,12 @@
-use crate::dialect::SqliteDialect;
+use crate::dialect::{introspect_connection, SqliteDialect};
 use rpcql_core::{
     BinOp, CompiledModule, Dialect, DialectError, HostRuntime, Literal, ParamBinding, ParamShape,
-    ParamValue, SqlQuery, Type, UnOp,
+    ParamValue, SchemaMismatchError, SqlQuery, Type, UnOp, FORMAT_VERSION,
 };
 use rpcql_interp::{Budgets, Interpreter, RuntimeError, Value};
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +141,8 @@ impl HostRuntime for SqliteRuntime {
 
 #[derive(Debug)]
 pub enum SqliteError {
+    Module(String),
+    Schema(SchemaMismatchError),
     Runtime(RuntimeError),
     Dialect(DialectError),
     Sqlite(rusqlite::Error),
@@ -149,6 +152,8 @@ pub enum SqliteError {
 impl fmt::Display for SqliteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Module(msg) => write!(f, "module error: {msg}"),
+            Self::Schema(e) => write!(f, "{e}"),
             Self::Runtime(e) => write!(f, "script error: {e}"),
             Self::Dialect(e) => write!(f, "sql lowering error: {e}"),
             Self::Sqlite(e) => write!(f, "sqlite error: {e}"),
@@ -189,6 +194,7 @@ pub struct QueryExecution {
 pub struct SqliteRunner<'a> {
     conn: &'a rusqlite::Connection,
     budgets: Budgets,
+    verified_hashes: RefCell<HashSet<String>>,
 }
 
 impl<'a> SqliteRunner<'a> {
@@ -196,12 +202,50 @@ impl<'a> SqliteRunner<'a> {
         Self {
             conn,
             budgets: Budgets::default(),
+            verified_hashes: RefCell::new(HashSet::new()),
         }
     }
 
     pub fn with_budgets(mut self, budgets: Budgets) -> Self {
         self.budgets = budgets;
         self
+    }
+
+    /// Verifies `module`'s format version, dialect, and `referenced_schema` against the open
+    /// SQLite connection, bypassing and updating the per-runner cache.
+    pub fn verify_schema(&self, module: &CompiledModule) -> Result<(), SqliteError> {
+        check_module_header(module)?;
+        let hash = module
+            .content_hash()
+            .map_err(|e| SqliteError::Module(format!("failed to hash module: {e}")))?;
+        let actual = introspect_connection(self.conn)?;
+        match module.referenced_schema.verify_against(&actual) {
+            Ok(()) => {
+                self.verified_hashes.borrow_mut().insert(hash);
+                Ok(())
+            }
+            Err(err) => {
+                self.verified_hashes.borrow_mut().remove(&hash);
+                Err(SqliteError::Schema(err))
+            }
+        }
+    }
+
+    fn ensure_verified(&self, module: &CompiledModule) -> Result<(), SqliteError> {
+        check_module_header(module)?;
+        let hash = module
+            .content_hash()
+            .map_err(|e| SqliteError::Module(format!("failed to hash module: {e}")))?;
+        if self.verified_hashes.borrow().contains(&hash) {
+            return Ok(());
+        }
+        let actual = introspect_connection(self.conn)?;
+        module
+            .referenced_schema
+            .verify_against(&actual)
+            .map_err(SqliteError::Schema)?;
+        self.verified_hashes.borrow_mut().insert(hash);
+        Ok(())
     }
 
     pub fn execute(
@@ -219,6 +263,7 @@ impl<'a> SqliteRunner<'a> {
         query: &str,
         args: Vec<Value<SqliteScalar>>,
     ) -> Result<QueryExecution, SqliteError> {
+        self.ensure_verified(module)?;
         let interp = Interpreter::new(module, &SqliteRuntime).with_budgets(self.budgets);
         let eval_out = interp.eval_query(query, args)?;
         let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
@@ -285,6 +330,22 @@ impl<'a> SqliteRunner<'a> {
 
         Ok(QueryExecution { sql, rows })
     }
+}
+
+fn check_module_header(module: &CompiledModule) -> Result<(), SqliteError> {
+    if module.format_version != FORMAT_VERSION {
+        return Err(SqliteError::Module(format!(
+            "module format_version {} does not match runtime {FORMAT_VERSION}",
+            module.format_version
+        )));
+    }
+    if module.dialect != "sqlite" {
+        return Err(SqliteError::Module(format!(
+            "module targets dialect `{}`, expected `sqlite`",
+            module.dialect
+        )));
+    }
+    Ok(())
 }
 
 fn decode_value(raw: rusqlite::types::Value, expected: &Type) -> Result<Value<SqliteScalar>, SqliteError> {

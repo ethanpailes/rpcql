@@ -253,7 +253,11 @@ query cte_and_setop() {
             Value::Scalar(PgScalar::Int(2)),
         ])],
     );
-    assert!(nonempty.sql.contains("= ANY($1)"), "got: {}", nonempty.sql);
+    assert!(
+        nonempty.sql.contains("= ANY(CAST($1 AS BIGINT[]))"),
+        "got: {}",
+        nonempty.sql
+    );
     assert_eq!(nonempty.param_bindings, vec![ParamBinding::Whole(0)]);
 
     let empty = lower_query(&cat, src, "by_ids", vec![Value::List(vec![])]);
@@ -395,7 +399,10 @@ query find_marker() {
     assert!(sql.contains("$rpcql_1$"), "expected fallback dollar tag, got:\n{sql}");
     assert!(sql.contains("CREATE OR REPLACE FUNCTION rpcql.\"find_marker\"()"));
     assert!(sql.contains("RETURNS TABLE (\"id\" BIGINT, \"label\" TEXT)"));
-    assert!(sql.contains("FROM rpcql._exec('my_app', 'find_marker', jsonb_build_array()) AS _row;"));
+    let hash = compiled.module.content_hash().unwrap();
+    assert!(sql.contains(&format!(
+        "FROM rpcql._exec('my_app', '{hash}', 'find_marker', jsonb_build_array()) AS _row;"
+    )));
     assert_valid_pg_sql(&sql);
 }
 
@@ -528,4 +535,22 @@ CREATE TABLE comments (
     attach_full_schema_hint(&mut compat_err, &roundtrip.schema, &widened_rows);
     let msg = compat_err.to_string();
     assert!(msg.contains("1 additional difference"), "got: {msg}");
+}
+
+#[test]
+fn bytea_decodes_postgres_hex_format() {
+    let cat = PgDialect
+        .load_schema_ddl("CREATE TABLE b (id INT PRIMARY KEY, data BYTEA NOT NULL);")
+        .unwrap();
+    let compiled = compile(
+        r#"import table b; query q(d: bytea) { b.filter(\x -> x.data == d).map(\x -> { id: x.id }) }"#,
+        &cat,
+        &PgDialect,
+    )
+    .unwrap();
+    let q = &compiled.module.queries[0];
+    let decoded = decode_query_args_json(&compiled.module, q, &json!(["\\xdeadBEEF"])).unwrap();
+    assert_eq!(decoded, vec![Value::Scalar(PgScalar::Bytea(vec![0xde, 0xad, 0xbe, 0xef]))]);
+    assert!(decode_query_args_json(&compiled.module, q, &json!(["\\x123"])).is_err());
+    assert!(decode_query_args_json(&compiled.module, q, &json!(["\\xzz"])).is_err());
 }

@@ -4,6 +4,7 @@ pub mod hash;
 pub mod interface;
 pub mod ir;
 pub mod ops;
+pub mod prune;
 pub mod span;
 pub mod types;
 
@@ -23,6 +24,7 @@ pub use ir::{
     ScalarIr, ScalarIrKind, ScriptFn, ScriptQuery, SortKeyIr, StmtIr,
 };
 pub use ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
+pub use prune::{compute_needed_cols, expand_record};
 pub use span::{Span, Spanned};
 pub use types::{
     EnumDef, EnumId, EnumVariantDef, EnumVariantKind, FnId, LocalId, QueryId, RecordType, RelId,
