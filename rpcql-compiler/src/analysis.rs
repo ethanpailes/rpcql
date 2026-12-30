@@ -1,8 +1,8 @@
 use crate::diag::Diagnostic;
 use rpcql_core::{
     BlockIr, Catalog, CompiledModule, EnumVariantInitIr, EnumVariantPatternIr, ExprIr, ExprIrKind,
-    FnId, LValueIr, LocalId, PatternIr, QueryCallbackIr, QueryParamIr, RelOpIr, RowId, ScalarIr,
-    ScalarIrKind, ScriptFn, SetOpKind, Span, StmtIr, TableSchema, Type,
+    FnId, InsertSourceIr, LValueIr, LocalId, PatternIr, QueryCallbackIr, QueryParamIr, RelOpIr,
+    RowId, ScalarIr, ScalarIrKind, ScriptFn, SetOpKind, Span, StmtIr, TableSchema, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -20,10 +20,15 @@ pub fn analyze_module(
         fns,
         referenced: BTreeMap::new(),
         call_stack: HashSet::new(),
+        errors: Vec::new(),
+        current_span: Span::new(0, 0),
     };
-    let mut errors = Vec::new();
 
     for q in &module.queries {
+        analyzer.current_span = query_spans
+            .get(q.name.as_str())
+            .copied()
+            .unwrap_or_else(|| Span::new(0, 0));
         let mut locals = HashMap::new();
         let mut escaped = HashSet::new();
         let mut return_val: Option<AbsVal<'_>> = None;
@@ -40,11 +45,8 @@ pub fn analyze_module(
             // Any column surviving to the query output is referenced.
             analyzer.mark_all(&info);
             if info.shape == RelShape::Implicit {
-                let span = query_spans
-                    .get(q.name.as_str())
-                    .copied()
-                    .unwrap_or_else(|| Span::new(0, 0));
-                errors.push(
+                let span = analyzer.current_span;
+                analyzer.errors.push(
                     Diagnostic::error(
                         span,
                         format!(
@@ -58,8 +60,19 @@ pub fn analyze_module(
         }
     }
 
-    if !errors.is_empty() {
-        return Err(errors);
+    for m in &module.modifications {
+        analyzer.current_span = query_spans
+            .get(m.name.as_str())
+            .copied()
+            .unwrap_or_else(|| Span::new(0, 0));
+        let mut locals = HashMap::new();
+        let mut escaped = HashSet::new();
+        let mut return_val: Option<AbsVal<'_>> = None;
+        let _ = analyzer.eval_block(&m.body, &mut locals, &mut escaped, &mut return_val);
+    }
+
+    if !analyzer.errors.is_empty() {
+        return Err(analyzer.errors);
     }
 
     let mut out = Catalog::new();
@@ -94,12 +107,40 @@ impl RelShape {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RelOrigin {
+    Base { table: String, filtered: bool },
+    Derived,
+}
+
+impl RelOrigin {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (
+                Self::Base {
+                    table: a,
+                    filtered: fa,
+                },
+                Self::Base {
+                    table: b,
+                    filtered: fb,
+                },
+            ) if a == b => Self::Base {
+                table: a,
+                filtered: fa && fb,
+            },
+            _ => Self::Derived,
+        }
+    }
+}
+
 type ColOrigins = BTreeSet<(String, String)>;
 
 #[derive(Debug, Clone)]
 struct RelInfo {
     cols: BTreeMap<String, ColOrigins>,
     shape: RelShape,
+    origin: RelOrigin,
 }
 
 impl RelInfo {
@@ -115,6 +156,10 @@ impl RelInfo {
         Self {
             cols,
             shape: RelShape::Implicit,
+            origin: RelOrigin::Base {
+                table: table.to_string(),
+                filtered: false,
+            },
         }
     }
 
@@ -122,11 +167,13 @@ impl RelInfo {
         Self {
             cols: BTreeMap::new(),
             shape: RelShape::Implicit,
+            origin: RelOrigin::Derived,
         }
     }
 
     fn merge(mut self, other: Self) -> Self {
         self.shape = self.shape.merge(other.shape);
+        self.origin = self.origin.merge(other.origin);
         for (k, v) in other.cols {
             self.cols.entry(k).or_default().extend(v);
         }
@@ -163,6 +210,10 @@ impl<'a> CallbackSummary<'a> {
 #[derive(Debug, Clone)]
 enum AbsVal<'a> {
     Rel(RelInfo),
+    Mod {
+        table: Option<String>,
+        has_returning: bool,
+    },
     Callback(CallbackSummary<'a>),
     Fn(FnId),
     Tuple(Vec<AbsVal<'a>>),
@@ -172,6 +223,19 @@ enum AbsVal<'a> {
 fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
     match (a, b) {
         (AbsVal::Rel(x), AbsVal::Rel(y)) => AbsVal::Rel(x.merge(y)),
+        (
+            AbsVal::Mod {
+                table: ta,
+                has_returning: ra,
+            },
+            AbsVal::Mod {
+                table: tb,
+                has_returning: rb,
+            },
+        ) => AbsVal::Mod {
+            table: if ta == tb { ta } else { None },
+            has_returning: ra || rb,
+        },
         (AbsVal::Callback(x), AbsVal::Callback(y)) => AbsVal::Callback(x.merge(y)),
         (AbsVal::Tuple(xs), AbsVal::Tuple(ys)) if xs.len() == ys.len() => AbsVal::Tuple(
             xs.into_iter()
@@ -183,6 +247,7 @@ fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
         (AbsVal::Rel(x), _) | (_, AbsVal::Rel(x)) => AbsVal::Rel(RelInfo {
             cols: x.cols,
             shape: RelShape::Implicit,
+            origin: RelOrigin::Derived,
         }),
         _ => AbsVal::Other,
     }
@@ -193,6 +258,8 @@ struct Analyzer<'a> {
     fns: HashMap<FnId, &'a ScriptFn>,
     referenced: BTreeMap<String, BTreeSet<String>>,
     call_stack: HashSet<FnId>,
+    errors: Vec<Diagnostic>,
+    current_span: Span,
 }
 
 impl<'a> Analyzer<'a> {
@@ -229,7 +296,7 @@ impl<'a> Analyzer<'a> {
                     self.mark_all_val(t);
                 }
             }
-            AbsVal::Callback(_) | AbsVal::Fn(_) | AbsVal::Other => {}
+            AbsVal::Callback(_) | AbsVal::Fn(_) | AbsVal::Mod { .. } | AbsVal::Other => {}
         }
     }
 
@@ -604,6 +671,180 @@ impl<'a> Analyzer<'a> {
                 };
                 AbsVal::Rel(self.eval_rel_op(base_rel, op, locals, escaped, return_val))
             }
+            ExprIrKind::Insert { base, source } => {
+                let bv = self.eval_expr(base, locals, escaped, return_val);
+                let table = match bv {
+                    AbsVal::Rel(RelInfo {
+                        origin: RelOrigin::Base { table, filtered: false },
+                        ..
+                    }) => Some(table),
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            self.current_span,
+                            "`insert` can only be called directly on an imported base table",
+                        ));
+                        None
+                    }
+                };
+                let mut supplied = BTreeSet::new();
+                match source {
+                    InsertSourceIr::Values(cb) => {
+                        let empty_rows = HashMap::new();
+                        if let ScalarIrKind::RecordLit(items) = &cb.body.kind {
+                            for (col, val) in items {
+                                supplied.insert(col.clone());
+                                self.mark_scalar(val, cb, &empty_rows, locals);
+                            }
+                        }
+                    }
+                    InsertSourceIr::Rel(rel_expr) => {
+                        let rv = self.eval_expr(rel_expr, locals, escaped, return_val);
+                        if let AbsVal::Rel(src) = rv {
+                            if src.shape == RelShape::Implicit {
+                                self.errors.push(Diagnostic::error(
+                                    self.current_span,
+                                    "`insert(rel)` requires an explicitly projected source relation (e.g. via `.map(\\r -> { ... })`)",
+                                ));
+                            }
+                            self.mark_all(&src);
+                            supplied.extend(src.cols.keys().cloned());
+                        }
+                        if let Type::Rel(inner) = &rel_expr.ty
+                            && let Type::Record(rec) = inner.as_ref()
+                        {
+                            supplied.extend(rec.fields.keys().cloned());
+                        }
+                    }
+                }
+                if let Some(ref tbl_name) = table {
+                    self.mark_table(tbl_name);
+                    for col in &supplied {
+                        self.referenced
+                            .entry(tbl_name.clone())
+                            .or_default()
+                            .insert(col.clone());
+                    }
+                    if let Some(tbl) = self.catalog.get(tbl_name) {
+                        for col in &supplied {
+                            if tbl.is_generated(col) {
+                                self.errors.push(Diagnostic::error(
+                                    self.current_span,
+                                    format!(
+                                        "cannot insert into generated column `{tbl_name}.{col}`"
+                                    ),
+                                ));
+                            }
+                        }
+                        for col in tbl.columns.keys() {
+                            if tbl.is_required_on_insert(col) && !supplied.contains(col) {
+                                self.errors.push(Diagnostic::error(
+                                    self.current_span,
+                                    format!(
+                                        "`insert` into `{tbl_name}` is missing required column `{col}`"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                AbsVal::Mod {
+                    table,
+                    has_returning: false,
+                }
+            }
+            ExprIrKind::Update { base, updater } => {
+                let bv = self.eval_expr(base, locals, escaped, return_val);
+                let (base_rel, table) = match bv {
+                    AbsVal::Rel(r) => {
+                        let tbl = match &r.origin {
+                            RelOrigin::Base { table, filtered: true } => Some(table.clone()),
+                            RelOrigin::Base { table, filtered: false } => {
+                                self.errors.push(Diagnostic::error(
+                                    self.current_span,
+                                    format!(
+                                        "`update` on `{table}` requires at least one `.filter(...)` (use `.filter(\\_ -> true)` to update all rows)"
+                                    ),
+                                ));
+                                Some(table.clone())
+                            }
+                            RelOrigin::Derived => {
+                                self.errors.push(Diagnostic::error(
+                                    self.current_span,
+                                    "`update` can only target a single imported base table with only `.filter(...)` operations",
+                                ));
+                                None
+                            }
+                        };
+                        (r, tbl)
+                    }
+                    _ => (RelInfo::implicit_empty(), None),
+                };
+                if let ExprIrKind::QueryCallback(cb) = &updater.kind {
+                    if is_inline_empty_updater(&cb.body) {
+                        self.errors.push(Diagnostic::error(
+                            self.current_span,
+                            "`update` callback must assign at least one column",
+                        ));
+                    }
+                }
+                let uv = self.eval_expr(updater, locals, escaped, return_val);
+                if let Some(ref tbl_name) = table {
+                    self.mark_table(tbl_name);
+                    if let AbsVal::Callback(cb_sum) = &uv
+                        && let Some(lit) = cb_sum.literal
+                    {
+                        let rows = single_row_map(&lit.param, &base_rel);
+                        self.check_and_mark_updater(&lit.body, lit, tbl_name, &rows, locals);
+                    } else if let AbsVal::Callback(cb_sum) = &uv {
+                        for f in &cb_sum.single_fields {
+                            self.mark_field(&base_rel, f);
+                        }
+                    } else {
+                        self.mark_all(&base_rel);
+                    }
+                }
+                AbsVal::Mod {
+                    table,
+                    has_returning: false,
+                }
+            }
+            ExprIrKind::Returning { base, proj } => {
+                let bv = self.eval_expr(base, locals, escaped, return_val);
+                let (table, already) = match bv {
+                    AbsVal::Mod {
+                        table,
+                        has_returning,
+                    } => (table, has_returning),
+                    _ => (None, false),
+                };
+                if already {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        "cannot call `returning` more than once on a modification",
+                    ));
+                }
+                let pv = self.eval_expr(proj, locals, escaped, return_val);
+                if let Some(ref tbl_name) = table {
+                    let tbl_rel = RelInfo::from_table(tbl_name, self.catalog);
+                    let out = self.apply_single_proj(&tbl_rel, &pv, locals);
+                    self.mark_all(&out);
+                    if out.shape == RelShape::Implicit {
+                        self.errors.push(Diagnostic::error(
+                            self.current_span,
+                            "`returning` must explicitly project its output columns (e.g. via `.returning(\\r -> { ... })`)",
+                        ));
+                    }
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        "`returning` requires a single statically known target table",
+                    ));
+                }
+                AbsVal::Mod {
+                    table,
+                    has_returning: true,
+                }
+            }
         }
     }
 
@@ -619,36 +860,52 @@ impl<'a> Analyzer<'a> {
             RelOpIr::Filter { pred } => {
                 let pv = self.eval_expr(pred, locals, escaped, return_val);
                 self.apply_single_pred(&base, &pv, locals);
-                base
+                let mut out = base;
+                if let RelOrigin::Base { filtered, .. } = &mut out.origin {
+                    *filtered = true;
+                }
+                out
             }
             RelOpIr::Sort { keys } => {
                 for k in keys {
                     self.mark_field(&base, &k.field);
                 }
-                base
+                let mut out = base;
+                out.origin = RelOrigin::Derived;
+                out
             }
             RelOpIr::Limit { count } | RelOpIr::Offset { count } => {
                 let _ = self.eval_expr(count, locals, escaped, return_val);
-                base
+                let mut out = base;
+                out.origin = RelOrigin::Derived;
+                out
             }
             RelOpIr::Distinct => {
                 self.mark_all(&base);
-                base
+                let mut out = base;
+                out.origin = RelOrigin::Derived;
+                out
             }
             RelOpIr::Map { proj } => {
                 let pv = self.eval_expr(proj, locals, escaped, return_val);
-                self.apply_single_proj(&base, &pv, locals)
+                let mut out = self.apply_single_proj(&base, &pv, locals);
+                out.origin = RelOrigin::Derived;
+                out
             }
             RelOpIr::GroupBy { keys, proj } => {
                 for k in keys {
                     self.mark_field(&base, k);
                 }
                 let cb = summarize_callback(proj, locals);
-                self.apply_single_proj(&base, &AbsVal::Callback(cb), locals)
+                let mut out = self.apply_single_proj(&base, &AbsVal::Callback(cb), locals);
+                out.origin = RelOrigin::Derived;
+                out
             }
             RelOpIr::Aggregate { proj } => {
                 let cb = summarize_callback(proj, locals);
-                self.apply_single_proj(&base, &AbsVal::Callback(cb), locals)
+                let mut out = self.apply_single_proj(&base, &AbsVal::Callback(cb), locals);
+                out.origin = RelOrigin::Derived;
+                out
             }
             RelOpIr::Join {
                 right,
@@ -665,12 +922,14 @@ impl<'a> Analyzer<'a> {
                     let pv = self.eval_expr(p, locals, escaped, return_val);
                     self.apply_pair_pred(&base, &right_rel, &pv, locals);
                 }
-                if let Some(p) = proj {
+                let mut out = if let Some(p) = proj {
                     let pv = self.eval_expr(p, locals, escaped, return_val);
                     self.apply_pair_proj(&base, &right_rel, &pv, locals)
                 } else {
                     base.merge(right_rel)
-                }
+                };
+                out.origin = RelOrigin::Derived;
+                out
             }
             RelOpIr::SetOp { kind, right } => {
                 let rv = self.eval_expr(right, locals, escaped, return_val);
@@ -682,7 +941,9 @@ impl<'a> Analyzer<'a> {
                     self.mark_all(&base);
                     self.mark_all(&right_rel);
                 }
-                base.merge(right_rel)
+                let mut out = base.merge(right_rel);
+                out.origin = RelOrigin::Derived;
+                out
             }
         }
     }
@@ -763,6 +1024,7 @@ impl<'a> Analyzer<'a> {
                         } else {
                             RelShape::Implicit
                         },
+                        origin: RelOrigin::Derived,
                     }
                 }
             }
@@ -795,6 +1057,7 @@ impl<'a> Analyzer<'a> {
                         } else {
                             RelShape::Implicit
                         },
+                        origin: RelOrigin::Derived,
                     }
                 }
             }
@@ -831,6 +1094,7 @@ impl<'a> Analyzer<'a> {
                 RelInfo {
                     cols,
                     shape: RelShape::Explicit,
+                    origin: RelOrigin::Derived,
                 }
             }
             ScalarIrKind::Row(rid) => rows
@@ -983,6 +1247,100 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+    }
+
+    fn check_and_mark_updater(
+        &mut self,
+        scalar: &'a ScalarIr,
+        cb: &'a QueryCallbackIr,
+        table: &str,
+        rows: &HashMap<RowId, &RelInfo>,
+        locals: &HashMap<LocalId, AbsVal<'a>>,
+    ) {
+        match &scalar.kind {
+            ScalarIrKind::Row(_) => {}
+            ScalarIrKind::RecordUpdate {
+                base,
+                assigns,
+                removes,
+                renames,
+            } => {
+                if !removes.is_empty() {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        format!(
+                            "`update` cannot remove columns (found `-{}`)",
+                            removes[0]
+                        ),
+                    ));
+                }
+                if let Some((from, to)) = renames.first() {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        format!(
+                            "`update` cannot rename columns (found `{from} => {to}`)"
+                        ),
+                    ));
+                }
+                for (col, expr) in assigns {
+                    if let Some(tbl) = self.catalog.get(table)
+                        && tbl.is_generated(col)
+                    {
+                        self.errors.push(Diagnostic::error(
+                            self.current_span,
+                            format!("cannot update generated column `{table}.{col}`"),
+                        ));
+                    }
+                    self.referenced
+                        .entry(table.to_string())
+                        .or_default()
+                        .insert(col.clone());
+                    self.mark_scalar(expr, cb, rows, locals);
+                }
+                self.check_and_mark_updater(base, cb, table, rows, locals);
+            }
+            ScalarIrKind::CallbackCall { capture, args } => {
+                if let Some(cap) = cb.captures.iter().find(|c| c.index == *capture)
+                    && let Some(AbsVal::Callback(callee)) = locals.get(&cap.local)
+                    && let Some(lit) = callee.literal
+                {
+                    let fallback = RelInfo::implicit_empty();
+                    let inner_rows = single_row_map(&lit.param, rows.values().next().copied().unwrap_or(&fallback));
+                    self.check_and_mark_updater(&lit.body, lit, table, &inner_rows, locals);
+                } else {
+                    for arg in args {
+                        if !matches!(arg.kind, ScalarIrKind::Row(_)) {
+                            self.mark_scalar(arg, cb, rows, locals);
+                        }
+                    }
+                }
+            }
+            ScalarIrKind::RecordLit(_) => {
+                self.errors.push(Diagnostic::error(
+                    self.current_span,
+                    "`update` callback must return a record update `r { col: val }`, not a fresh record literal",
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_inline_empty_updater(scalar: &ScalarIr) -> bool {
+    match &scalar.kind {
+        ScalarIrKind::Row(_) => true,
+        ScalarIrKind::RecordUpdate {
+            base,
+            assigns,
+            removes,
+            renames,
+        } => {
+            assigns.is_empty()
+                && removes.is_empty()
+                && renames.is_empty()
+                && is_inline_empty_updater(base)
+        }
+        _ => false,
     }
 }
 

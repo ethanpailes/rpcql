@@ -373,3 +373,132 @@ query names() {
     bad_ver.format_version = 999;
     assert!(runner.verify_schema(&bad_ver).is_err());
 }
+
+#[test]
+fn sqlite_modify_insert_update_dynamic_noop_and_returning() {
+    let ddl = "
+        CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            note TEXT,
+            status TEXT NOT NULL DEFAULT 'open'
+        );
+    ";
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(ddl).unwrap();
+
+    let src = r#"
+import schema::items;
+
+type ItemRow = { id: int, name: text, note: Maybe<text>, status: text };
+
+modify create_item(name: text, note: Maybe<text>) {
+    items.insert({ name: name, note: note }).returning(\row -> { id: row.id, status: row.status })
+}
+
+modify duplicate_open() {
+    items.insert(
+        items
+            .filter(\row -> row.status == "open")
+            .map(\row -> { name: row.name, note: row.note })
+    )
+}
+
+modify patch_item(target_id: int, new_name: Maybe<text>, new_status: Maybe<text>) {
+    var updater: \ItemRow -> ItemRow = \row -> row;
+    if let name = new_name {
+        let prev = updater;
+        updater = \row -> prev(row) { name: name };
+    }
+    if let status = new_status {
+        let prev = updater;
+        updater = \row -> prev(row) { status: status };
+    }
+    items
+        .filter(\row -> row.id == target_id)
+        .update(updater)
+}
+
+modify close_item(target_id: int) {
+    items
+        .filter(\row -> row.id == target_id)
+        .update(\row -> row { status: "closed", note: unknown })
+        .returning(\row -> { id: row.id, status: row.status, note: row.note })
+}
+"#;
+    let catalog = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = rpcql_compiler::compile(src, &catalog, &SqliteDialect).unwrap();
+    let runner = SqliteRunner::new(&conn);
+
+    let inserted = runner
+        .execute_mod_rows(
+            &compiled.module,
+            "create_item",
+            vec![
+                Value::Scalar(SqliteScalar::Text("wrench".to_string())),
+                Value::Scalar(SqliteScalar::Text("10mm".to_string())),
+            ],
+        )
+        .unwrap();
+    assert_eq!(inserted.len(), 1);
+    assert_eq!(inserted[0]["id"], Value::Scalar(SqliteScalar::Int(1)));
+    assert_eq!(
+        inserted[0]["status"],
+        Value::Scalar(SqliteScalar::Text("open".to_string()))
+    );
+
+    // Dynamic empty patch executes no SQL and returns 0.
+    let noop = runner
+        .execute_mod_with_sql(
+            &compiled.module,
+            "patch_item",
+            vec![
+                Value::Scalar(SqliteScalar::Int(1)),
+                Value::Unknown,
+                Value::Unknown,
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        noop,
+        rpcql_sqlite::ModExecution::Count {
+            sql: None,
+            affected: 0
+        }
+    );
+
+    // Dynamic patch updates only the requested column.
+    let count = runner
+        .execute_mod_count(
+            &compiled.module,
+            "patch_item",
+            vec![
+                Value::Scalar(SqliteScalar::Int(1)),
+                Value::Scalar(SqliteScalar::Text("socket wrench".to_string())),
+                Value::Unknown,
+            ],
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // `insert(rel)` copies open items.
+    let copied = runner
+        .execute_mod_count(&compiled.module, "duplicate_open", vec![])
+        .unwrap();
+    assert_eq!(copied, 1);
+
+    // `update(...).returning(...)` clears `note` to NULL and updates `status`.
+    let closed = runner
+        .execute_mod_rows(
+            &compiled.module,
+            "close_item",
+            vec![Value::Scalar(SqliteScalar::Int(1))],
+        )
+        .unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(
+        closed[0]["status"],
+        Value::Scalar(SqliteScalar::Text("closed".to_string()))
+    );
+    assert_eq!(closed[0]["note"], Value::Unknown);
+}

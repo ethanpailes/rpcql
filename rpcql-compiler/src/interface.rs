@@ -1,7 +1,7 @@
 use rpcql_core::{
-    CompiledModule, EnumId, EnumVariantKind, InterfaceEnum, InterfaceField, InterfaceQuery,
-    InterfaceRecordType, InterfaceSchema, InterfaceStruct, InterfaceType, InterfaceVariant,
-    InterfaceVariantKind, StructId, Type, FORMAT_VERSION,
+    CompiledModule, EnumId, EnumVariantKind, InterfaceEnum, InterfaceField, InterfaceMod,
+    InterfaceModReturn, InterfaceQuery, InterfaceRecordType, InterfaceSchema, InterfaceStruct,
+    InterfaceType, InterfaceVariant, InterfaceVariantKind, StructId, Type, FORMAT_VERSION,
 };
 use std::collections::BTreeSet;
 
@@ -17,6 +17,17 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         }
         collect_reachable(
             &q.return_type,
+            module,
+            &mut reachable_structs,
+            &mut reachable_enums,
+        );
+    }
+    for m in &module.modifications {
+        for (_, ty) in &m.named_params {
+            collect_reachable(ty, module, &mut reachable_structs, &mut reachable_enums);
+        }
+        collect_reachable(
+            &m.return_type,
             module,
             &mut reachable_structs,
             &mut reachable_enums,
@@ -116,6 +127,45 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         })
         .collect();
 
+    let modifications = module
+        .modifications
+        .iter()
+        .map(|m| {
+            let returns = match &m.return_type {
+                Type::Mod(inner) => match inner.as_ref() {
+                    Type::Rel(rel_inner) => match rel_inner.as_ref() {
+                        Type::Record(r) => InterfaceModReturn::Rows {
+                            fields: r
+                                .fields
+                                .iter()
+                                .map(|(k, v)| (k.clone(), to_interface_type(v)))
+                                .collect(),
+                        },
+                        _ => InterfaceModReturn::Rows {
+                            fields: Default::default(),
+                        },
+                    },
+                    _ => InterfaceModReturn::Count,
+                },
+                _ => InterfaceModReturn::Count,
+            };
+            InterfaceMod {
+                name: m.name.clone(),
+                doc: m.doc.clone(),
+                params: m
+                    .named_params
+                    .iter()
+                    .map(|(name, ty)| InterfaceField {
+                        name: name.clone(),
+                        ty: to_interface_type(ty),
+                        doc: None,
+                    })
+                    .collect(),
+                returns,
+            }
+        })
+        .collect();
+
     let content_hash = module
         .content_hash()
         .expect("CompiledModule serialization is infallible");
@@ -127,6 +177,7 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         structs,
         enums,
         queries,
+        modifications,
     }
 }
 
@@ -138,7 +189,7 @@ fn collect_reachable(
 ) {
     match ty {
         Type::Scalar(_) | Type::Unit | Type::TypeParam { .. } => {}
-        Type::Maybe(t) | Type::List(t) | Type::Rel(t) | Type::Ptr(t) => {
+        Type::Maybe(t) | Type::List(t) | Type::Rel(t) | Type::Mod(t) | Type::Ptr(t) => {
             collect_reachable(t, module, structs, enums);
         }
         Type::Tuple(ts) => {

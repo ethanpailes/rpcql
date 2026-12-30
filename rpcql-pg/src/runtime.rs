@@ -150,19 +150,36 @@ pub fn decode_query_args_json(
     query: &ScriptQuery,
     json: &serde_json::Value,
 ) -> Result<Vec<Value<PgScalar>>, String> {
+    decode_named_args_json(module, "query", &query.name, &query.named_params, json)
+}
+
+/// Decodes positional JSON array arguments into typed `Value<PgScalar>` values matching `modify.named_params`.
+pub fn decode_mod_args_json(
+    module: &CompiledModule,
+    modify: &rpcql_core::ScriptMod,
+    json: &serde_json::Value,
+) -> Result<Vec<Value<PgScalar>>, String> {
+    decode_named_args_json(module, "modify", &modify.name, &modify.named_params, json)
+}
+
+fn decode_named_args_json(
+    module: &CompiledModule,
+    kind: &str,
+    name: &str,
+    named_params: &[(String, Type)],
+    json: &serde_json::Value,
+) -> Result<Vec<Value<PgScalar>>, String> {
     let arr = json
         .as_array()
         .ok_or_else(|| "expected JSON array of positional query arguments".to_string())?;
-    if arr.len() != query.named_params.len() {
+    if arr.len() != named_params.len() {
         return Err(format!(
-            "query `{}` expects {} argument(s), found {}",
-            query.name,
-            query.named_params.len(),
+            "{kind} `{name}` expects {} argument(s), found {}",
+            named_params.len(),
             arr.len()
         ));
     }
-    query
-        .named_params
+    named_params
         .iter()
         .zip(arr.iter())
         .map(|((_, ty), jv)| decode_value(module, ty, jv))

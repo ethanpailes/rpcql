@@ -3,7 +3,7 @@ use super::{
     struct_fn_name, TypeGraph,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceType, InterfaceVariantKind};
+use crate::interface::{InterfaceModReturn, InterfaceType, InterfaceVariantKind};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -129,6 +129,71 @@ __out.push({row_name} {{",
 Ok(__out)\n    \
 }\n\n",
         );
+    }
+
+    for m in &ctx.interface.modifications {
+        emit_doc(out, m.doc.as_deref(), "    ");
+        let mut params_sig = Vec::with_capacity(m.params.len() + 1);
+        params_sig.push("&self".to_string());
+        for p in &m.params {
+            let ty_str = format_rust_type(&p.ty, false, ctx)?;
+            params_sig.push(format!("{}: {ty_str}", rust_ident(&p.name)));
+        }
+        match &m.returns {
+            InterfaceModReturn::Count => {
+                let _ = writeln!(
+                    out,
+                    "    pub fn {}({}) -> Result<i64, Error> {{",
+                    rust_ident(&m.name),
+                    params_sig.join(", ")
+                );
+                out.push_str("        let __args = vec![\n");
+                for p in &m.params {
+                    let pname = rust_ident(&p.name);
+                    let expr = encode_expr(&p.ty, &format!("&{pname}"), "&self.module", &empty_tp)?;
+                    let _ = writeln!(out, "            {expr},");
+                }
+                let _ = writeln!(
+                    out,
+                    "        ];\n        Ok(self.runner.execute_mod_count(&self.module, {:?}, __args)?)\n    }}\n",
+                    m.name
+                );
+            }
+            InterfaceModReturn::Rows { fields } => {
+                let row_name = row_struct_name(&m.name);
+                let _ = writeln!(
+                    out,
+                    "    pub fn {}({}) -> Result<Vec<{row_name}>, Error> {{",
+                    rust_ident(&m.name),
+                    params_sig.join(", ")
+                );
+                out.push_str("        let __args = vec![\n");
+                for p in &m.params {
+                    let pname = rust_ident(&p.name);
+                    let expr = encode_expr(&p.ty, &format!("&{pname}"), "&self.module", &empty_tp)?;
+                    let _ = writeln!(out, "            {expr},");
+                }
+                out.push_str("        ];\n");
+                let _ = writeln!(
+                    out,
+                    "        let __rows = self.runner.execute_mod_rows(&self.module, {:?}, __args)?;\n        \
+let mut __out = Vec::with_capacity(__rows.len());\n        \
+for __row in __rows {{\n            \
+__out.push({row_name} {{",
+                    m.name
+                );
+                for (cname, cty) in fields {
+                    let dec = decode_row_col(cname, cty)?;
+                    let _ = writeln!(out, "                {}: {dec},", rust_ident(cname));
+                }
+                out.push_str(
+                    "            });\n        \
+}\n        \
+Ok(__out)\n    \
+}\n\n",
+                );
+            }
+        }
     }
     out.push_str("}\n\n");
 

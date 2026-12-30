@@ -190,6 +190,12 @@ pub struct QueryExecution {
     pub rows: Vec<SqliteRow>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModExecution {
+    Count { sql: Option<String>, affected: i64 },
+    Rows { sql: Option<String>, rows: Vec<SqliteRow> },
+}
+
 /// Executes compiled `rpcql` queries against a `rusqlite::Connection`.
 pub struct SqliteRunner<'a> {
     conn: &'a rusqlite::Connection,
@@ -307,29 +313,164 @@ impl<'a> SqliteRunner<'a> {
             _ => Vec::new(),
         };
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mapped = stmt.query_map(rusqlite::params_from_iter(bound_vals.iter()), |row| {
-            let mut out = Vec::with_capacity(col_specs.len());
-            for (i, (_, ty)) in col_specs.iter().enumerate() {
-                let raw: rusqlite::types::Value = row.get(i)?;
-                out.push((raw, ty.clone()));
-            }
-            Ok(out)
-        })?;
-
-        let mut rows = Vec::new();
-        for item in mapped {
-            let raw_cols = item?;
-            let mut rec = BTreeMap::new();
-            for ((name, _), (raw, ty)) in col_specs.iter().zip(raw_cols.into_iter()) {
-                let val = decode_value(raw, &ty)?;
-                rec.insert(name.clone(), val);
-            }
-            rows.push(rec);
-        }
-
+        let rows = query_rows(self.conn, &sql, &bound_vals, &col_specs)?;
         Ok(QueryExecution { sql, rows })
     }
+
+    /// Executes a `modify` entry point returning the affected-row count (`mod int`).
+    pub fn execute_mod_count(
+        &self,
+        module: &CompiledModule,
+        modify: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<i64, SqliteError> {
+        match self.execute_mod_with_sql(module, modify, args)? {
+            ModExecution::Count { affected, .. } => Ok(affected),
+            ModExecution::Rows { rows, .. } => Ok(rows.len() as i64),
+        }
+    }
+
+    /// Executes a `modify` entry point returning `RETURNING` rows (`mod rel R`).
+    pub fn execute_mod_rows(
+        &self,
+        module: &CompiledModule,
+        modify: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<Vec<SqliteRow>, SqliteError> {
+        match self.execute_mod_with_sql(module, modify, args)? {
+            ModExecution::Rows { rows, .. } => Ok(rows),
+            ModExecution::Count { .. } => Err(SqliteError::Module(format!(
+                "modify `{modify}` returns a count, not rows"
+            ))),
+        }
+    }
+
+    pub fn execute_mod_with_sql(
+        &self,
+        module: &CompiledModule,
+        modify: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<ModExecution, SqliteError> {
+        self.ensure_verified(module)?;
+        let interp = Interpreter::new(module, &SqliteRuntime).with_budgets(self.budgets);
+        let eval_out = interp.eval_modify(modify, args)?;
+        let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+        let lowered = SqliteDialect.lower_mod_to_sql(&eval_out.plan, &shapes)?;
+
+        let returns_rows = matches!(
+            &eval_out.return_type,
+            Type::Mod(inner) if matches!(inner.as_ref(), Type::Rel(_))
+        );
+        let Some(SqlQuery {
+            sql,
+            param_bindings,
+        }) = lowered
+        else {
+            return Ok(if returns_rows {
+                ModExecution::Rows {
+                    sql: None,
+                    rows: Vec::new(),
+                }
+            } else {
+                ModExecution::Count {
+                    sql: None,
+                    affected: 0,
+                }
+            });
+        };
+
+        let bound_vals = bind_params(&eval_out.params, &param_bindings)?;
+        if returns_rows {
+            let col_specs: Vec<(String, Type)> = match &eval_out.return_type {
+                Type::Mod(inner) => match inner.as_ref() {
+                    Type::Rel(rel_inner) => match rel_inner.as_ref() {
+                        Type::Record(r) => {
+                            r.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let rows = query_rows(self.conn, &sql, &bound_vals, &col_specs)?;
+            Ok(ModExecution::Rows {
+                sql: Some(sql),
+                rows,
+            })
+        } else {
+            let affected = self
+                .conn
+                .execute(&sql, rusqlite::params_from_iter(bound_vals.iter()))?
+                as i64;
+            Ok(ModExecution::Count {
+                sql: Some(sql),
+                affected,
+            })
+        }
+    }
+}
+
+fn bind_params(
+    params: &[ParamValue<SqliteScalar>],
+    bindings: &[ParamBinding],
+) -> Result<Vec<rusqlite::types::Value>, SqliteError> {
+    let mut bound_vals = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let sv = match binding {
+            ParamBinding::Whole(idx) => match &params[*idx] {
+                ParamValue::Scalar(s) => rusqlite::types::Value::from(s),
+                ParamValue::Unknown => rusqlite::types::Value::Null,
+                ParamValue::List(_) => {
+                    return Err(SqliteError::Dialect(DialectError(
+                        "unexpected whole list param in SQLite".to_string(),
+                    )));
+                }
+            },
+            ParamBinding::ListElem { param, index } => match &params[*param] {
+                ParamValue::List(items) => match &items[*index] {
+                    Some(s) => rusqlite::types::Value::from(s),
+                    None => rusqlite::types::Value::Null,
+                },
+                _ => {
+                    return Err(SqliteError::Dialect(DialectError(
+                        "expected list param for ListElem binding".to_string(),
+                    )));
+                }
+            },
+        };
+        bound_vals.push(sv);
+    }
+    Ok(bound_vals)
+}
+
+fn query_rows(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    bound_vals: &[rusqlite::types::Value],
+    col_specs: &[(String, Type)],
+) -> Result<Vec<SqliteRow>, SqliteError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mapped = stmt.query_map(rusqlite::params_from_iter(bound_vals.iter()), |row| {
+        let mut out = Vec::with_capacity(col_specs.len());
+        for (i, (_, ty)) in col_specs.iter().enumerate() {
+            let raw: rusqlite::types::Value = row.get(i)?;
+            out.push((raw, ty.clone()));
+        }
+        Ok(out)
+    })?;
+
+    let mut rows = Vec::new();
+    for item in mapped {
+        let raw_cols = item?;
+        let mut rec = BTreeMap::new();
+        for ((name, _), (raw, ty)) in col_specs.iter().zip(raw_cols.into_iter()) {
+            let val = decode_value(raw, &ty)?;
+            rec.insert(name.clone(), val);
+        }
+        rows.push(rec);
+    }
+    Ok(rows)
 }
 
 fn check_module_header(module: &CompiledModule) -> Result<(), SqliteError> {

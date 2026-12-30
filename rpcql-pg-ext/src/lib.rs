@@ -9,8 +9,8 @@ use rpcql_core::{
 };
 use rpcql_interp::{Budgets, Interpreter};
 use rpcql_pg::{
-    attach_full_schema_hint, decode_query_args_json, verify_module_pg_schema, PgColumnInfo,
-    PgDialect, PgRuntime, PgScalar, PG_INTROSPECT_SQL,
+    attach_full_schema_hint, decode_mod_args_json, decode_query_args_json,
+    verify_module_pg_schema, PgColumnInfo, PgDialect, PgRuntime, PgScalar, PG_INTROSPECT_SQL,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -153,6 +153,35 @@ mod rpcql {
         pgrx::iter::SetOfIterator::new(rows)
     }
 
+    /// Called by generated `modify` wrappers returning rows (`RETURNING ...`).
+    #[pg_extern(name = "_exec_mod", volatile)]
+    fn rpcql_exec_mod(
+        module_name: &str,
+        content_hash: &str,
+        mod_name: &str,
+        args: pgrx::JsonB,
+    ) -> pgrx::iter::SetOfIterator<'static, pgrx::JsonB> {
+        let rows = match crate::exec_mod_rows_inner(module_name, content_hash, mod_name, args.0) {
+            Ok(rows) => rows,
+            Err(msg) => pgrx::error!("rpcql: {msg}"),
+        };
+        pgrx::iter::SetOfIterator::new(rows)
+    }
+
+    /// Called by generated `modify` wrappers returning an affected-row count (`mod int`).
+    #[pg_extern(name = "_exec_mod_count", volatile)]
+    fn rpcql_exec_mod_count(
+        module_name: &str,
+        content_hash: &str,
+        mod_name: &str,
+        args: pgrx::JsonB,
+    ) -> i64 {
+        match crate::exec_mod_count_inner(module_name, content_hash, mod_name, args.0) {
+            Ok(count) => count,
+            Err(msg) => pgrx::error!("rpcql: {msg}"),
+        }
+    }
+
     /// Verifies that the live PostgreSQL catalog is compatible with `(module_name, content_hash)`'s
     /// `referenced_schema` (ignoring extra columns and allowing `Maybe<T>` -> `T`), raising a
     /// PostgreSQL `ERROR` on mismatch. Always bypasses and updates the per-backend cache.
@@ -266,6 +295,98 @@ fn exec_inner(
             }
         }
         Ok(out)
+    })
+}
+
+fn lower_mod_call(
+    module_name: &str,
+    content_hash: &str,
+    mod_name: &str,
+    args_json: serde_json::Value,
+) -> Result<Option<(SqlQuery, Vec<ParamValue<PgScalar>>)>, String> {
+    let module = get_verified_module(module_name, content_hash)?;
+    let modify = module
+        .modifications
+        .iter()
+        .find(|m| m.name == mod_name)
+        .ok_or_else(|| format!("unknown modify `{mod_name}` in module `{module_name}`"))?;
+    let typed_args = decode_mod_args_json(&module, modify, &args_json)?;
+
+    let interp = Interpreter::new(&module, &PgRuntime).with_budgets(current_budgets());
+    let eval_out = interp
+        .eval_modify(mod_name, typed_args)
+        .map_err(|e| format!("script error: {e}"))?;
+
+    let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+    let lowered = rpcql_pg::sql::lower_mod_with_catalog(
+        &eval_out.plan,
+        &shapes,
+        Some(&module.schema),
+    )
+    .map_err(|e| format!("SQL lowering error: {e}"))?;
+
+    Ok(lowered.map(|q| (q, eval_out.params)))
+}
+
+fn exec_mod_rows_inner(
+    module_name: &str,
+    content_hash: &str,
+    mod_name: &str,
+    args_json: serde_json::Value,
+) -> Result<Vec<pgrx::JsonB>, String> {
+    let Some((
+        SqlQuery {
+            sql,
+            param_bindings,
+        },
+        params,
+    )) = lower_mod_call(module_name, content_hash, mod_name, args_json)?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let wrapped_sql = format!("WITH _m AS ({sql}) SELECT row_to_json(_m)::jsonb FROM _m");
+    pgrx::Spi::connect_mut(|client| {
+        let spi_args = build_spi_args(&params, &param_bindings)?;
+        let table = client
+            .update(&wrapped_sql, None, &spi_args)
+            .map_err(|e| format!("SPI error: {e}"))?;
+        let mut out = Vec::new();
+        for row in table {
+            if let Some(jb) = row
+                .get::<pgrx::JsonB>(1)
+                .map_err(|e| format!("SPI row decode error: {e}"))?
+            {
+                out.push(jb);
+            }
+        }
+        Ok(out)
+    })
+}
+
+fn exec_mod_count_inner(
+    module_name: &str,
+    content_hash: &str,
+    mod_name: &str,
+    args_json: serde_json::Value,
+) -> Result<i64, String> {
+    let Some((
+        SqlQuery {
+            sql,
+            param_bindings,
+        },
+        params,
+    )) = lower_mod_call(module_name, content_hash, mod_name, args_json)?
+    else {
+        return Ok(0);
+    };
+
+    pgrx::Spi::connect_mut(|client| {
+        let spi_args = build_spi_args(&params, &param_bindings)?;
+        let table = client
+            .update(&sql, None, &spi_args)
+            .map_err(|e| format!("SPI error: {e}"))?;
+        Ok(table.len() as i64)
     })
 }
 
@@ -983,6 +1104,79 @@ query right_j() {
         pgrx::Spi::run("SET LOCAL rpcql.max_steps = 5;").unwrap();
         let err = crate::exec_inner("app", &h2, "spin", serde_json::json!([1000])).unwrap_err();
         assert!(err.contains("step budget"), "got: {err}");
+    }
+
+    #[pg_test]
+    fn modify_insert_update_enum_default_and_dynamic_noop() {
+        let ddl = r#"
+CREATE TYPE ticket_status AS ENUM ('open', 'closed');
+
+CREATE TABLE tickets (
+    id BIGSERIAL PRIMARY KEY,
+    title TEXT NOT NULL,
+    status ticket_status NOT NULL DEFAULT 'open',
+    note TEXT
+);
+"#;
+        pgrx::Spi::run(ddl).unwrap();
+        let src = r#"
+import schema::tickets;
+
+type TicketRow = { id: int, title: text, status: text, note: Maybe<text> };
+
+modify open_ticket(title: text, note: Maybe<text>) {
+    tickets.insert({ title: title, note: note }).returning(\row -> { id: row.id, status: row.status })
+}
+
+modify clone_open() {
+    tickets.insert(
+        tickets
+            .filter(\row -> row.status == "open")
+            .map(\row -> { title: row.title, status: row.status, note: row.note })
+    )
+}
+
+modify close_ticket(target_id: int) {
+    tickets
+        .filter(\row -> row.id == target_id && row.status == "open")
+        .update(\row -> row { status: "closed", note: unknown })
+}
+
+modify patch_ticket(target_id: int, new_title: Maybe<text>) {
+    var updater: \TicketRow -> TicketRow = \row -> row;
+    if let title = new_title {
+        let prev = updater;
+        updater = \row -> prev(row) { title: title };
+    }
+    tickets.filter(\row -> row.id == target_id).update(updater)
+}
+"#;
+        let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+        let compiled = rpcql_compiler::compile(src, &cat, &PgDialect).unwrap();
+        let wrappers = emit_sql_wrappers("tickets_mod", &compiled.module).unwrap();
+        pgrx::Spi::run(&wrappers).unwrap();
+
+        let (id, status): (Option<i64>, Option<String>) =
+            pgrx::Spi::get_two("SELECT id, status FROM rpcql.open_ticket('bug', 'repro')")
+                .unwrap();
+        assert_eq!(id, Some(1));
+        assert_eq!(status.as_deref(), Some("open"));
+
+        let copied = pgrx::Spi::get_one::<i64>("SELECT rpcql.clone_open()").unwrap();
+        assert_eq!(copied, Some(1));
+
+        let noop = pgrx::Spi::get_one::<i64>("SELECT rpcql.patch_ticket(1, NULL)").unwrap();
+        assert_eq!(noop, Some(0));
+
+        let renamed =
+            pgrx::Spi::get_one::<i64>("SELECT rpcql.patch_ticket(1, 'fixed bug')").unwrap();
+        assert_eq!(renamed, Some(1));
+
+        let closed = pgrx::Spi::get_one::<i64>("SELECT rpcql.close_ticket(1)").unwrap();
+        assert_eq!(closed, Some(1));
+
+        let closed_again = pgrx::Spi::get_one::<i64>("SELECT rpcql.close_ticket(1)").unwrap();
+        assert_eq!(closed_again, Some(0));
     }
 }
 

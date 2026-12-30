@@ -30,6 +30,7 @@ pub enum Item {
     Enum(EnumDecl),
     Fn(FnDecl),
     Query(QueryDecl),
+    Modify(ModifyDecl),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +119,17 @@ pub struct QueryDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ModifyDecl {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypeExpr {
     pub kind: TypeExprKind,
     pub span: Span,
@@ -138,6 +150,7 @@ pub enum TypeExprKind {
     Tuple(Vec<TypeExpr>),
     Unit,
     Rel(Box<TypeExpr>),
+    Mod(Box<TypeExpr>),
     Ptr(Box<TypeExpr>),
     Fn {
         params: Vec<TypeExpr>,
@@ -388,11 +401,24 @@ pub enum RelOpCall {
         keys: Vec<SortKey>,
         span: Span,
     },
+    Insert {
+        source: InsertSource,
+        span: Span,
+    },
     Named {
         name: Ident,
         args: Vec<Expr>,
         span: Span,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    Record {
+        items: Vec<RecordLitItem>,
+        span: Span,
+    },
+    Expr(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

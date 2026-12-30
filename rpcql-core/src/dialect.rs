@@ -1,5 +1,5 @@
 use crate::catalog::Catalog;
-use crate::ir::{ParamValue, RelGraph};
+use crate::ir::{ModPlan, ParamValue, RelGraph};
 use crate::ops::{BinOp, Literal, UnOp};
 use crate::types::{ScalarType, Type};
 use std::cmp::Ordering;
@@ -112,6 +112,19 @@ pub trait Dialect {
         graph: &RelGraph,
         param_shapes: &[ParamShape],
     ) -> Result<SqlQuery, DialectError>;
+
+    /// Lower a callback-free `ModPlan` into parameterized SQL (`Ok(None)` when a dynamic
+    /// `update` assigns zero columns and should be treated as a no-op).
+    fn lower_mod_to_sql(
+        &self,
+        _plan: &ModPlan,
+        _param_shapes: &[ParamShape],
+    ) -> Result<Option<SqlQuery>, DialectError> {
+        Err(DialectError(format!(
+            "dialect `{}` does not support SQL lowering for modifications",
+            self.name()
+        )))
+    }
 }
 
 /// Script-phase execution contract supplying host scalar values and operations.

@@ -156,6 +156,106 @@ pub fn emit_sql_wrappers_with_schema(
         );
     }
 
+    for m in &module.modifications {
+        if let Some(doc) = &m.doc {
+            for line in doc.lines() {
+                let _ = writeln!(out, "-- {line}");
+            }
+        }
+        let fn_name = format!("{schema_ident}.{}", quote_ident(&m.name));
+        let params_sql: Vec<String> = m
+            .named_params
+            .iter()
+            .map(|(pname, pty)| format!("{} {}", quote_ident(pname), pg_sql_type(pty)))
+            .collect();
+        let arg_exprs: Vec<String> = m
+            .named_params
+            .iter()
+            .map(|(pname, _)| format!("to_jsonb({})", quote_ident(pname)))
+            .collect();
+        let m_lit = format!("'{}'", m.name.replace('\'', "''"));
+        let args_array = format!("jsonb_build_array({})", arg_exprs.join(", "));
+
+        match &m.return_type {
+            Type::Mod(inner) if inner.is_int() => {
+                let _ = writeln!(
+                    out,
+                    "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
+                     RETURNS BIGINT\n\
+                     LANGUAGE sql\n\
+                     VOLATILE\n\
+                     AS $$\n    \
+                         SELECT rpcql._exec_mod_count({mod_lit}, {hash_lit}, {m_lit}, {args_array});\n\
+                     $$;\n",
+                    params_sql.join(", "),
+                );
+            }
+            Type::Mod(inner) => {
+                let ret_fields = match inner.as_ref() {
+                    Type::Rel(rel_inner) => match rel_inner.as_ref() {
+                        Type::Record(r) => &r.fields,
+                        _ => {
+                            return Err(DialectError(format!(
+                                "modify `{}` returning type is not a record",
+                                m.name
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(DialectError(format!(
+                            "modify `{}` return type must be `mod int` or `mod rel {{...}}`",
+                            m.name
+                        )));
+                    }
+                };
+                let ret_cols: Vec<String> = ret_fields
+                    .iter()
+                    .map(|(cname, cty)| format!("{} {}", quote_ident(cname), pg_sql_type(cty)))
+                    .collect();
+                let extract_cols: Vec<String> = ret_fields
+                    .iter()
+                    .map(|(cname, cty)| {
+                        let key_lit = format!("'{}'", cname.replace('\'', "''"));
+                        let base = cty.unwrap_maybe();
+                        if matches!(base, Type::Scalar(s) if s.as_str() == "jsonb") {
+                            format!("(_row->{key_lit}) AS {}", quote_ident(cname))
+                        } else {
+                            format!(
+                                "(_row->>{key_lit})::{} AS {}",
+                                pg_sql_type(cty),
+                                quote_ident(cname)
+                            )
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
+                     RETURNS TABLE ({})\n\
+                     LANGUAGE sql\n\
+                     VOLATILE\n\
+                     AS $$\n    \
+                         SELECT {}\n    \
+                         FROM rpcql._exec_mod({mod_lit}, {hash_lit}, {m_lit}, {args_array}) AS _row;\n\
+                     $$;\n",
+                    params_sql.join(", "),
+                    ret_cols.join(", "),
+                    if extract_cols.is_empty() {
+                        "1 AS \"__empty\"".to_string()
+                    } else {
+                        extract_cols.join(", ")
+                    }
+                );
+            }
+            _ => {
+                return Err(DialectError(format!(
+                    "modify `{}` return type is not a modification",
+                    m.name
+                )));
+            }
+        }
+    }
+
     Ok(out)
 }
 

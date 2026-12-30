@@ -1,6 +1,9 @@
 use crate::catalog::Catalog;
 use crate::ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
-use crate::types::{EnumDef, EnumId, FnId, LocalId, QueryId, RelId, RowId, StructDef, StructId, Type};
+use crate::types::{
+    EnumDef, EnumId, FnId, LocalId, ModId, QueryId, RecordType, RelId, RowId, StructDef, StructId,
+    Type,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -15,6 +18,8 @@ pub struct CompiledModule {
     pub enums: Vec<EnumDef>,
     pub functions: Vec<ScriptFn>,
     pub queries: Vec<ScriptQuery>,
+    #[serde(default)]
+    pub modifications: Vec<ScriptMod>,
 }
 
 impl CompiledModule {
@@ -59,6 +64,22 @@ pub struct ScriptQuery {
     pub named_params: Vec<(String, Type)>,
     pub param: PatternIr,
     pub param_type: Type,
+    pub return_type: Type,
+    pub body: BlockIr,
+    pub locals: Vec<LocalDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptMod {
+    pub id: ModId,
+    pub name: String,
+    pub doc: Option<String>,
+    pub type_params: Vec<String>,
+    /// Original named parameters (before single-parameter tuple desugaring) for RPC/codegen.
+    pub named_params: Vec<(String, Type)>,
+    pub param: PatternIr,
+    pub param_type: Type,
+    /// `mod int` or `mod rel R`.
     pub return_type: Type,
     pub body: BlockIr,
     pub locals: Vec<LocalDef>,
@@ -206,6 +227,27 @@ pub enum ExprIrKind {
         base: Box<ExprIr>,
         op: RelOpIr,
     },
+    Insert {
+        base: Box<ExprIr>,
+        source: InsertSourceIr,
+    },
+    Update {
+        base: Box<ExprIr>,
+        updater: Box<ExprIr>,
+    },
+    Returning {
+        base: Box<ExprIr>,
+        proj: Box<ExprIr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum InsertSourceIr {
+    /// Single-row `record_lit` stored as a zero-param `QueryCallbackIr` (`param: Wildcard`,
+    /// `body: RecordLit(...)`) so capture snapshotting and callback inlining are shared.
+    Values(QueryCallbackIr),
+    /// `INSERT INTO table (...) SELECT ...` from an explicit `rel S` expression.
+    Rel(Box<ExprIr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -471,7 +513,41 @@ pub enum RelNodeKind {
     },
 }
 
-/// Concrete bound parameter passed alongside `RelGraph` to the DB driver/SPI.
+/// Final callback-free modification plan produced by `rpcql-interp` for a `modify` entry point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModPlan {
+    pub table: String,
+    pub row_type: RecordType,
+    pub kind: ModPlanKind,
+    pub returning: Option<ReturningClause>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ModPlanKind {
+    InsertValues {
+        columns: Vec<String>,
+        values: Vec<ScalarIr>,
+    },
+    InsertRel {
+        columns: Vec<String>,
+        source: RelGraph,
+    },
+    Update {
+        predicates: Vec<(RowId, ScalarIr)>,
+        assignments: Vec<(String, ScalarIr)>,
+        /// RowId referenced by pre-update column reads inside `assignments`.
+        row: RowId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReturningClause {
+    pub row: RowId,
+    pub proj: ScalarIr,
+    pub row_type: Type,
+}
+
+/// Concrete bound parameter passed alongside `RelGraph` / `ModPlan` to the DB driver/SPI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParamValue<S> {
     Scalar(S),

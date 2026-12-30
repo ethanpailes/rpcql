@@ -141,6 +141,20 @@ impl Printer {
                 self.print_block(&qd.body);
                 self.out.push('\n');
             }
+            Item::Modify(md) => {
+                self.write_doc(&md.doc);
+                self.out.push_str("modify ");
+                self.out.push_str(&md.name.node);
+                self.print_type_params(&md.type_params);
+                self.print_params(&md.params);
+                if let Some(rt) = &md.ret_type {
+                    self.out.push_str(" -> ");
+                    self.print_type_expr(rt);
+                }
+                self.out.push(' ');
+                self.print_block(&md.body);
+                self.out.push('\n');
+            }
         }
     }
 
@@ -249,6 +263,7 @@ impl Printer {
                     TypeExprKind::Fn { .. }
                         | TypeExprKind::Callback { .. }
                         | TypeExprKind::Rel(_)
+                        | TypeExprKind::Mod(_)
                         | TypeExprKind::Ptr(_)
                 );
                 if need_paren {
@@ -303,6 +318,24 @@ impl Printer {
                     TypeExprKind::Fn { .. }
                         | TypeExprKind::Callback { .. }
                         | TypeExprKind::Rel(_)
+                        | TypeExprKind::Mod(_)
+                        | TypeExprKind::Ptr(_)
+                );
+                if need_paren {
+                    self.out.push('(');
+                }
+                self.print_type_expr(inner);
+                if need_paren {
+                    self.out.push(')');
+                }
+            }
+            TypeExprKind::Mod(inner) => {
+                self.out.push_str("mod ");
+                let need_paren = matches!(
+                    inner.kind,
+                    TypeExprKind::Fn { .. }
+                        | TypeExprKind::Callback { .. }
+                        | TypeExprKind::Mod(_)
                         | TypeExprKind::Ptr(_)
                 );
                 if need_paren {
@@ -684,6 +717,43 @@ impl Printer {
                                 UnknownsOrder::First => "unknowns_first",
                                 UnknownsOrder::Last => "unknowns_last",
                             });
+                        }
+                        self.out.push(')');
+                    }
+                    RelOpCall::Insert { source, .. } => {
+                        self.out.push_str("insert(");
+                        match source {
+                            InsertSource::Record { items, .. } => {
+                                self.out.push('{');
+                                for (i, item) in items.iter().enumerate() {
+                                    if i > 0 {
+                                        self.out.push_str(", ");
+                                    }
+                                    match item {
+                                        RecordLitItem::Assign { name, value } => {
+                                            self.out.push_str(&name.node);
+                                            self.out.push_str(": ");
+                                            self.print_qexpr(value, false);
+                                        }
+                                        RecordLitItem::Shorthand { base, field } => {
+                                            self.out.push_str(&base.node);
+                                            self.out.push('.');
+                                            self.out.push_str(&field.node);
+                                        }
+                                    }
+                                }
+                                self.out.push('}');
+                            }
+                            InsertSource::Expr(expr) => {
+                                let need_paren = matches!(expr.kind, ExprKind::Block(_));
+                                if need_paren {
+                                    self.out.push('(');
+                                }
+                                self.print_expr(expr, false);
+                                if need_paren {
+                                    self.out.push(')');
+                                }
+                            }
                         }
                         self.out.push(')');
                     }
@@ -1277,6 +1347,20 @@ fn zero_program(p: &mut Program) {
                 zero_block(&mut qd.body);
                 qd.span = z();
             }
+            Item::Modify(md) => {
+                zero_ident(&mut md.name);
+                md.type_params.iter_mut().for_each(zero_ident);
+                for pm in &mut md.params {
+                    zero_pat(&mut pm.pattern);
+                    zero_type(&mut pm.ty);
+                    pm.span = z();
+                }
+                if let Some(rt) = &mut md.ret_type {
+                    zero_type(rt);
+                }
+                zero_block(&mut md.body);
+                md.span = z();
+            }
         }
     }
 }
@@ -1323,7 +1407,7 @@ fn zero_type(t: &mut TypeExpr) {
         }
         TypeExprKind::Tuple(ts) => ts.iter_mut().for_each(zero_type),
         TypeExprKind::Unit => {}
-        TypeExprKind::Rel(i) | TypeExprKind::Ptr(i) => zero_type(i),
+        TypeExprKind::Rel(i) | TypeExprKind::Mod(i) | TypeExprKind::Ptr(i) => zero_type(i),
         TypeExprKind::Fn { params, ret } => {
             params.iter_mut().for_each(zero_type);
             zero_type(ret);
@@ -1482,6 +1566,27 @@ fn zero_expr(e: &mut Expr) {
                     for k in keys {
                         zero_ident(&mut k.field);
                         k.span = z();
+                    }
+                    *span = z();
+                }
+                RelOpCall::Insert { source, span } => {
+                    match source {
+                        InsertSource::Record { items, span: rspan } => {
+                            for item in items {
+                                match item {
+                                    RecordLitItem::Assign { name, value } => {
+                                        zero_ident(name);
+                                        zero_qexpr(value);
+                                    }
+                                    RecordLitItem::Shorthand { base, field } => {
+                                        zero_ident(base);
+                                        zero_ident(field);
+                                    }
+                                }
+                            }
+                            *rspan = z();
+                        }
+                        InsertSource::Expr(expr) => zero_expr(expr),
                     }
                     *span = z();
                 }

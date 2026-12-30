@@ -3,9 +3,10 @@ use crate::subst::{inline_callback, AstBudget};
 use crate::value::{CallbackValue, CellId, Closure, EnumPayload, Ptr, Value};
 use rpcql_core::{
     BinOp, BlockIr, BuiltinFn, CaptureKind, CompiledModule, EnumVariantInitIr, EnumVariantKind,
-    EnumVariantPatternIr, ExprIr, ExprIrKind, FnId, HostRuntime, JoinKind, LValueIr, Literal,
-    LocalDef, LocalId, ParamValue, PathStep, PatternIr, QueryCallbackIr, QueryParamIr, RelGraph,
-    RelId, RelNode, RelNodeKind, RelOpIr, RowId, ScalarIr, ScalarIrKind, StmtIr, Type, UnOp,
+    EnumVariantPatternIr, ExprIr, ExprIrKind, FnId, HostRuntime, InsertSourceIr, JoinKind,
+    LValueIr, Literal, LocalDef, LocalId, ModPlan, ModPlanKind, ParamValue, PathStep, PatternIr,
+    QueryCallbackIr, QueryParamIr, RecordType, RelGraph, RelId, RelNode, RelNodeKind, RelOpIr,
+    ReturningClause, RowId, ScalarIr, ScalarIrKind, StmtIr, Type, UnOp,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,6 +35,14 @@ impl Default for Budgets {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalOutput<S> {
     pub graph: RelGraph,
+    pub params: Vec<ParamValue<S>>,
+    pub return_type: Type,
+}
+
+/// Output of evaluating a `modify` entry point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalModOutput<S> {
+    pub plan: ModPlan,
     pub params: Vec<ParamValue<S>>,
     pub return_type: Type,
 }
@@ -109,6 +118,36 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
             },
             params: state.params,
             return_type: query.return_type.clone(),
+        })
+    }
+
+    /// Evaluates a named `modify` entry point with positional RPC arguments (matching `named_params`).
+    pub fn eval_modify(
+        &self,
+        name: &str,
+        args: Vec<Value<R::Scalar>>,
+    ) -> Result<EvalModOutput<R::Scalar>, RuntimeError> {
+        let Some(modify) = self.module.modifications.iter().find(|m| m.name == name) else {
+            return Err(RuntimeError::UnknownQuery(name.to_string()));
+        };
+        if args.len() != modify.named_params.len() {
+            return Err(RuntimeError::WrongArgumentCount {
+                expected: modify.named_params.len(),
+                found: args.len(),
+            });
+        }
+        let packed = pack_args(args);
+        let mut state = ExecState::new(self.module, self.runtime, self.budgets);
+        let val = state.run_body(&modify.param, packed, &modify.body, &modify.locals)?;
+        let Value::Mod(plan) = val else {
+            return Err(RuntimeError::InternalTypeError(format!(
+                "modify `{name}` did not evaluate to a modification"
+            )));
+        };
+        Ok(EvalModOutput {
+            plan,
+            params: state.params,
+            return_type: modify.return_type.clone(),
         })
     }
 
@@ -862,6 +901,9 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 Ok(Value::Unit)
             }
             ExprIrKind::RelOp { base, op } => self.eval_rel_op(base, op, &expr.ty),
+            ExprIrKind::Insert { base, source } => self.eval_insert(base, source),
+            ExprIrKind::Update { base, updater } => self.eval_update(base, updater),
+            ExprIrKind::Returning { base, proj } => self.eval_returning(base, proj, &expr.ty),
         }
     }
 
@@ -1231,6 +1273,149 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             param: fresh_param,
             body,
         })
+    }
+
+    // ---- Modification operations ----
+
+    fn eval_insert(&mut self, base: &ExprIr, source: &InsertSourceIr) -> EvalResult<R::Scalar> {
+        let bv = self.eval_expr(base)?;
+        let Value::Rel(rel_id) = bv else {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`insert` receiver was not a relation".to_string(),
+            )));
+        };
+        let (table, row_type) = self.expect_scan_table(rel_id, "insert")?;
+        let kind = match source {
+            InsertSourceIr::Values(cb) => {
+                let mat = self.eval_callback(cb).map_err(Flow::Error)?;
+                let ScalarIrKind::RecordLit(items) = mat.body.kind else {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(
+                        "`insert` values did not evaluate to a record literal".to_string(),
+                    )));
+                };
+                let (columns, values) = items.into_iter().unzip();
+                ModPlanKind::InsertValues { columns, values }
+            }
+            InsertSourceIr::Rel(rel_expr) => {
+                let rv = self.eval_expr(rel_expr)?;
+                let Value::Rel(src_root) = rv else {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(
+                        "`insert(rel)` source was not a relation".to_string(),
+                    )));
+                };
+                let columns = match &self.rel_nodes[src_root.0 as usize].row_type {
+                    Type::Record(rec) => rec.fields.keys().cloned().collect(),
+                    _ => Vec::new(),
+                };
+                let source = RelGraph {
+                    nodes: self.rel_nodes.clone(),
+                    root: src_root,
+                };
+                ModPlanKind::InsertRel { columns, source }
+            }
+        };
+        Ok(Value::Mod(ModPlan {
+            table,
+            row_type,
+            kind,
+            returning: None,
+        }))
+    }
+
+    fn eval_update(&mut self, base: &ExprIr, updater: &ExprIr) -> EvalResult<R::Scalar> {
+        let bv = self.eval_expr(base)?;
+        let Value::Rel(mut cur) = bv else {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`update` receiver was not a relation".to_string(),
+            )));
+        };
+        let mut predicates = Vec::new();
+        let (table, row_type) = loop {
+            match &self.rel_nodes[cur.0 as usize].kind {
+                RelNodeKind::Filter { input, row, pred } => {
+                    predicates.push((*row, pred.clone()));
+                    cur = *input;
+                }
+                RelNodeKind::Scan { table } => {
+                    let rt = match &self.rel_nodes[cur.0 as usize].row_type {
+                        Type::Record(rec) => rec.clone(),
+                        _ => RecordType::empty(),
+                    };
+                    break (table.clone(), rt);
+                }
+                _ => {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(
+                        "`update` receiver was not a filtered base table".to_string(),
+                    )));
+                }
+            }
+        };
+        predicates.reverse();
+
+        let cb = self.expect_callback(updater)?;
+        let row = self.single_row(&cb.param);
+        let mut assigned = BTreeMap::new();
+        collect_update_assignments(&cb.body, &mut assigned).map_err(Flow::Error)?;
+        let assignments = assigned.into_iter().collect();
+        Ok(Value::Mod(ModPlan {
+            table,
+            row_type,
+            kind: ModPlanKind::Update {
+                predicates,
+                assignments,
+                row,
+            },
+            returning: None,
+        }))
+    }
+
+    fn eval_returning(
+        &mut self,
+        base: &ExprIr,
+        proj: &ExprIr,
+        result_ty: &Type,
+    ) -> EvalResult<R::Scalar> {
+        let bv = self.eval_expr(base)?;
+        let Value::Mod(mut plan) = bv else {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`returning` receiver was not a modification".to_string(),
+            )));
+        };
+        let cb = self.expect_callback(proj)?;
+        let row = self.single_row(&cb.param);
+        let row_type = match result_ty {
+            Type::Mod(inner) => match inner.as_ref() {
+                Type::Rel(r) => (**r).clone(),
+                _ => Type::Record(RecordType::empty()),
+            },
+            _ => Type::Record(RecordType::empty()),
+        };
+        plan.returning = Some(ReturningClause {
+            row,
+            proj: cb.body,
+            row_type,
+        });
+        Ok(Value::Mod(plan))
+    }
+
+    fn expect_scan_table(
+        &self,
+        rel_id: RelId,
+        op: &str,
+    ) -> Result<(String, RecordType), Flow<R::Scalar>> {
+        let node = &self.rel_nodes[rel_id.0 as usize];
+        match &node.kind {
+            RelNodeKind::Scan { table } => {
+                let rt = match &node.row_type {
+                    Type::Record(rec) => rec.clone(),
+                    _ => RecordType::empty(),
+                };
+                Ok((table.clone(), rt))
+            }
+            _ => Err(Flow::Error(RuntimeError::InternalTypeError(format!(
+                "`{op}` receiver was not a base table scan"
+            )))),
+        }
     }
 
     // ---- Relation operations ----
@@ -1614,5 +1799,35 @@ fn nullable_type(ty: &Type) -> Type {
     match ty {
         Type::Record(r) => Type::Record(r.nullable()),
         other => other.clone(),
+    }
+}
+
+fn collect_update_assignments(
+    scalar: &ScalarIr,
+    out: &mut BTreeMap<String, ScalarIr>,
+) -> Result<(), RuntimeError> {
+    match &scalar.kind {
+        ScalarIrKind::Row(_) => Ok(()),
+        ScalarIrKind::RecordUpdate {
+            base,
+            assigns,
+            removes,
+            renames,
+        } => {
+            if !removes.is_empty() || !renames.is_empty() {
+                return Err(RuntimeError::InternalTypeError(
+                    "`update` callback cannot contain column removals or renames".to_string(),
+                ));
+            }
+            collect_update_assignments(base, out)?;
+            for (col, expr) in assigns {
+                out.insert(col.clone(), expr.clone());
+            }
+            Ok(())
+        }
+        _ => Err(RuntimeError::InternalTypeError(
+            "`update` callback did not reduce to a chain of record updates on the target row"
+                .to_string(),
+        )),
     }
 }

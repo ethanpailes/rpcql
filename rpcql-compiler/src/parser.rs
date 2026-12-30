@@ -165,12 +165,13 @@ impl Parser {
                 TokenKind::Enum => self.parse_enum(doc).map(Item::Enum),
                 TokenKind::Fn => self.parse_fn(doc).map(Item::Fn),
                 TokenKind::Query => self.parse_query(doc).map(Item::Query),
+                TokenKind::Modify => self.parse_modify(doc).map(Item::Modify),
                 _ => {
                     let tok = self.bump();
                     self.error(
                         tok.span,
                         format!(
-                            "expected top-level declaration (`import`, `type`, `struct`, `enum`, `fn`, or `query`), found {}",
+                            "expected top-level declaration (`import`, `type`, `struct`, `enum`, `fn`, `query`, or `modify`), found {}",
                             tok.kind.describe()
                         ),
                     );
@@ -198,6 +199,7 @@ impl Parser {
                     | TokenKind::Enum
                     | TokenKind::Fn
                     | TokenKind::Query
+                    | TokenKind::Modify
                     | TokenKind::DocComment(_)
             )
         {
@@ -413,6 +415,29 @@ impl Parser {
         })
     }
 
+    fn parse_modify(&mut self, doc: Option<String>) -> Option<ModifyDecl> {
+        let start = self.expect(&TokenKind::Modify)?.span;
+        let name = self.expect_ident()?;
+        let type_params = self.parse_type_params()?;
+        let params = self.parse_param_list()?;
+        let ret_type = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(self.parse_type_expr_before_block()?)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        let span = start.merge(body.span);
+        Some(ModifyDecl {
+            doc,
+            name,
+            type_params,
+            params,
+            ret_type,
+            body,
+            span,
+        })
+    }
+
     // ---- Types ----
 
     fn parse_type_expr(&mut self) -> Option<TypeExpr> {
@@ -470,6 +495,19 @@ impl Parser {
                 let span = start.merge(inner.span);
                 Some(TypeExpr {
                     kind: TypeExprKind::Rel(Box::new(inner)),
+                    span,
+                })
+            }
+            TokenKind::Mod => {
+                let start = self.bump().span;
+                let inner = if self.at(&TokenKind::Rel) {
+                    self.parse_type_expr_inner(before_block)?
+                } else {
+                    self.parse_postfix_type(before_block)?
+                };
+                let span = start.merge(inner.span);
+                Some(TypeExpr {
+                    kind: TypeExprKind::Mod(Box::new(inner)),
                     span,
                 })
             }
@@ -1489,6 +1527,7 @@ impl Parser {
                                 RelOpCall::GroupBy { span, .. }
                                 | RelOpCall::Aggregate { span, .. }
                                 | RelOpCall::Sort { span, .. }
+                                | RelOpCall::Insert { span, .. }
                                 | RelOpCall::Named { span, .. } => *span,
                             };
                             let span = expr.span.merge(op_span);
@@ -1614,6 +1653,40 @@ impl Parser {
                 let end = self.expect(&TokenKind::RParen)?.span;
                 Some(RelOpCall::Sort {
                     keys,
+                    span: start.merge(end),
+                })
+            }
+            "insert" => {
+                let source = if self.at(&TokenKind::LBrace) {
+                    let rec_start = self.bump().span;
+                    let mut items = Vec::new();
+                    while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+                        let first = self.expect_ident()?;
+                        if self.eat(&TokenKind::Dot).is_some() {
+                            let field = self.expect_ident()?;
+                            items.push(RecordLitItem::Shorthand { base: first, field });
+                        } else {
+                            self.expect(&TokenKind::Colon)?;
+                            let value = self.parse_qexpr(false)?;
+                            items.push(RecordLitItem::Assign { name: first, value });
+                        }
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let rec_end = self.expect(&TokenKind::RBrace)?.span;
+                    InsertSource::Record {
+                        items,
+                        span: rec_start.merge(rec_end),
+                    }
+                } else {
+                    let expr = self.parse_expr(false)?;
+                    InsertSource::Expr(Box::new(expr))
+                };
+                self.eat(&TokenKind::Comma);
+                let end = self.expect(&TokenKind::RParen)?.span;
+                Some(RelOpCall::Insert {
+                    source,
                     span: start.merge(end),
                 })
             }

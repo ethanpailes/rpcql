@@ -152,3 +152,34 @@ query list_test_drives(location_id: Maybe<int>, status: Maybe<text>) {
         )
         .sort(:scheduled_for asc)
 }
+
+/// Inserts a new customer record and returns its generated row ID.
+modify create_customer(id: uuid, full_name: text, email: text, phone: Maybe<text>) {
+    customers
+        .insert({ id: id, full_name: full_name, email: email, phone: phone })
+        .returning(\customer -> { id: customer.id })
+}
+
+/// Inserts a new scheduled test drive (`status` uses the table default `'scheduled'`).
+modify insert_test_drive(
+    id: uuid,
+    vehicle_id: uuid,
+    customer_id: uuid,
+    salesperson_id: Maybe<int>,
+    scheduled_for: timestamptz,
+) {
+    test_drives.insert({
+        id: id,
+        vehicle_id: vehicle_id,
+        customer_id: customer_id,
+        salesperson_id: salesperson_id,
+        scheduled_for: scheduled_for,
+    })
+}
+
+/// Cancels all scheduled test drives for a vehicle (e.g. after it is sold).
+modify cancel_scheduled_test_drives(vehicle_id: uuid) {
+    test_drives
+        .filter(\drive -> drive.vehicle_id == vehicle_id && drive.status == "scheduled")
+        .update(\drive -> drive { status: "cancelled" })
+}

@@ -37,18 +37,30 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                         "table `{table_name}` already exists"
                     )));
                 }
-                let mut columns: BTreeMap<String, Type> = BTreeMap::new();
+                let mut tbl_schema = TableSchema::new(table_name.clone(), BTreeMap::new());
 
                 if let Some(like_name) = &ct.like {
                     let src_name = normalize_object_name(like_name);
                     if let Some(src) = catalog.get(&src_name) {
-                        columns.extend(src.columns.clone());
+                        tbl_schema.columns.extend(src.columns.clone());
+                        tbl_schema.defaults.extend(src.defaults.clone());
+                        tbl_schema.generated.extend(src.generated.clone());
+                        tbl_schema.custom_types.extend(src.custom_types.clone());
                     }
                 }
 
                 for col in &ct.columns {
-                    let (col_name, ty) = parse_column_def(col, &custom_enums)?;
-                    columns.insert(col_name, ty);
+                    let parsed = parse_column_def(col, &custom_enums)?;
+                    tbl_schema.columns.insert(parsed.name.clone(), parsed.ty);
+                    if parsed.has_default {
+                        tbl_schema.defaults.insert(parsed.name.clone());
+                    }
+                    if parsed.is_generated {
+                        tbl_schema.generated.insert(parsed.name.clone());
+                    }
+                    if let Some(ct_name) = parsed.custom_type {
+                        tbl_schema.custom_types.insert(parsed.name, ct_name);
+                    }
                 }
 
                 // Apply table-level PRIMARY KEY constraints (marks member columns non-null).
@@ -59,14 +71,14 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                     {
                         for pk in pk_cols {
                             let cname = normalize_ident(pk);
-                            if let Some(ty) = columns.get_mut(&cname) {
+                            if let Some(ty) = tbl_schema.columns.get_mut(&cname) {
                                 *ty = ty.unwrap_maybe().clone();
                             }
                         }
                     }
                 }
 
-                catalog.add_table(TableSchema::new(table_name, columns));
+                catalog.add_table(tbl_schema);
             }
             sqlparser::ast::Statement::AlterTable {
                 name,
@@ -90,12 +102,21 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                             if_not_exists,
                             ..
                         } => {
-                            let (col_name, ty) = parse_column_def(&column_def, &custom_enums)?;
+                            let parsed = parse_column_def(&column_def, &custom_enums)?;
                             let tbl = catalog.tables.get_mut(&table_name).unwrap();
-                            if if_not_exists && tbl.columns.contains_key(&col_name) {
+                            if if_not_exists && tbl.columns.contains_key(&parsed.name) {
                                 continue;
                             }
-                            tbl.columns.insert(col_name, ty);
+                            tbl.columns.insert(parsed.name.clone(), parsed.ty);
+                            if parsed.has_default {
+                                tbl.defaults.insert(parsed.name.clone());
+                            }
+                            if parsed.is_generated {
+                                tbl.generated.insert(parsed.name.clone());
+                            }
+                            if let Some(ct_name) = parsed.custom_type {
+                                tbl.custom_types.insert(parsed.name, ct_name);
+                            }
                         }
                         sqlparser::ast::AlterTableOperation::DropColumn {
                             column_name,
@@ -109,6 +130,9 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                                     "ALTER TABLE `{table_name}` DROP COLUMN: unknown column `{cname}`"
                                 )));
                             }
+                            tbl.defaults.remove(&cname);
+                            tbl.generated.remove(&cname);
+                            tbl.custom_types.remove(&cname);
                         }
                         sqlparser::ast::AlterTableOperation::RenameColumn {
                             old_column_name,
@@ -122,7 +146,16 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                                     "ALTER TABLE `{table_name}` RENAME COLUMN: unknown column `{old_c}`"
                                 ))
                             })?;
-                            tbl.columns.insert(new_c, ty);
+                            tbl.columns.insert(new_c.clone(), ty);
+                            if tbl.defaults.remove(&old_c) {
+                                tbl.defaults.insert(new_c.clone());
+                            }
+                            if tbl.generated.remove(&old_c) {
+                                tbl.generated.insert(new_c.clone());
+                            }
+                            if let Some(ct_name) = tbl.custom_types.remove(&old_c) {
+                                tbl.custom_types.insert(new_c, ct_name);
+                            }
                         }
                         sqlparser::ast::AlterTableOperation::RenameTable {
                             table_name: new_name,
@@ -162,7 +195,13 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                                         base
                                     };
                                 }
-                                // Ignore default / statistics / storage / comment changes.
+                                sqlparser::ast::AlterColumnOperation::SetDefault { .. } => {
+                                    tbl.defaults.insert(cname);
+                                }
+                                sqlparser::ast::AlterColumnOperation::DropDefault => {
+                                    tbl.defaults.remove(&cname);
+                                }
+                                // Ignore statistics / storage / comment changes.
                                 _ => {}
                             }
                         }
@@ -222,25 +261,61 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
     Ok(catalog)
 }
 
+struct ParsedColumn {
+    name: String,
+    ty: Type,
+    has_default: bool,
+    is_generated: bool,
+    custom_type: Option<String>,
+}
+
 fn parse_column_def(
     col: &sqlparser::ast::ColumnDef,
     custom_enums: &HashSet<String>,
-) -> Result<(String, Type), DialectError> {
+) -> Result<ParsedColumn, DialectError> {
     let name = normalize_ident(&col.name);
     let (base, is_serial) = map_pg_data_type(&col.data_type, custom_enums);
+    let custom_type = match &col.data_type {
+        sqlparser::ast::DataType::Custom(obj_name, _) => {
+            let n = normalize_object_name(obj_name);
+            custom_enums.contains(&n).then_some(n)
+        }
+        _ => None,
+    };
     let mut non_null = is_serial;
+    let mut has_default = is_serial;
+    let mut is_generated = false;
     for opt in &col.options {
         match &opt.option {
             sqlparser::ast::ColumnOption::NotNull
             | sqlparser::ast::ColumnOption::Unique {
                 is_primary: true, ..
-            }
-            | sqlparser::ast::ColumnOption::Generated {
-                generated_as:
-                    sqlparser::ast::GeneratedAs::Always | sqlparser::ast::GeneratedAs::ByDefault,
-                ..
             } => {
                 non_null = true;
+            }
+            sqlparser::ast::ColumnOption::Generated {
+                generated_as,
+                generation_expr,
+                ..
+            } => {
+                has_default = true;
+                match generated_as {
+                    sqlparser::ast::GeneratedAs::Always => {
+                        is_generated = true;
+                        if generation_expr.is_none() {
+                            non_null = true;
+                        }
+                    }
+                    sqlparser::ast::GeneratedAs::ByDefault => {
+                        non_null = true;
+                    }
+                    sqlparser::ast::GeneratedAs::ExpStored => {
+                        is_generated = true;
+                    }
+                }
+            }
+            sqlparser::ast::ColumnOption::Default(_) => {
+                has_default = true;
             }
             sqlparser::ast::ColumnOption::Null => {
                 non_null = false;
@@ -249,7 +324,13 @@ fn parse_column_def(
         }
     }
     let ty = if non_null { base } else { Type::maybe(base) };
-    Ok((name, ty))
+    Ok(ParsedColumn {
+        name,
+        ty,
+        has_default,
+        is_generated,
+        custom_type,
+    })
 }
 
 fn normalize_ident(ident: &sqlparser::ast::Ident) -> String {

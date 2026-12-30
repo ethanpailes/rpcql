@@ -1,5 +1,6 @@
 use rpcql_core::{
-    BuiltinFn, EnumId, ExprIr, FnId, LocalId, PatternIr, QueryParamIr, RelId, ScalarIr, StructId,
+    BuiltinFn, EnumId, ExprIr, FnId, LocalId, ModPlan, PatternIr, QueryParamIr, RelId, ScalarIr,
+    StructId,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,6 +36,7 @@ pub enum Value<S> {
     },
     Ptr(Ptr),
     Rel(RelId),
+    Mod(ModPlan),
     Fn(FnId),
     Builtin(BuiltinFn),
     EnumTupleCtor {

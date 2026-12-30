@@ -1,6 +1,6 @@
 use car_dealership::db::{
     DbError, DealershipDb,
-    inventory::{InventoryFilter, InventorySort},
+    inventory::{InventoryFilter, InventorySort, Patch, VehiclePatch},
     sales::LeaderboardSort,
 };
 use std::env;
@@ -149,11 +149,49 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(detail.status, "available");
 
     // -------------------------------------------------------------------------
-    // Write flow: create customer, schedule test drive, complete sale
+    // Write flow: patch vehicle, create customer, schedule test drive, complete sale
     // -------------------------------------------------------------------------
+    let patched = db
+        .update_vehicle(
+            rivian_id,
+            VehiclePatch {
+                price_cents: Patch::Set(7_900_000),
+                notes: Patch::Set(Some("Price reduced; quad-motor AWD.".to_string())),
+                ..Default::default()
+            },
+        )
+        .await?
+        .expect("patched vehicle should be returned");
+    assert_eq!(patched.price_cents, 7_900_000);
+    assert_eq!(
+        patched.notes.as_deref(),
+        Some("Price reduced; quad-motor AWD.")
+    );
+    assert_eq!(patched.mileage, 45);
+
+    let cleared = db
+        .update_vehicle(
+            rivian_id,
+            VehiclePatch {
+                notes: Patch::Set(None),
+                ..Default::default()
+            },
+        )
+        .await?
+        .expect("patched vehicle should be returned");
+    assert_eq!(cleared.price_cents, 7_900_000);
+    assert_eq!(cleared.notes, None);
+
     let customer_id = Uuid::parse_str("00000000-0000-4000-8000-000000000299")?;
-    db.create_customer(customer_id, "Morgan Lee", "morgan@example.com", Some("503-555-0177"))
+    let created_id = db
+        .create_customer(
+            customer_id,
+            "Morgan Lee".to_string(),
+            "morgan@example.com".to_string(),
+            Some("503-555-0177".to_string()),
+        )
         .await?;
+    assert_eq!(created_id, customer_id);
 
     let drive_id = Uuid::parse_str("00000000-0000-4000-8000-000000000399")?;
     db.schedule_test_drive(
@@ -161,7 +199,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         rivian_id,
         customer_id,
         Some(2),
-        "2026-02-03T18:00:00Z",
+        "2026-02-03T18:00:00Z".to_string(),
     )
     .await?;
 

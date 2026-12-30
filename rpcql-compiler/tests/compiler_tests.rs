@@ -1042,3 +1042,128 @@ query cnt() {
     let o_tbl = r.get("orders").unwrap();
     assert!(o_tbl.columns.is_empty());
 }
+
+#[test]
+fn modify_insert_update_returning_and_validation() {
+    let mut cat = Catalog::new();
+    let mut tbl = TableSchema::new(
+        "items",
+        BTreeMap::from([
+            ("id".to_string(), Type::int()),
+            ("name".to_string(), Type::scalar("string")),
+            ("note".to_string(), Type::maybe(Type::scalar("string"))),
+            ("status".to_string(), Type::scalar("string")),
+            ("label".to_string(), Type::scalar("string")),
+        ]),
+    );
+    tbl.defaults.insert("id".to_string());
+    tbl.defaults.insert("status".to_string());
+    tbl.defaults.insert("label".to_string());
+    tbl.generated.insert("label".to_string());
+    cat.add_table(tbl);
+
+    let ok_src = r#"
+import schema::items;
+
+type ItemRow = { id: int, name: string, note: Maybe<string>, status: string, label: string };
+
+modify add_item(name: string) -> mod rel { id: int, status: string } {
+    items.insert({ name: name }).returning(\row -> { id: row.id, status: row.status })
+}
+
+modify add_item_with_note(name: string, note: string) {
+    items.insert({ name: name, note: note })
+}
+
+modify copy_items() {
+    items.insert(items.map(\row -> { name: row.name, note: row.note }))
+}
+
+modify rename_item(target_id: int, new_name: string) {
+    items
+        .filter(\row -> row.id == target_id)
+        .update(\row -> row { name: new_name, note: "updated" })
+        .returning(\row -> { id: row.id, name: row.name })
+}
+
+modify dynamic_patch(target_id: int, maybe_name: Maybe<string>) {
+    var updater: \ItemRow -> ItemRow = \row -> row;
+    if let new_name = maybe_name {
+        let prev = updater;
+        updater = \row -> prev(row) { name: new_name };
+    }
+    items.filter(\row -> row.id == target_id).update(updater)
+}
+"#;
+    let out = compile(ok_src, &cat, &MockDialect).unwrap_or_else(|errs| {
+        panic!(
+            "expected compile ok:\n{}",
+            errs.iter().map(|e| e.format(ok_src)).collect::<Vec<_>>().join("\n")
+        )
+    });
+    assert_eq!(out.module.modifications.len(), 5);
+    assert_eq!(out.interface.modifications.len(), 5);
+    assert!(matches!(
+        out.interface.modifications[0].returns,
+        rpcql_core::InterfaceModReturn::Rows { .. }
+    ));
+    assert_eq!(
+        out.interface.modifications[1].returns,
+        rpcql_core::InterfaceModReturn::Count
+    );
+    // `label` was never referenced or written.
+    let ref_items = out.module.referenced_schema.get("items").unwrap();
+    assert!(!ref_items.columns.contains_key("label"));
+    assert!(ref_items.columns.contains_key("name"));
+    assert!(ref_items.columns.contains_key("note"));
+    assert!(ref_items.columns.contains_key("status"));
+    assert!(ref_items.columns.contains_key("id"));
+
+    let check_err = |src: &str, needle: &str| {
+        let errs = compile(src, &cat, &MockDialect)
+            .expect_err(&format!("expected error containing `{needle}`"));
+        let msg = errs.iter().map(|e| e.format(src)).collect::<Vec<_>>().join("\n");
+        assert!(msg.contains(needle), "expected `{needle}`, got:\n{msg}");
+    };
+
+    check_err(
+        "import schema::items;\nmodify m() { items.insert({}) }",
+        "missing required column `name`",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.insert({ name: \"a\", label: \"x\" }) }",
+        "cannot insert into generated column",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.filter(\\_ -> true).insert({ name: \"a\" }) }",
+        "directly on an imported base table",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.insert(items) }",
+        "explicitly projected source relation",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.update(\\r -> r { name: \"a\" }) }",
+        "at least one `.filter(...)`",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.filter(\\_ -> true).update(\\r -> r {}) }",
+        "must assign at least one column",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.filter(\\_ -> true).update(\\r -> r { label: \"x\" }) }",
+        "cannot update generated column",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.insert({ name: \"a\" }).returning(\\r -> r) }",
+        "explicitly project its output columns",
+    );
+    check_err(
+        "import schema::items;\nquery q() { items.insert({ name: \"a\" }) }",
+        "must return a relation type",
+    );
+    check_err(
+        "import schema::items;\nmodify m() { items.map(\\r -> { id: r.id }) }",
+        "must return `mod int` or a concrete `mod rel {...}`",
+    );
+}

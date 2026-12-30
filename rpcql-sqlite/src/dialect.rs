@@ -1,9 +1,9 @@
 use crate::sql;
 use rpcql_core::{
-    Catalog, Dialect, DialectError, FnSig, ParamShape, RelGraph, ScalarType, SqlQuery, TableSchema,
-    Type,
+    Catalog, Dialect, DialectError, FnSig, ModPlan, ParamShape, RelGraph, ScalarType, SqlQuery,
+    TableSchema, Type,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// SQLite compile-time dialect (`bool`, `int`, `real`, `text`, `blob`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -103,6 +103,14 @@ impl Dialect for SqliteDialect {
     ) -> Result<SqlQuery, DialectError> {
         sql::lower(graph, param_shapes)
     }
+
+    fn lower_mod_to_sql(
+        &self,
+        plan: &ModPlan,
+        param_shapes: &[ParamShape],
+    ) -> Result<Option<SqlQuery>, DialectError> {
+        sql::lower_mod(plan, param_shapes)
+    }
 }
 
 /// Introspects all user tables and views on an open SQLite connection into a `Catalog`.
@@ -120,23 +128,38 @@ pub(crate) fn introspect_connection(conn: &rusqlite::Connection) -> Result<Catal
         .map_err(|e| DialectError(e.to_string()))?;
 
     for table_name in table_names {
-        let pragma = format!("PRAGMA table_info({})", sql::quote_ident(&table_name));
+        let pragma = format!("PRAGMA table_xinfo({})", sql::quote_ident(&table_name));
         let mut p_stmt = conn
             .prepare(&pragma)
             .map_err(|e| DialectError(e.to_string()))?;
         let mut columns = BTreeMap::new();
+        let mut defaults = BTreeSet::new();
+        let mut generated = BTreeSet::new();
         let rows = p_stmt
             .query_map([], |row| {
                 let col_name: String = row.get(1)?;
                 let col_type: String = row.get(2)?;
                 let notnull: i64 = row.get(3)?;
+                let dflt: Option<rusqlite::types::Value> = row.get(4)?;
                 let pk: i64 = row.get(5)?;
-                Ok((col_name, col_type, notnull, pk))
+                let hidden: i64 = row.get(6)?;
+                Ok((col_name, col_type, notnull, dflt, pk, hidden))
             })
             .map_err(|e| DialectError(e.to_string()))?;
+        let mut raw_cols = Vec::new();
+        let mut pk_count = 0usize;
         for row in rows {
-            let (col_name, col_type, notnull, pk) =
-                row.map_err(|e| DialectError(e.to_string()))?;
+            let item = row.map_err(|e| DialectError(e.to_string()))?;
+            if item.5 == 1 {
+                // Skip SQLite internal hidden columns (e.g. virtual table hidden cols).
+                continue;
+            }
+            if item.4 > 0 {
+                pk_count += 1;
+            }
+            raw_cols.push(item);
+        }
+        for (col_name, col_type, notnull, dflt, pk, hidden) in raw_cols {
             let base_ty = map_sqlite_declared_type(&col_type);
             // SQLite reports `notnull = 0` on `INTEGER PRIMARY KEY` (rowid alias); treat PKs as non-null.
             let is_non_null = notnull != 0 || pk > 0;
@@ -145,9 +168,22 @@ pub(crate) fn introspect_connection(conn: &rusqlite::Connection) -> Result<Catal
             } else {
                 Type::maybe(base_ty)
             };
+            let is_rowid_pk =
+                pk == 1 && pk_count == 1 && col_type.trim().eq_ignore_ascii_case("INTEGER");
+            let has_default = is_rowid_pk
+                || matches!(dflt, Some(v) if !matches!(v, rusqlite::types::Value::Null));
+            if has_default || hidden == 2 || hidden == 3 {
+                defaults.insert(col_name.clone());
+            }
+            if hidden == 2 || hidden == 3 {
+                generated.insert(col_name.clone());
+            }
             columns.insert(col_name, ty);
         }
-        catalog.add_table(TableSchema::new(table_name, columns));
+        let mut schema = TableSchema::new(table_name, columns);
+        schema.defaults = defaults;
+        schema.generated = generated;
+        catalog.add_table(schema);
     }
     Ok(catalog)
 }

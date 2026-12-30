@@ -1,8 +1,8 @@
 use crate::codegen::pg_sql_type;
 use rpcql_core::{
-    compute_needed_cols, expand_record, AggKind, BinOp, DialectError, JoinKind, Literal,
-    ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId, ScalarIr,
-    ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp, UnknownsOrder,
+    compute_needed_cols, expand_record, AggKind, BinOp, Catalog, DialectError, JoinKind, Literal,
+    ModPlan, ModPlanKind, ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId,
+    ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp, UnknownsOrder,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -42,6 +42,7 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         needed_cols,
         bindings: Vec::new(),
         next_alias: 0,
+        cast_text_rows: HashSet::new(),
     };
 
     let mut sql = String::new();
@@ -66,6 +67,147 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         sql,
         param_bindings: emitter.bindings,
     })
+}
+
+/// Lowers a `ModPlan` into parameterized PostgreSQL SQL without catalog custom-type metadata.
+pub fn lower_mod(
+    plan: &ModPlan,
+    param_shapes: &[ParamShape],
+) -> Result<Option<SqlQuery>, DialectError> {
+    lower_mod_with_catalog(plan, param_shapes, None)
+}
+
+/// Lowers a `ModPlan` into parameterized PostgreSQL SQL (`$1, $2, ...`), returning `Ok(None)`
+/// when a dynamically composed `update` assigns zero columns.
+///
+/// When `catalog` is provided, columns backed by PostgreSQL custom ENUM types receive explicit
+/// `CAST(... AS "enum_type")` wrappers on assignment so `TEXTOID` SPI parameters work uniformly.
+pub fn lower_mod_with_catalog(
+    plan: &ModPlan,
+    param_shapes: &[ParamShape],
+    catalog: Option<&Catalog>,
+) -> Result<Option<SqlQuery>, DialectError> {
+    let empty_graph = RelGraph {
+        nodes: Vec::new(),
+        root: RelId(0),
+    };
+    let custom_types = catalog
+        .and_then(|c| c.get(&plan.table))
+        .map(|t| &t.custom_types);
+    let table_sql = quote_ident(&plan.table);
+
+    let mut emitter = Emitter {
+        graph: &empty_graph,
+        param_shapes,
+        cte_names: HashMap::new(),
+        emitted_ctes: HashSet::new(),
+        needed_cols: HashMap::new(),
+        bindings: Vec::new(),
+        next_alias: 0,
+        cast_text_rows: HashSet::new(),
+    };
+
+    let wrap_assign = |col: &str, expr_sql: String| -> String {
+        if let Some(ct) = custom_types.and_then(|m| m.get(col)) {
+            format!("CAST({expr_sql} AS {})", quote_ident(ct))
+        } else {
+            expr_sql
+        }
+    };
+
+    let mut sql = match &plan.kind {
+        ModPlanKind::InsertValues { columns, values } => {
+            if columns.is_empty() {
+                format!("INSERT INTO {table_sql} DEFAULT VALUES")
+            } else {
+                let empty_rows = HashMap::new();
+                let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+                let mut vals_sql = Vec::with_capacity(values.len());
+                for (col, val) in columns.iter().zip(values.iter()) {
+                    let v = emitter.emit_scalar(val, &empty_rows)?;
+                    vals_sql.push(wrap_assign(col, v));
+                }
+                format!(
+                    "INSERT INTO {table_sql} ({}) VALUES ({})",
+                    cols_sql.join(", "),
+                    vals_sql.join(", ")
+                )
+            }
+        }
+        ModPlanKind::InsertRel { columns, source } => {
+            let sub = lower(source, param_shapes)?;
+            emitter.bindings = sub.param_bindings;
+            let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+            let select_sql: Vec<String> = columns
+                .iter()
+                .map(|c| wrap_assign(c, format!("_src.{}", quote_ident(c))))
+                .collect();
+            format!(
+                "INSERT INTO {table_sql} ({}) SELECT {} FROM ({}) AS _src",
+                cols_sql.join(", "),
+                if select_sql.is_empty() {
+                    "1".to_string()
+                } else {
+                    select_sql.join(", ")
+                },
+                sub.sql
+            )
+        }
+        ModPlanKind::Update {
+            predicates,
+            assignments,
+            row,
+        } => {
+            if assignments.is_empty() {
+                return Ok(None);
+            }
+            let mut rows = HashMap::new();
+            rows.insert(*row, plan.table.clone());
+            emitter.cast_text_rows.insert(*row);
+            for (pred_row, _) in predicates {
+                rows.insert(*pred_row, plan.table.clone());
+                emitter.cast_text_rows.insert(*pred_row);
+            }
+
+            let mut set_parts = Vec::with_capacity(assignments.len());
+            for (col, expr) in assignments {
+                let rhs = emitter.emit_scalar(expr, &rows)?;
+                set_parts.push(format!("{} = {}", quote_ident(col), wrap_assign(col, rhs)));
+            }
+
+            let mut pred_parts = Vec::with_capacity(predicates.len());
+            for (_, pred) in predicates {
+                let p = emitter.emit_scalar(pred, &rows)?;
+                pred_parts.push(format!("({p})"));
+            }
+            format!(
+                "UPDATE {table_sql} SET {} WHERE {}",
+                set_parts.join(", "),
+                if pred_parts.is_empty() {
+                    "TRUE".to_string()
+                } else {
+                    pred_parts.join(" AND ")
+                }
+            )
+        }
+    };
+
+    if let Some(ret) = &plan.returning {
+        let mut rows = HashMap::new();
+        rows.insert(ret.row, plan.table.clone());
+        emitter.cast_text_rows.insert(ret.row);
+        let cols = record_columns(&ret.row_type);
+        let col_set: HashSet<&str> = cols.iter().map(String::as_str).collect();
+        let fields = expand_record(&ret.proj)?;
+        let ret_sql = emitter.emit_select_map(&fields, &col_set, &rows)?;
+        sql.push_str(" RETURNING ");
+        sql.push_str(&ret_sql);
+    }
+
+    Ok(Some(SqlQuery {
+        sql,
+        param_bindings: emitter.bindings,
+    }))
 }
 
 fn node(graph: &RelGraph, id: RelId) -> &RelNode {
@@ -107,6 +249,9 @@ struct Emitter<'a> {
     needed_cols: HashMap<RelId, BTreeSet<String>>,
     bindings: Vec<ParamBinding>,
     next_alias: u32,
+    /// Rows referencing a raw PostgreSQL table directly (not wrapped in a `select_scan_cols`
+    /// subquery), so `text`-mapped columns (including ENUMs) are cast to `TEXT`.
+    cast_text_rows: HashSet<RowId>,
 }
 
 impl<'a> Emitter<'a> {
@@ -418,7 +563,16 @@ impl<'a> Emitter<'a> {
                 let alias = rows.get(row).ok_or_else(|| {
                     DialectError(format!("unbound row {row:?} during SQL lowering"))
                 })?;
-                Ok(format!("{}.{}", quote_ident(alias), quote_ident(field)))
+                let qual = format!("{}.{}", quote_ident(alias), quote_ident(field));
+                let is_text = matches!(
+                    s.ty.unwrap_maybe(),
+                    Type::Scalar(sc) if sc.as_str() == "text"
+                );
+                if self.cast_text_rows.contains(row) && is_text {
+                    Ok(format!("CAST({qual} AS TEXT)"))
+                } else {
+                    Ok(qual)
+                }
             }
             ScalarIrKind::Param(idx) => {
                 let ph = self.push_param(ParamBinding::Whole(*idx));

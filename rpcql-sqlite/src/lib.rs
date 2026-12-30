@@ -3,4 +3,6 @@ pub mod runtime;
 pub mod sql;
 
 pub use dialect::SqliteDialect;
-pub use runtime::{QueryExecution, SqliteError, SqliteRow, SqliteRunner, SqliteRuntime, SqliteScalar};
+pub use runtime::{
+    ModExecution, QueryExecution, SqliteError, SqliteRow, SqliteRunner, SqliteRuntime, SqliteScalar,
+};

@@ -309,3 +309,63 @@ query counts_by_body_style() {
         })
         .sort(:vehicle_count desc, :body_style asc)
 }
+
+/// Optional patch field distinguishing "leave unchanged" from "set to value" (including `unknown`).
+enum Patch<T> {
+    Keep,
+    Set(T),
+}
+
+/// Partial update payload for `update_vehicle`.
+struct VehiclePatch {
+    price_cents: Patch<int>,
+    mileage: Patch<int>,
+    featured: Patch<bool>,
+    notes: Patch<Maybe<text>>,
+}
+
+/// Partially updates a vehicle's editable fields, returning the updated row (or empty if missing).
+modify update_vehicle(vehicle_id: uuid, patch: VehiclePatch) {
+    let (set_price, next_price) = match patch.price_cents {
+        Patch::Keep => (false, 0),
+        Patch::Set(val) => (true, val),
+    };
+    let (set_mileage, next_mileage) = match patch.mileage {
+        Patch::Keep => (false, 0),
+        Patch::Set(val) => (true, val),
+    };
+    let (set_featured, next_featured) = match patch.featured {
+        Patch::Keep => (false, false),
+        Patch::Set(val) => (true, val),
+    };
+    let (set_notes, next_notes) = match patch.notes {
+        Patch::Keep => (false, (unknown : Maybe<text>)),
+        Patch::Set(val) => (true, val),
+    };
+
+    vehicles
+        .filter(\vehicle -> vehicle.id == vehicle_id)
+        .update(\vehicle -> vehicle {
+            price_cents: if set_price { next_price } else { vehicle.price_cents },
+            mileage: if set_mileage { next_mileage } else { vehicle.mileage },
+            featured: if set_featured { next_featured } else { vehicle.featured },
+            notes: if set_notes { next_notes } else { vehicle.notes },
+        })
+        .returning(\vehicle -> {
+            id: vehicle.id,
+            price_cents: vehicle.price_cents,
+            mileage: vehicle.mileage,
+            featured: vehicle.featured,
+            notes: vehicle.notes,
+        })
+}
+
+/// Marks an available or reserved vehicle as sold, returning the number of updated rows (0 or 1).
+modify mark_vehicle_sold(vehicle_id: uuid) {
+    vehicles
+        .filter(\vehicle ->
+            vehicle.id == vehicle_id
+            && (vehicle.status == "available" || vehicle.status == "reserved")
+        )
+        .update(\vehicle -> vehicle { status: "sold", featured: false })
+}

@@ -14,6 +14,8 @@ pub struct InterfaceSchema {
     pub enums: Vec<InterfaceEnum>,
     #[serde(default)]
     pub queries: Vec<InterfaceQuery>,
+    #[serde(default)]
+    pub modifications: Vec<InterfaceMod>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -72,6 +74,26 @@ pub struct InterfaceQuery {
     #[serde(default)]
     pub params: Vec<InterfaceField>,
     pub returns: InterfaceRecordType,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InterfaceMod {
+    pub name: String,
+    #[serde(default)]
+    pub doc: Option<String>,
+    #[serde(default)]
+    pub params: Vec<InterfaceField>,
+    pub returns: InterfaceModReturn,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InterfaceModReturn {
+    Count,
+    Rows {
+        #[serde(default)]
+        fields: BTreeMap<String, InterfaceType>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]

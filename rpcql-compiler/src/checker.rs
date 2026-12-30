@@ -5,10 +5,10 @@ use crate::infer::{InfType, TypeCtx};
 use rpcql_core::{
     AggKind, BinOp, BlockIr, BuiltinFn, CaptureIr, CaptureKind, Catalog, CompiledModule, Dialect,
     EnumDef, EnumId, EnumVariantDef, EnumVariantInitIr, EnumVariantKind, EnumVariantPatternIr,
-    ExprIr, ExprIrKind, FnId, JoinKind, LValueIr, Literal, LocalDef, LocalId, MatchArmIr,
-    PathStep, PatternIr, QueryCallbackIr, QueryId, QueryParamIr, RelOpIr, RowId, ScalarIr,
-    ScalarIrKind, ScalarType, ScriptFn, ScriptQuery, SetOpKind, SortKeyIr, Span, StmtIr, StructDef,
-    StructFieldDef, StructId, Type, UnOp, FORMAT_VERSION,
+    ExprIr, ExprIrKind, FnId, InsertSourceIr, JoinKind, LValueIr, Literal, LocalDef, LocalId,
+    MatchArmIr, ModId, PathStep, PatternIr, QueryCallbackIr, QueryId, QueryParamIr, RelOpIr,
+    RowId, ScalarIr, ScalarIrKind, ScalarType, ScriptFn, ScriptMod, ScriptQuery, SetOpKind,
+    SortKeyIr, Span, StmtIr, StructDef, StructFieldDef, StructId, Type, UnOp, FORMAT_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -29,6 +29,7 @@ pub fn check_and_lower<D: Dialect>(
         .iter()
         .filter_map(|item| match item {
             ast::Item::Query(q) => Some((q.name.node.as_str(), q.span)),
+            ast::Item::Modify(m) => Some((m.name.node.as_str(), m.span)),
             _ => None,
         })
         .collect();
@@ -79,6 +80,15 @@ struct QuerySigInfo {
 }
 
 #[derive(Clone)]
+struct ModSigInfo {
+    id: ModId,
+    type_params: Vec<String>,
+    named_params: Vec<(String, InfType)>,
+    param_ty: InfType,
+    ret_ty: InfType,
+}
+
+#[derive(Clone)]
 enum AggCtx {
     /// Inside `group_by` / `aggregate` projection, outside any aggregate call.
     GroupLevel { keys: BTreeSet<String> },
@@ -111,6 +121,9 @@ struct Checker<'a, D: Dialect> {
     fn_decls: Vec<ast::FnDecl>,
     queries: HashMap<String, QuerySigInfo>,
     query_decls: Vec<ast::QueryDecl>,
+    modifications: HashMap<String, ModSigInfo>,
+    modify_decls: Vec<ast::ModifyDecl>,
+    local_mod_rows: HashMap<LocalId, InfType>,
 
     scopes: Vec<Scope>,
     current_type_params: HashMap<String, u32>,
@@ -143,6 +156,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
             fn_decls: Vec::new(),
             queries: HashMap::new(),
             query_decls: Vec::new(),
+            modifications: HashMap::new(),
+            modify_decls: Vec::new(),
+            local_mod_rows: HashMap::new(),
             scopes: vec![Scope::default()],
             current_type_params: HashMap::new(),
             current_locals: Vec::new(),
@@ -226,6 +242,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     .collect(),
             )),
             InfType::Rel(r) => Type::rel(self.encode_resolved(r, span)),
+            InfType::Mod(t) => Type::mod_ty(self.encode_resolved(t, span)),
             InfType::Ptr(t) => Type::Ptr(Box::new(self.encode_resolved(t, span))),
             InfType::Fn { param, ret } => Type::Fn {
                 param: Box::new(self.encode_resolved(param, span)),
@@ -267,7 +284,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     *ty = inner_owned;
                 }
             }
-            Type::List(t) | Type::Rel(t) | Type::Ptr(t) => self.finalize_type(t, fallback_span),
+            Type::List(t) | Type::Rel(t) | Type::Mod(t) | Type::Ptr(t) => {
+                self.finalize_type(t, fallback_span)
+            }
             Type::Tuple(ts) => {
                 for t in ts {
                     self.finalize_type(t, fallback_span);
@@ -444,6 +463,21 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     RelOpIr::SetOp { right, .. } => self.finalize_expr(right, span),
                 }
             }
+            ExprIrKind::Insert { base, source } => {
+                self.finalize_expr(base, span);
+                match source {
+                    InsertSourceIr::Values(cb) => self.finalize_callback(cb, span),
+                    InsertSourceIr::Rel(rel_expr) => self.finalize_expr(rel_expr, span),
+                }
+            }
+            ExprIrKind::Update { base, updater } => {
+                self.finalize_expr(base, span);
+                self.finalize_expr(updater, span);
+            }
+            ExprIrKind::Returning { base, proj } => {
+                self.finalize_expr(base, span);
+                self.finalize_expr(proj, span);
+            }
         }
     }
 
@@ -564,6 +598,12 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         self.error(qd.name.span, format!("duplicate query `{}`", qd.name.node));
                     }
                     self.query_decls.push(qd.clone());
+                }
+                ast::Item::Modify(md) => {
+                    if !top_values.insert(md.name.node.clone()) {
+                        self.error(md.name.span, format!("duplicate modify `{}`", md.name.node));
+                    }
+                    self.modify_decls.push(md.clone());
                 }
             }
         }
@@ -757,7 +797,49 @@ impl<'a, D: Dialect> Checker<'a, D> {
             );
         }
 
-        // Pass 3: check & lower fn and query bodies.
+        let modify_decls = self.modify_decls.clone();
+        for (idx, md) in modify_decls.iter().enumerate() {
+            let id = ModId(idx as u32);
+            let mut tp = HashMap::new();
+            let mut tp_names = Vec::new();
+            for (i, p) in md.type_params.iter().enumerate() {
+                if tp.insert(p.node.clone(), i as u32).is_some() {
+                    self.error(p.span, format!("duplicate type parameter `{}`", p.node));
+                }
+                tp_names.push(p.node.clone());
+            }
+            self.current_type_params = tp;
+            let mut named_params = Vec::new();
+            let mut param_tys = Vec::new();
+            for (pi, p) in md.params.iter().enumerate() {
+                let pty = self.resolve_type_expr(&p.ty);
+                self.check_rpc_serializable(&pty, p.ty.span);
+                let pname = match &p.pattern.kind {
+                    PatternKind::Binding(ident) => ident.node.clone(),
+                    _ => format!("arg{pi}"),
+                };
+                named_params.push((pname, pty.clone()));
+                param_tys.push(pty);
+            }
+            let param_ty = pack_param_types(&param_tys);
+            let ret_ty = match &md.ret_type {
+                Some(rt) => self.resolve_type_expr(rt),
+                None => self.tctx.fresh_var(),
+            };
+            self.current_type_params.clear();
+            self.modifications.insert(
+                md.name.node.clone(),
+                ModSigInfo {
+                    id,
+                    type_params: tp_names,
+                    named_params,
+                    param_ty,
+                    ret_ty,
+                },
+            );
+        }
+
+        // Pass 3: check & lower fn, query, and modify bodies.
         let mut functions = Vec::new();
         let mut fn_ret_tys = Vec::new();
         for fd in &fn_decls {
@@ -774,6 +856,15 @@ impl<'a, D: Dialect> Checker<'a, D> {
             let (sq, ret_ty) = self.check_query(qd, &sig);
             queries.push(sq);
             query_ret_tys.push((ret_ty, qd.span));
+        }
+
+        let mut modifications = Vec::new();
+        let mut mod_ret_tys = Vec::new();
+        for md in &modify_decls {
+            let sig = self.modifications[&md.name.node].clone();
+            let (sm, ret_ty) = self.check_modify(md, &sig);
+            modifications.push(sm);
+            mod_ret_tys.push((ret_ty, md.span));
         }
 
         // Resolve deferred record field accesses now that call sites have unified callback params.
@@ -874,6 +965,44 @@ impl<'a, D: Dialect> Checker<'a, D> {
             .filter_map(|id| self.enums.get(id).cloned())
             .collect();
 
+        for (sm, (ret_ty, span)) in modifications.iter_mut().zip(mod_ret_tys.iter()) {
+            let rt = self.encode_type(ret_ty, *span);
+            sm.return_type = rt;
+            self.finalize_type(&mut sm.param_type, *span);
+            self.finalize_type(&mut sm.return_type, *span);
+            for (_, pty) in &mut sm.named_params {
+                self.finalize_type(pty, *span);
+            }
+            for loc in &mut sm.locals {
+                self.finalize_type(&mut loc.ty, *span);
+            }
+            self.finalize_block(&mut sm.body, *span);
+
+            // Verify modify returns `mod int` or a concrete `mod rel R`.
+            if self.errors.is_empty() {
+                let valid = match &sm.return_type {
+                    Type::Mod(inner) => match inner.as_ref() {
+                        t if t.is_int() => true,
+                        Type::Rel(rel_inner) => {
+                            matches!(rel_inner.as_ref(), Type::Record(_))
+                                && !rel_inner.has_type_params()
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !valid {
+                    self.error(
+                        *span,
+                        format!(
+                            "modify `{}` must return `mod int` or a concrete `mod rel {{...}}`, found `{}`",
+                            sm.name, sm.return_type
+                        ),
+                    );
+                }
+            }
+        }
+
         CompiledModule {
             format_version: FORMAT_VERSION,
             dialect: self.dialect.name().to_string(),
@@ -883,6 +1012,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             enums,
             functions,
             queries,
+            modifications,
         }
     }
 
@@ -998,6 +1128,10 @@ impl<'a, D: Dialect> Checker<'a, D> {
             ast::TypeExprKind::Rel(inner) => {
                 let it = self.resolve_type_expr(inner);
                 InfType::rel(it)
+            }
+            ast::TypeExprKind::Mod(inner) => {
+                let it = self.resolve_type_expr(inner);
+                InfType::mod_ty(it)
             }
             ast::TypeExprKind::Ptr(inner) => {
                 let it = self.resolve_type_expr(inner);
@@ -1296,6 +1430,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
         self.current_locals.clear();
         self.current_local_types.clear();
+        self.local_mod_rows.clear();
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
         self.push_scope(true);
@@ -1336,6 +1471,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
         self.current_locals.clear();
         self.current_local_types.clear();
+        self.local_mod_rows.clear();
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
         self.push_scope(true);
@@ -1363,6 +1499,53 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 id: sig.id,
                 name: qd.name.node.clone(),
                 doc: qd.doc.clone(),
+                type_params: sig.type_params.clone(),
+                named_params,
+                param: param_ir,
+                param_type,
+                return_type,
+                body: body_ir,
+                locals,
+            },
+            sig.ret_ty.clone(),
+        )
+    }
+
+    fn check_modify(&mut self, md: &ast::ModifyDecl, sig: &ModSigInfo) -> (ScriptMod, InfType) {
+        self.current_type_params.clear();
+        for (i, name) in sig.type_params.iter().enumerate() {
+            self.current_type_params.insert(name.clone(), i as u32);
+        }
+        self.current_locals.clear();
+        self.current_local_types.clear();
+        self.local_mod_rows.clear();
+        self.current_ret_ty = Some(sig.ret_ty.clone());
+        self.loop_depth = 0;
+        self.push_scope(true);
+
+        let param_ir = self.bind_fn_params(&md.params, &sig.param_ty, md.span);
+        let (body_ir, body_ty) = self.check_block(&md.body, Some(&sig.ret_ty));
+        if let Err(msg) = self.tctx.coerce(&body_ty, &sig.ret_ty) {
+            self.error(md.body.span, msg);
+        }
+
+        self.pop_scope();
+        self.current_type_params.clear();
+        self.current_ret_ty = None;
+
+        let locals = std::mem::take(&mut self.current_locals);
+        let param_type = self.encode_type(&sig.param_ty, md.span);
+        let return_type = self.encode_type(&sig.ret_ty, md.span);
+        let named_params = sig
+            .named_params
+            .iter()
+            .map(|(n, t)| (n.clone(), self.encode_type(t, md.span)))
+            .collect();
+        (
+            ScriptMod {
+                id: sig.id,
+                name: md.name.node.clone(),
+                doc: md.doc.clone(),
                 type_params: sig.type_params.clone(),
                 named_params,
                 param: param_ir,
@@ -1502,6 +1685,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 };
                 let mut seen = HashMap::new();
                 let pat_ir = self.check_pattern(pattern, &bind_ty, *mutable, &mut seen, None);
+                if let PatternIr::Binding(id) = &pat_ir
+                    && let Some(row_ty) = self.mod_target_row(&val_ir)
+                {
+                    self.local_mod_rows.insert(*id, row_ty);
+                }
                 self.insert_bindings(seen);
                 Some(StmtIr::Let {
                     pattern: pat_ir,
@@ -1556,6 +1744,16 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 let (val_ir, val_ty) = self.check_expr(value, Some(&cur_ty));
                 if let Err(msg) = self.tctx.coerce(&val_ty, &cur_ty) {
                     self.error(value.span, msg);
+                }
+                if let LValueIr::Local(id) = &lv_ir {
+                    match self.mod_target_row(&val_ir) {
+                        Some(row_ty) => {
+                            self.local_mod_rows.insert(*id, row_ty);
+                        }
+                        None => {
+                            self.local_mod_rows.remove(id);
+                        }
+                    }
                 }
                 Some(StmtIr::Assign {
                     target: lv_ir,
@@ -3232,6 +3430,107 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     span,
                 )
             }
+            ast::RelOpCall::Insert { source, .. } => {
+                let Some(row_fields) = self.expect_rel_record(&bty, base.span, "insert") else {
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                };
+                let source_ir = match source {
+                    ast::InsertSource::Record { items, .. } => {
+                        let mut qctx = QueryCtx {
+                            rows: HashMap::new(),
+                            captures: Vec::new(),
+                            agg_ctx: None,
+                        };
+                        let mut seen = HashSet::new();
+                        let mut lowered = Vec::new();
+                        for item in items {
+                            let (col_ident, val_qexpr, val_span) = match item {
+                                ast::RecordLitItem::Assign { name, value } => {
+                                    (name.clone(), value.clone(), value.span)
+                                }
+                                ast::RecordLitItem::Shorthand { base: rec, field } => {
+                                    let q = QExpr {
+                                        kind: QExprKind::FieldAccess {
+                                            base: Box::new(QExpr {
+                                                kind: QExprKind::Ident(rec.clone()),
+                                                span: rec.span,
+                                            }),
+                                            field: field.clone(),
+                                        },
+                                        span: rec.span.merge(field.span),
+                                    };
+                                    (field.clone(), q, field.span)
+                                }
+                            };
+                            if !seen.insert(col_ident.node.clone()) {
+                                self.error(
+                                    col_ident.span,
+                                    format!("duplicate column `{}` in `insert`", col_ident.node),
+                                );
+                            }
+                            let exp = row_fields.get(&col_ident.node).cloned();
+                            if exp.is_none() {
+                                self.error(
+                                    col_ident.span,
+                                    format!("unknown column `{}` in `insert`", col_ident.node),
+                                );
+                            }
+                            let (val_ir, val_ty) =
+                                self.check_qexpr(&val_qexpr, &mut qctx, exp.as_ref());
+                            if let Some(exp_ty) = &exp {
+                                if let Err(msg) = self.tctx.coerce(&val_ty, exp_ty) {
+                                    self.error(val_span, format!("column `{}`: {msg}", col_ident.node));
+                                }
+                            }
+                            lowered.push((col_ident.node, val_ir));
+                        }
+                        let body = ScalarIr {
+                            kind: ScalarIrKind::RecordLit(lowered),
+                            ty: Type::Record(rpcql_core::RecordType::empty()),
+                        };
+                        InsertSourceIr::Values(QueryCallbackIr {
+                            param: QueryParamIr::Wildcard,
+                            param_type: Type::Unit,
+                            body,
+                            captures: qctx.captures,
+                        })
+                    }
+                    ast::InsertSource::Expr(rel_expr) => {
+                        let (rir, rty) = self.check_expr(rel_expr, None);
+                        if let Some(src_fields) =
+                            self.expect_rel_record(&rty, rel_expr.span, "insert")
+                        {
+                            for (col, src_ty) in &src_fields {
+                                match row_fields.get(col) {
+                                    Some(dst_ty) => {
+                                        if let Err(msg) = self.tctx.coerce(src_ty, dst_ty) {
+                                            self.error(
+                                                rel_expr.span,
+                                                format!("insert column `{col}`: {msg}"),
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        self.error(
+                                            rel_expr.span,
+                                            format!("unknown column `{col}` in `insert`"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        InsertSourceIr::Rel(Box::new(rir))
+                    }
+                };
+                self.make_expr(
+                    ExprIrKind::Insert {
+                        base: Box::new(bir),
+                        source: source_ir,
+                    },
+                    InfType::mod_ty(InfType::int()),
+                    span,
+                )
+            }
             ast::RelOpCall::Named { name, args, .. } => match name.node.as_str() {
                 "filter" => {
                     let Some(row_ty) = self.expect_rel_any(&bty, base.span, "filter") else {
@@ -3367,14 +3666,151 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         span,
                     )
                 }
+                "update" => {
+                    let Some(row_fields) = self.expect_rel_record(&bty, base.span, "update") else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    if args.len() != 1 {
+                        self.error(span, format!("`update` expects 1 argument, found {}", args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    let row_ty = InfType::Record(row_fields.clone());
+                    let ret_var = self.tctx.fresh_var();
+                    let exp_cb = InfType::Callback {
+                        param: Box::new(row_ty.clone()),
+                        ret: Box::new(ret_var),
+                    };
+                    let (uir, uty) = self.check_expr(&args[0], Some(&exp_cb));
+                    self.check_callback_param(&uty, &exp_cb, args[0].span, "update");
+                    let resolved_u = self.tctx.deep_resolve(&uty);
+                    if let InfType::Callback { ret, .. } = resolved_u {
+                        let ret_r = self.tctx.deep_resolve(&ret);
+                        match ret_r {
+                            InfType::Record(ret_fields) => {
+                                for (col, actual_ty) in &ret_fields {
+                                    match row_fields.get(col) {
+                                        Some(exp_ty) => {
+                                            if let Err(msg) = self.tctx.coerce(actual_ty, exp_ty) {
+                                                self.error(
+                                                    args[0].span,
+                                                    format!("update column `{col}`: {msg}"),
+                                                );
+                                            }
+                                        }
+                                        None => {
+                                            self.error(
+                                                args[0].span,
+                                                format!("unknown column `{col}` in `update`"),
+                                            );
+                                        }
+                                    }
+                                }
+                                if ret_fields.len() != row_fields.len() {
+                                    self.error(
+                                        args[0].span,
+                                        "`update` callback must preserve all columns of the target row (use `r { col: val }`)",
+                                    );
+                                }
+                            }
+                            InfType::Error => {}
+                            other => {
+                                self.error(
+                                    args[0].span,
+                                    format!(
+                                        "`update` callback must return a record update `r {{ ... }}`, found `{}`",
+                                        self.tctx.fmt(&other)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    self.make_expr(
+                        ExprIrKind::Update {
+                            base: Box::new(bir),
+                            updater: Box::new(uir),
+                        },
+                        InfType::mod_ty(InfType::int()),
+                        span,
+                    )
+                }
+                "returning" => {
+                    if args.len() != 1 {
+                        self.error(span, format!("`returning` expects 1 argument, found {}", args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    let resolved_b = self.tctx.deep_resolve(&bty);
+                    match &resolved_b {
+                        InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Scalar(s) if s.0 == "int") => {}
+                        InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Rel(_)) => {
+                            self.error(span, "cannot call `returning` more than once on a modification");
+                            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                        }
+                        InfType::Error => {
+                            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                        }
+                        other => {
+                            self.error(
+                                base.span,
+                                format!("`returning` requires a `mod int` receiver, found `{}`", self.tctx.fmt(other)),
+                            );
+                            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                        }
+                    }
+                    let Some(row_ty) = self.mod_target_row(&bir) else {
+                        self.error(
+                            base.span,
+                            "cannot call `returning` because the target table is not uniquely known (attach `.returning(...)` directly to `insert` or `update`, or inside each branch)",
+                        );
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let ret_var = self.tctx.fresh_var();
+                    let exp_cb = InfType::Callback {
+                        param: Box::new(row_ty),
+                        ret: Box::new(ret_var),
+                    };
+                    let (pir, pty) = self.check_expr(&args[0], Some(&exp_cb));
+                    self.check_callback_param(&pty, &exp_cb, args[0].span, "returning");
+                    let out_row = self.extract_callback_record_ret(&pty, args[0].span, "returning");
+                    self.make_expr(
+                        ExprIrKind::Returning {
+                            base: Box::new(bir),
+                            proj: Box::new(pir),
+                        },
+                        InfType::mod_ty(InfType::rel(out_row)),
+                        span,
+                    )
+                }
                 other => {
                     self.error(
                         name.span,
-                        format!("unknown relation operation `{other}` (note: scripts do not support method syntax)"),
+                        format!("unknown relation or modification operation `{other}` (note: scripts do not support method syntax)"),
                     );
                     self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
                 }
             },
+        }
+    }
+
+    fn mod_target_row(&mut self, expr: &ExprIr) -> Option<InfType> {
+        match &expr.kind {
+            ExprIrKind::Insert { base, .. } | ExprIrKind::Update { base, .. } => {
+                match &base.ty {
+                    Type::Rel(inner) => Some(InfType::from_core(inner)),
+                    _ => None,
+                }
+            }
+            ExprIrKind::Block(b) => b.tail.as_deref().and_then(|t| self.mod_target_row(t)),
+            ExprIrKind::If {
+                then_block,
+                else_expr: Some(else_e),
+                ..
+            } => {
+                let a = then_block.tail.as_deref().and_then(|t| self.mod_target_row(t))?;
+                let b = self.mod_target_row(else_e)?;
+                (self.tctx.deep_resolve(&a) == self.tctx.deep_resolve(&b)).then_some(a)
+            }
+            ExprIrKind::Local(id) => self.local_mod_rows.get(id).cloned(),
+            _ => None,
         }
     }
 

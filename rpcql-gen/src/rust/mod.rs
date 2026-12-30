@@ -3,7 +3,8 @@ mod sqlite;
 
 use crate::backend::{GenContext, LanguageBackend};
 use crate::interface::{
-    InterfaceEnum, InterfaceSchema, InterfaceStruct, InterfaceType, InterfaceVariantKind,
+    InterfaceEnum, InterfaceModReturn, InterfaceSchema, InterfaceStruct, InterfaceType,
+    InterfaceVariantKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -123,6 +124,24 @@ impl LanguageBackend for RustBackend {
                 let _ = writeln!(out, "    pub {}: {ty_str},", rust_ident(cname));
             }
             out.push_str("}\n\n");
+        }
+
+        // Emit per-modify row structs (for `.returning(...)` modifications).
+        for m in &ctx.interface.modifications {
+            if let InterfaceModReturn::Rows { fields } = &m.returns {
+                let row_name = row_struct_name(&m.name);
+                let _ = writeln!(out, "/// Output row for modify `{}`.", m.name);
+                out.push_str(
+                    "#[allow(dead_code, clippy::all)]\n\
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\n",
+                );
+                let _ = writeln!(out, "pub struct {row_name} {{");
+                for (cname, cty) in fields {
+                    let ty_str = format_rust_type(cty, false, ctx)?;
+                    let _ = writeln!(out, "    pub {}: {ty_str},", rust_ident(cname));
+                }
+                out.push_str("}\n\n");
+            }
         }
 
         match ctx.interface.dialect.as_str() {

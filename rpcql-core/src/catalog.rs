@@ -1,6 +1,6 @@
 use crate::types::{RecordType, Type};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Current serialization format version for all rpcql artifacts.
@@ -11,6 +11,16 @@ pub const FORMAT_VERSION: u32 = 0;
 pub struct TableSchema {
     pub name: String,
     pub columns: BTreeMap<String, Type>,
+    /// Column names with a database-side `DEFAULT` (or `SERIAL` / `IDENTITY`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub defaults: BTreeSet<String>,
+    /// Column names declared `GENERATED ALWAYS` (read-only; cannot be assigned in `insert`/`update`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub generated: BTreeSet<String>,
+    /// Optional dialect-specific SQL type names for columns mapped to opaque/text scalars
+    /// (e.g. PostgreSQL `ENUM` type names needed when casting values in `INSERT`/`UPDATE`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_types: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
 }
@@ -20,8 +30,27 @@ impl TableSchema {
         Self {
             name: name.into(),
             columns,
+            defaults: BTreeSet::new(),
+            generated: BTreeSet::new(),
+            custom_types: BTreeMap::new(),
             doc: None,
         }
+    }
+
+    pub fn has_default(&self, col: &str) -> bool {
+        self.defaults.contains(col)
+    }
+
+    pub fn is_generated(&self, col: &str) -> bool {
+        self.generated.contains(col)
+    }
+
+    /// True when `col` must be supplied in `insert` (non-nullable, no default, and not generated).
+    pub fn is_required_on_insert(&self, col: &str) -> bool {
+        let Some(ty) = self.columns.get(col) else {
+            return false;
+        };
+        !ty.is_maybe() && !self.has_default(col) && !self.is_generated(col)
     }
 
     pub fn record_type(&self) -> RecordType {

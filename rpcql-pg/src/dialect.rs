@@ -1,6 +1,7 @@
 use crate::{ddl, sql};
 use rpcql_core::{
-    Catalog, Dialect, DialectError, FnSig, ParamShape, RelGraph, ScalarType, SqlQuery, Type,
+    Catalog, Dialect, DialectError, FnSig, ModPlan, ParamShape, RelGraph, ScalarType, SqlQuery,
+    Type,
 };
 
 /// Pure-Rust PostgreSQL compile-time dialect (no `pgrx` or libpq dependency).
@@ -132,5 +133,13 @@ impl Dialect for PgDialect {
         param_shapes: &[ParamShape],
     ) -> Result<SqlQuery, DialectError> {
         sql::lower(graph, param_shapes)
+    }
+
+    fn lower_mod_to_sql(
+        &self,
+        plan: &ModPlan,
+        param_shapes: &[ParamShape],
+    ) -> Result<Option<SqlQuery>, DialectError> {
+        sql::lower_mod(plan, param_shapes)
     }
 }
