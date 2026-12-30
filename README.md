@@ -37,7 +37,9 @@ expression to go straight to query evaluation.
 Script code is imperative and tries to look like a C-family scripting language.
 It has all the usual imperative syntax: `if` for conditionals, `for value in list`
 to iterate lists, `while condition` for general looping. `fn` is used to define
-helper functions and lambda expressions. Scripts support all the same value
+helper functions and lambda expressions. Functions always take a single parameter,
+which is sometimes a tuple (`fn(...) -> ...` desugars to `fn((...)) -> ...` so you
+don't need to be explicit about the tuple). Scripts support all the same value
 types as the database engine rpcql is embedded in, plus tuples and structs.
 Scripts do not support method syntax to avoid confusion with relation expressions.
 
@@ -147,3 +149,19 @@ rel.group_by((:field1, :field2), \r -> {field1: r.field1, field3: max(r.field3)}
 
 This would produce records of `field1` and `field3` where all the `field3` values
 are the largest within groups selected by `field1` and `field2`.
+
+## Types & Type Syntax
+
+The type system aims to conform to the relational model so that it works
+well with existing relational databases. It tries to draw inspiration from
+the Hindley Milner family and Rust. Record types look much like record values,
+except with type expressions in place of value expressions. They support
+record update syntax on record types just like record values do. Concrete
+value types are pluggable and based on the engine that rpcql is embedded in,
+though they use lower case rather than the capitals that SQL types
+use. Tuple types look like tuple values. Relation types are expressed
+with the `rel` keyword followed by a type expression for the record
+the relation is a relation of.
+
+Function types use `fn(param type) -> return type` for script functions
+and `\param type -> return type` syntax for relation expression callbacks.
