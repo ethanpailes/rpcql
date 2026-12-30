@@ -67,3 +67,98 @@ query get_item(id: int) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rpcqlc_compiles_postgres_ddl_and_emits_sql_wrappers() {
+    let dir = std::env::temp_dir().join(format!("rpcql_cli_pg_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let ddl_path = dir.join("schema.sql");
+    let src_path = dir.join("queries.rpcql");
+    let iface_path = dir.join("interface.json");
+    let mod_path = dir.join("module.rpcqlc");
+    let sql_path = dir.join("wrappers.sql");
+
+    fs::write(
+        &ddl_path,
+        r#"
+CREATE TABLE items (
+    id BIGSERIAL PRIMARY KEY,
+    title TEXT NOT NULL
+);
+ALTER TABLE items ADD COLUMN archived BOOLEAN NOT NULL DEFAULT false;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &src_path,
+        r#"
+import table items;
+
+/// Fetch active items by ids.
+query get_items(ids: List<int>) {
+    items.filter(\i -> !i.archived && i.id in ids)
+}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rpcqlc");
+    let status = Command::new(bin)
+        .args([
+            "compile",
+            src_path.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "--ddl",
+            ddl_path.to_str().unwrap(),
+            "--interface-out",
+            iface_path.to_str().unwrap(),
+            "--module-out",
+            mod_path.to_str().unwrap(),
+            "--pg-sql-out",
+            sql_path.to_str().unwrap(),
+            "--module-name",
+            "catalog_mod",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let iface: InterfaceSchema =
+        serde_json::from_str(&fs::read_to_string(&iface_path).unwrap()).unwrap();
+    assert_eq!(iface.format_version, FORMAT_VERSION);
+    assert_eq!(iface.dialect, "postgres");
+    assert_eq!(iface.queries.len(), 1);
+    assert_eq!(iface.queries[0].name, "get_items");
+
+    let module: CompiledModule =
+        serde_json::from_str(&fs::read_to_string(&mod_path).unwrap()).unwrap();
+    assert_eq!(module.dialect, "postgres");
+    let items_tbl = module.schema.get("items").unwrap();
+    assert_eq!(items_tbl.columns.get("archived"), Some(&rpcql_core::Type::bool()));
+
+    let wrappers = fs::read_to_string(&sql_path).unwrap();
+    assert!(wrappers.contains("INSERT INTO rpcql.modules"));
+    assert!(wrappers.contains("'catalog_mod'"));
+    assert!(wrappers.contains("CREATE OR REPLACE FUNCTION rpcql.\"get_items\"(\"ids\" BIGINT[])"));
+
+    // `--pg-sql-out` must be rejected when targeting sqlite.
+    let bad = Command::new(bin)
+        .args([
+            "compile",
+            src_path.to_str().unwrap(),
+            "--dialect",
+            "sqlite",
+            "--ddl",
+            ddl_path.to_str().unwrap(),
+            "--pg-sql-out",
+            sql_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}

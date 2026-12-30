@@ -5,6 +5,7 @@ members = [
     "rpcql-compiler",
     "rpcql-interp",
     "rpcql-sqlite",
+    "rpcql-pg",
     "rpcql-cli",
 ]
 default-members = [
@@ -12,10 +13,12 @@ default-members = [
     "rpcql-compiler",
     "rpcql-interp",
     "rpcql-sqlite",
+    "rpcql-pg",
     "rpcql-cli",
 ]
 exclude = [
     "fuzz",
+    "rpcql-pg-ext",
 ]
 
 [workspace.package]

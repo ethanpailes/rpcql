@@ -869,6 +869,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         CompiledModule {
             format_version: FORMAT_VERSION,
             dialect: self.dialect.name().to_string(),
+            schema: self.catalog.clone(),
             structs,
             enums,
             functions,

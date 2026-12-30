@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rpcql_core::{Catalog, Dialect};
+use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
 use std::fs;
 use std::path::PathBuf;
@@ -18,9 +19,10 @@ enum Command {
     Compile(CompileArgs),
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DialectArg {
     Sqlite,
+    Postgres,
 }
 
 #[derive(Args)]
@@ -47,6 +49,14 @@ struct CompileArgs {
     /// Write the serialized `CompiledModule` artifact to this path.
     #[arg(long = "module-out")]
     module_out: Option<PathBuf>,
+
+    /// Write generated PostgreSQL `CREATE FUNCTION` wrapper SQL (requires `--dialect postgres`).
+    #[arg(long = "pg-sql-out")]
+    pg_sql_out: Option<PathBuf>,
+
+    /// Module name stored in `rpcql.modules` when using `--pg-sql-out` (defaults to source file stem).
+    #[arg(long = "module-name")]
+    module_name: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -62,19 +72,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_compile(args: CompileArgs) -> Result<(), String> {
-    let source = fs::read_to_string(&args.source)
-        .map_err(|e| format!("failed to read `{}`: {e}", args.source.display()))?;
-
-    let dialect = match args.dialect {
-        DialectArg::Sqlite => SqliteDialect,
-    };
-
-    let catalog = if let Some(json_path) = &args.schema_json {
+fn load_catalog(args: &CompileArgs, dialect: &dyn Dialect) -> Result<Catalog, String> {
+    if let Some(json_path) = &args.schema_json {
         let raw = fs::read_to_string(json_path)
             .map_err(|e| format!("failed to read `{}`: {e}", json_path.display()))?;
         serde_json::from_str::<Catalog>(&raw)
-            .map_err(|e| format!("failed to parse schema JSON `{}`: {e}", json_path.display()))?
+            .map_err(|e| format!("failed to parse schema JSON `{}`: {e}", json_path.display()))
     } else if !args.ddl.is_empty() {
         let mut combined = String::new();
         for p in &args.ddl {
@@ -85,12 +88,31 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
         }
         dialect
             .load_schema_ddl(&combined)
-            .map_err(|e| format!("failed to load DDL: {e}"))?
+            .map_err(|e| format!("failed to load DDL: {e}"))
     } else {
-        return Err("either `--ddl <file>` or `--schema-json <file>` must be provided".to_string());
-    };
+        Err("either `--ddl <file>` or `--schema-json <file>` must be provided".to_string())
+    }
+}
 
-    let output = rpcql_compiler::compile(&source, &catalog, &dialect).map_err(|errs| {
+fn run_compile(args: CompileArgs) -> Result<(), String> {
+    if args.pg_sql_out.is_some() && args.dialect != DialectArg::Postgres {
+        return Err("`--pg-sql-out` can only be used with `--dialect postgres`".to_string());
+    }
+
+    let source = fs::read_to_string(&args.source)
+        .map_err(|e| format!("failed to read `{}`: {e}", args.source.display()))?;
+
+    let output = match args.dialect {
+        DialectArg::Sqlite => {
+            let catalog = load_catalog(&args, &SqliteDialect)?;
+            rpcql_compiler::compile(&source, &catalog, &SqliteDialect)
+        }
+        DialectArg::Postgres => {
+            let catalog = load_catalog(&args, &PgDialect)?;
+            rpcql_compiler::compile(&source, &catalog, &PgDialect)
+        }
+    }
+    .map_err(|errs| {
         errs.iter()
             .map(|d| d.format(&source))
             .collect::<Vec<_>>()
@@ -112,6 +134,23 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
             .map_err(|e| format!("failed to serialize compiled module: {e}"))?;
         fs::write(mod_path, mod_json)
             .map_err(|e| format!("failed to write `{}`: {e}", mod_path.display()))?;
+    }
+
+    if let Some(sql_path) = &args.pg_sql_out {
+        let mod_name = args
+            .module_name
+            .clone()
+            .or_else(|| {
+                args.source
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| "default".to_string());
+        let sql = rpcql_pg::emit_sql_wrappers(&mod_name, &output.module)
+            .map_err(|e| format!("failed to emit PostgreSQL wrapper SQL: {e}"))?;
+        fs::write(sql_path, sql)
+            .map_err(|e| format!("failed to write `{}`: {e}", sql_path.display()))?;
     }
 
     Ok(())

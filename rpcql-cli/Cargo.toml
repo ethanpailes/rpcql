@@ -11,5 +11,6 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive"] }
 rpcql-compiler = { path = "../rpcql-compiler" }
 rpcql-core = { path = "../rpcql-core" }
+rpcql-pg = { path = "../rpcql-pg" }
 rpcql-sqlite = { path = "../rpcql-sqlite" }
 serde_json.workspace = true

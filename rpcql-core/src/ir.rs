@@ -1,3 +1,4 @@
+use crate::catalog::Catalog;
 use crate::ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
 use crate::types::{EnumDef, EnumId, FnId, LocalId, QueryId, RelId, RowId, StructDef, StructId, Type};
 use serde::{Deserialize, Serialize};
@@ -6,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct CompiledModule {
     pub format_version: u32,
     pub dialect: String,
+    /// Schema catalog captured at compile time for runtime verification against the live database.
+    pub schema: Catalog,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub functions: Vec<ScriptFn>,

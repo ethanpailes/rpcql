@@ -1,0 +1,601 @@
+use rpcql_core::{
+    AggKind, BinOp, DialectError, JoinKind, Literal, ParamBinding, ParamShape, RelGraph, RelId,
+    RelNode, RelNodeKind, RowId, ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp,
+    UnknownsOrder,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
+
+/// Lowers a callback-free `RelGraph` into parameterized PostgreSQL SQL (`$1, $2, ...`).
+///
+/// Non-empty `in` list captures emit `((expr) = ANY($k))` with `ParamBinding::Whole(param)`;
+/// empty lists emit `FALSE` (matching SQL `IN` semantics without needing an array cast).
+pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, DialectError> {
+    let mut ref_counts: HashMap<RelId, usize> = HashMap::new();
+    let mut visited = HashSet::new();
+    count_refs(graph, graph.root, &mut ref_counts, &mut visited);
+
+    let mut cte_ids: Vec<RelId> = ref_counts
+        .iter()
+        .filter_map(|(&id, &cnt)| {
+            if cnt >= 2 && !matches!(node(graph, id).kind, RelNodeKind::Scan { .. }) {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    cte_ids.sort_by_key(|id| id.0);
+    let cte_names: HashMap<RelId, String> = cte_ids
+        .iter()
+        .map(|&id| (id, format!("__cte_{}", id.0)))
+        .collect();
+
+    let mut emitter = Emitter {
+        graph,
+        param_shapes,
+        cte_names,
+        emitted_ctes: HashSet::new(),
+        bindings: Vec::new(),
+        next_alias: 0,
+    };
+
+    let mut sql = String::new();
+    if !cte_ids.is_empty() {
+        sql.push_str("WITH ");
+        for (i, id) in cte_ids.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            let name = emitter.cte_names[id].clone();
+            let body = emitter.emit_node_inline(*id)?;
+            let _ = write!(sql, "{} AS ({})", quote_ident(&name), body);
+            emitter.emitted_ctes.insert(*id);
+        }
+        sql.push(' ');
+    }
+
+    let root_sql = emitter.emit_node_ref(graph.root)?;
+    sql.push_str(&root_sql);
+
+    Ok(SqlQuery {
+        sql,
+        param_bindings: emitter.bindings,
+    })
+}
+
+fn node(graph: &RelGraph, id: RelId) -> &RelNode {
+    &graph.nodes[id.0 as usize]
+}
+
+fn count_refs(
+    graph: &RelGraph,
+    id: RelId,
+    counts: &mut HashMap<RelId, usize>,
+    visited: &mut HashSet<RelId>,
+) {
+    *counts.entry(id).or_insert(0) += 1;
+    if !visited.insert(id) {
+        return;
+    }
+    match &node(graph, id).kind {
+        RelNodeKind::Scan { .. } => {}
+        RelNodeKind::Filter { input, .. }
+        | RelNodeKind::Map { input, .. }
+        | RelNodeKind::GroupBy { input, .. }
+        | RelNodeKind::Aggregate { input, .. }
+        | RelNodeKind::Sort { input, .. }
+        | RelNodeKind::Limit { input, .. }
+        | RelNodeKind::Offset { input, .. }
+        | RelNodeKind::Distinct { input } => count_refs(graph, *input, counts, visited),
+        RelNodeKind::Join { left, right, .. } | RelNodeKind::SetOp { left, right, .. } => {
+            count_refs(graph, *left, counts, visited);
+            count_refs(graph, *right, counts, visited);
+        }
+    }
+}
+
+struct Emitter<'a> {
+    graph: &'a RelGraph,
+    param_shapes: &'a [ParamShape],
+    cte_names: HashMap<RelId, String>,
+    emitted_ctes: HashSet<RelId>,
+    bindings: Vec<ParamBinding>,
+    next_alias: u32,
+}
+
+impl<'a> Emitter<'a> {
+    fn fresh_alias(&mut self) -> String {
+        let id = self.next_alias;
+        self.next_alias += 1;
+        format!("_s{id}")
+    }
+
+    fn emit_node_ref(&mut self, id: RelId) -> Result<String, DialectError> {
+        if self.emitted_ctes.contains(&id) {
+            let name = &self.cte_names[&id];
+            return Ok(format!("SELECT * FROM {}", quote_ident(name)));
+        }
+        self.emit_node_inline(id)
+    }
+
+    fn emit_node_inline(&mut self, id: RelId) -> Result<String, DialectError> {
+        let n = node(self.graph, id);
+        let cols = record_columns(&n.row_type);
+        match &n.kind {
+            RelNodeKind::Scan { table } => {
+                let select = select_cols_plain(&cols);
+                Ok(format!("SELECT {select} FROM {}", quote_ident(table)))
+            }
+            RelNodeKind::Filter { input, row, pred } => {
+                let alias = row_alias(*row);
+                let sub = self.emit_node_ref(*input)?;
+                let mut rows = HashMap::new();
+                rows.insert(*row, alias.clone());
+                let where_sql = self.emit_scalar(pred, &rows)?;
+                let select = select_cols_qualified(&alias, &cols);
+                Ok(format!(
+                    "SELECT {select} FROM ({sub}) AS {} WHERE {where_sql}",
+                    quote_ident(&alias)
+                ))
+            }
+            RelNodeKind::Map { input, row, proj } => {
+                let alias = row_alias(*row);
+                let sub = self.emit_node_ref(*input)?;
+                let mut rows = HashMap::new();
+                rows.insert(*row, alias.clone());
+                let fields = expand_record(proj)?;
+                let select = self.emit_select_map(&fields, &rows)?;
+                Ok(format!(
+                    "SELECT {select} FROM ({sub}) AS {}",
+                    quote_ident(&alias)
+                ))
+            }
+            RelNodeKind::Join {
+                kind,
+                left,
+                right,
+                left_row,
+                right_row,
+                pred,
+                proj,
+                merged_keys,
+            } => {
+                let l_alias = row_alias(*left_row);
+                let r_alias = row_alias(*right_row);
+                let l_sub = self.emit_node_ref(*left)?;
+                let r_sub = self.emit_node_ref(*right)?;
+                let mut rows = HashMap::new();
+                rows.insert(*left_row, l_alias.clone());
+                rows.insert(*right_row, r_alias.clone());
+
+                let select = if let Some(p) = proj {
+                    let fields = expand_record(p)?;
+                    self.emit_select_map(&fields, &rows)?
+                } else if cols.is_empty() {
+                    "1 AS \"__empty\"".to_string()
+                } else {
+                    let merged_set: HashSet<&str> =
+                        merged_keys.iter().map(|(k, _)| k.as_str()).collect();
+                    let l_cols: HashSet<String> =
+                        record_columns(&node(self.graph, *left).row_type)
+                            .into_iter()
+                            .collect();
+                    cols.iter()
+                        .map(|c| {
+                            if merged_set.contains(c.as_str()) {
+                                format!(
+                                    "COALESCE({}.{}, {}.{}) AS {}",
+                                    quote_ident(&l_alias),
+                                    quote_ident(c),
+                                    quote_ident(&r_alias),
+                                    quote_ident(c),
+                                    quote_ident(c)
+                                )
+                            } else if l_cols.contains(c) {
+                                format!(
+                                    "{}.{} AS {}",
+                                    quote_ident(&l_alias),
+                                    quote_ident(c),
+                                    quote_ident(c)
+                                )
+                            } else {
+                                format!(
+                                    "{}.{} AS {}",
+                                    quote_ident(&r_alias),
+                                    quote_ident(c),
+                                    quote_ident(c)
+                                )
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+
+                let join_kw = match kind {
+                    JoinKind::Inner => "INNER JOIN",
+                    JoinKind::Left => "LEFT JOIN",
+                    JoinKind::Right => "RIGHT JOIN",
+                    JoinKind::Outer => "FULL OUTER JOIN",
+                    JoinKind::Cross => "CROSS JOIN",
+                };
+
+                let mut out = format!(
+                    "SELECT {select} FROM ({l_sub}) AS {} {join_kw} ({r_sub}) AS {}",
+                    quote_ident(&l_alias),
+                    quote_ident(&r_alias)
+                );
+                if let Some(p) = pred {
+                    let on_sql = self.emit_scalar(p, &rows)?;
+                    let _ = write!(out, " ON {on_sql}");
+                }
+                Ok(out)
+            }
+            RelNodeKind::GroupBy {
+                input,
+                row,
+                keys,
+                proj,
+            } => {
+                let alias = row_alias(*row);
+                let sub = self.emit_node_ref(*input)?;
+                let mut rows = HashMap::new();
+                rows.insert(*row, alias.clone());
+                let fields = expand_record(proj)?;
+                let select = self.emit_select_map(&fields, &rows)?;
+                let group_by: Vec<String> = keys
+                    .iter()
+                    .map(|k| format!("{}.{}", quote_ident(&alias), quote_ident(k)))
+                    .collect();
+                Ok(format!(
+                    "SELECT {select} FROM ({sub}) AS {} GROUP BY {}",
+                    quote_ident(&alias),
+                    group_by.join(", ")
+                ))
+            }
+            RelNodeKind::Aggregate { input, row, proj } => {
+                let alias = row_alias(*row);
+                let sub = self.emit_node_ref(*input)?;
+                let mut rows = HashMap::new();
+                rows.insert(*row, alias.clone());
+                let fields = expand_record(proj)?;
+                let select = self.emit_select_map(&fields, &rows)?;
+                Ok(format!(
+                    "SELECT {select} FROM ({sub}) AS {}",
+                    quote_ident(&alias)
+                ))
+            }
+            RelNodeKind::Sort { input, keys } => {
+                let alias = self.fresh_alias();
+                let sub = self.emit_node_ref(*input)?;
+                let select = select_cols_qualified(&alias, &cols);
+                let order: Vec<String> = keys
+                    .iter()
+                    .map(|k| {
+                        let dir = match k.dir {
+                            SortDir::Asc => "ASC",
+                            SortDir::Desc => "DESC",
+                        };
+                        let nulls = match k.unknowns {
+                            UnknownsOrder::First => "NULLS FIRST",
+                            UnknownsOrder::Last => "NULLS LAST",
+                        };
+                        format!("{}.{} {dir} {nulls}", quote_ident(&alias), quote_ident(&k.field))
+                    })
+                    .collect();
+                Ok(format!(
+                    "SELECT {select} FROM ({sub}) AS {} ORDER BY {}",
+                    quote_ident(&alias),
+                    order.join(", ")
+                ))
+            }
+            RelNodeKind::Limit { input, count } => {
+                let alias = self.fresh_alias();
+                let sub = self.emit_node_ref(*input)?;
+                Ok(format!(
+                    "SELECT * FROM ({sub}) AS {} LIMIT {count}",
+                    quote_ident(&alias)
+                ))
+            }
+            RelNodeKind::Offset { input, count } => {
+                let alias = self.fresh_alias();
+                let sub = self.emit_node_ref(*input)?;
+                Ok(format!(
+                    "SELECT * FROM ({sub}) AS {} OFFSET {count}",
+                    quote_ident(&alias)
+                ))
+            }
+            RelNodeKind::Distinct { input } => {
+                let alias = self.fresh_alias();
+                let sub = self.emit_node_ref(*input)?;
+                let select = select_cols_qualified(&alias, &cols);
+                Ok(format!(
+                    "SELECT DISTINCT {select} FROM ({sub}) AS {}",
+                    quote_ident(&alias)
+                ))
+            }
+            RelNodeKind::SetOp { kind, left, right } => {
+                let la = self.fresh_alias();
+                let ra = self.fresh_alias();
+                let l_sub = self.emit_node_ref(*left)?;
+                let r_sub = self.emit_node_ref(*right)?;
+                let op = match kind {
+                    SetOpKind::Union => "UNION",
+                    SetOpKind::UnionAll => "UNION ALL",
+                    SetOpKind::Intersect => "INTERSECT",
+                    SetOpKind::Except => "EXCEPT",
+                };
+                // PostgreSQL requires explicit aliases on subqueries in FROM.
+                Ok(format!(
+                    "SELECT * FROM ({l_sub}) AS {} {op} SELECT * FROM ({r_sub}) AS {}",
+                    quote_ident(&la),
+                    quote_ident(&ra)
+                ))
+            }
+        }
+    }
+
+    fn emit_select_map(
+        &mut self,
+        fields: &BTreeMap<String, ScalarIr>,
+        rows: &HashMap<RowId, String>,
+    ) -> Result<String, DialectError> {
+        if fields.is_empty() {
+            return Ok("1 AS \"__empty\"".to_string());
+        }
+        let mut parts = Vec::with_capacity(fields.len());
+        for (name, expr) in fields {
+            let e = self.emit_scalar(expr, rows)?;
+            parts.push(format!("{e} AS {}", quote_ident(name)));
+        }
+        Ok(parts.join(", "))
+    }
+
+    fn push_param(&mut self, binding: ParamBinding) -> String {
+        self.bindings.push(binding);
+        format!("${}", self.bindings.len())
+    }
+
+    fn emit_scalar(
+        &mut self,
+        s: &ScalarIr,
+        rows: &HashMap<RowId, String>,
+    ) -> Result<String, DialectError> {
+        match &s.kind {
+            ScalarIrKind::Literal(lit) => Ok(match lit {
+                Literal::Int(i) => i.to_string(),
+                Literal::Float(f) => format!("{f:?}"),
+                Literal::String(st) => format!("'{}'", st.replace('\'', "''")),
+                Literal::Bool(true) => "TRUE".to_string(),
+                Literal::Bool(false) => "FALSE".to_string(),
+                Literal::Unknown | Literal::Unit => "NULL".to_string(),
+            }),
+            ScalarIrKind::Col { row, field } => {
+                let alias = rows.get(row).ok_or_else(|| {
+                    DialectError(format!("unbound row {row:?} during SQL lowering"))
+                })?;
+                Ok(format!("{}.{}", quote_ident(alias), quote_ident(field)))
+            }
+            ScalarIrKind::Param(idx) => Ok(self.push_param(ParamBinding::Whole(*idx))),
+            ScalarIrKind::Unary { op, expr } => {
+                let inner = self.emit_scalar(expr, rows)?;
+                Ok(match op {
+                    UnOp::Neg => format!("(-({inner}))"),
+                    UnOp::Not => format!("(NOT ({inner}))"),
+                })
+            }
+            ScalarIrKind::Binary { op, left, right } => {
+                let l = self.emit_scalar(left, rows)?;
+                let r = self.emit_scalar(right, rows)?;
+                Ok(match op {
+                    BinOp::Coalesce => format!("COALESCE({l}, {r})"),
+                    BinOp::Add => format!("({l} + {r})"),
+                    BinOp::Sub => format!("({l} - {r})"),
+                    BinOp::Mul => format!("({l} * {r})"),
+                    BinOp::Div => format!("({l} / {r})"),
+                    BinOp::Mod => format!("({l} % {r})"),
+                    BinOp::Eq => format!("({l} = {r})"),
+                    BinOp::Ne => format!("({l} <> {r})"),
+                    BinOp::Lt => format!("({l} < {r})"),
+                    BinOp::Le => format!("({l} <= {r})"),
+                    BinOp::Gt => format!("({l} > {r})"),
+                    BinOp::Ge => format!("({l} >= {r})"),
+                    BinOp::And => format!("({l} AND {r})"),
+                    BinOp::Or => format!("({l} OR {r})"),
+                    BinOp::In => {
+                        return Err(DialectError(
+                            "unexpected `BinOp::In` in ScalarIr (expected InList/InParam)"
+                                .to_string(),
+                        ));
+                    }
+                })
+            }
+            ScalarIrKind::InList { expr, items } => {
+                if items.is_empty() {
+                    return Ok("FALSE".to_string());
+                }
+                let e = self.emit_scalar(expr, rows)?;
+                let parts = items
+                    .iter()
+                    .map(|it| self.emit_scalar(it, rows))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("(({e}) IN ({}))", parts.join(", ")))
+            }
+            ScalarIrKind::InParam { expr, param } => {
+                let shape = self.param_shapes.get(*param).copied().ok_or_else(|| {
+                    DialectError(format!("missing param shape for index {param}"))
+                })?;
+                let ParamShape::List(len) = shape else {
+                    return Err(DialectError(format!(
+                        "expected list param shape for `in` at index {param}"
+                    )));
+                };
+                if len == 0 {
+                    return Ok("FALSE".to_string());
+                }
+                let e = self.emit_scalar(expr, rows)?;
+                let ph = self.push_param(ParamBinding::Whole(*param));
+                Ok(format!("(({e}) = ANY({ph}))"))
+            }
+            ScalarIrKind::IsUnknown(expr) => {
+                let e = self.emit_scalar(expr, rows)?;
+                Ok(format!("(({e}) IS NULL)"))
+            }
+            ScalarIrKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.emit_scalar(cond, rows)?;
+                let t = self.emit_scalar(then_expr, rows)?;
+                let e = self.emit_scalar(else_expr, rows)?;
+                Ok(format!("(CASE WHEN ({c}) THEN ({t}) ELSE ({e}) END)"))
+            }
+            ScalarIrKind::HostCall { name, args } => {
+                let parts = args
+                    .iter()
+                    .map(|a| self.emit_scalar(a, rows))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if name == "like" && parts.len() == 2 {
+                    Ok(format!("(({}) LIKE ({}))", parts[0], parts[1]))
+                } else if name == "ilike" && parts.len() == 2 {
+                    Ok(format!("(({}) ILIKE ({}))", parts[0], parts[1]))
+                } else if name == "current_date" && parts.is_empty() {
+                    Ok("CURRENT_DATE".to_string())
+                } else {
+                    Ok(format!("{name}({})", parts.join(", ")))
+                }
+            }
+            ScalarIrKind::Agg { kind, arg } => Ok(match kind {
+                AggKind::CountAll => "COUNT(*)".to_string(),
+                AggKind::Count => {
+                    format!("COUNT({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
+                }
+                AggKind::CountDistinct => format!(
+                    "COUNT(DISTINCT {})",
+                    self.emit_scalar(arg.as_ref().unwrap(), rows)?
+                ),
+                AggKind::Sum => format!("SUM({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
+                AggKind::Avg => format!("AVG({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
+                AggKind::Min => format!("MIN({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
+                AggKind::Max => format!("MAX({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
+                AggKind::Custom(name) => {
+                    if let Some(a) = arg {
+                        format!("{name}({})", self.emit_scalar(a, rows)?)
+                    } else {
+                        format!("{name}()")
+                    }
+                }
+            }),
+            other => Err(DialectError(format!(
+                "unsupported ScalarIr node in scalar SQL context: {other:?}"
+            ))),
+        }
+    }
+}
+
+fn expand_record(s: &ScalarIr) -> Result<BTreeMap<String, ScalarIr>, DialectError> {
+    match &s.kind {
+        ScalarIrKind::RecordLit(items) => {
+            Ok(items.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+        ScalarIrKind::Row(rid) => {
+            let Type::Record(rec) = &s.ty else {
+                return Err(DialectError("expected record type on Row".to_string()));
+            };
+            Ok(rec
+                .fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ScalarIr {
+                            kind: ScalarIrKind::Col {
+                                row: *rid,
+                                field: k.clone(),
+                            },
+                            ty: v.clone(),
+                        },
+                    )
+                })
+                .collect())
+        }
+        ScalarIrKind::RecordUpdate {
+            base,
+            assigns,
+            removes,
+            renames,
+        } => {
+            let base_map = expand_record(base)?;
+            let removed: HashSet<&str> = removes.iter().map(String::as_str).collect();
+            let renamed_from: HashSet<&str> = renames.iter().map(|(f, _)| f.as_str()).collect();
+            let assigned: HashSet<&str> = assigns.iter().map(|(k, _)| k.as_str()).collect();
+
+            let mut out = BTreeMap::new();
+            for (k, v) in &base_map {
+                if !removed.contains(k.as_str())
+                    && !renamed_from.contains(k.as_str())
+                    && !assigned.contains(k.as_str())
+                {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            for (from, to) in renames {
+                if let Some(v) = base_map.get(from) {
+                    out.insert(to.clone(), v.clone());
+                }
+            }
+            for (k, v) in assigns {
+                out.insert(k.clone(), v.clone());
+            }
+            Ok(out)
+        }
+        other => Err(DialectError(format!(
+            "expected record expression in projection, found {other:?}"
+        ))),
+    }
+}
+
+fn record_columns(ty: &Type) -> Vec<String> {
+    match ty {
+        Type::Record(r) => r.fields.keys().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn select_cols_plain(cols: &[String]) -> String {
+    if cols.is_empty() {
+        "1 AS \"__empty\"".to_string()
+    } else {
+        cols.iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn select_cols_qualified(alias: &str, cols: &[String]) -> String {
+    if cols.is_empty() {
+        "1 AS \"__empty\"".to_string()
+    } else {
+        cols.iter()
+            .map(|c| {
+                format!(
+                    "{}.{} AS {}",
+                    quote_ident(alias),
+                    quote_ident(c),
+                    quote_ident(c)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn row_alias(row: RowId) -> String {
+    format!("_r{}", row.0)
+}
+
+pub fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}

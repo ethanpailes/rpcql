@@ -1,0 +1,491 @@
+use rpcql_compiler::compile;
+use rpcql_core::{
+    Catalog, CompiledModule, Dialect, ParamBinding, ParamShape, SchemaMismatch, SqlQuery, Type,
+    FORMAT_VERSION,
+};
+use rpcql_interp::{EnumPayload, Interpreter, Value};
+use rpcql_pg::{
+    decode_query_args_json, emit_sql_wrappers, verify_pg_schema, PgColumnInfo, PgDialect,
+    PgRuntime, PgScalar, PG_INTROSPECT_SQL,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+fn assert_valid_pg_sql(sql: &str) {
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    sqlparser::parser::Parser::parse_sql(&dialect, sql)
+        .unwrap_or_else(|e| panic!("invalid PostgreSQL SQL:\n{sql}\n\nerror: {e}"));
+}
+
+fn lower_query(
+    cat: &Catalog,
+    src: &str,
+    query: &str,
+    args: Vec<Value<PgScalar>>,
+) -> SqlQuery {
+    let compiled = compile(src, cat, &PgDialect).unwrap_or_else(|errs| {
+        panic!(
+            "compile failed:\n{}",
+            errs.iter()
+                .map(|e| e.format(src))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    });
+    let interp = Interpreter::new(&compiled.module, &PgRuntime);
+    let eval_out = interp
+        .eval_query(query, args)
+        .unwrap_or_else(|e| panic!("eval `{query}` failed: {e}"));
+    let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+    let sql_query = PgDialect
+        .lower_to_sql(&eval_out.graph, &shapes)
+        .unwrap_or_else(|e| panic!("lower `{query}` failed: {e}"));
+    assert_valid_pg_sql(&sql_query.sql);
+    sql_query
+}
+
+#[test]
+fn ddl_interpreter_create_alter_drop_and_types() {
+    let ddl = r#"
+BEGIN;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE SCHEMA IF NOT EXISTS app;
+CREATE SEQUENCE custom_seq;
+SET statement_timeout = '5s';
+
+CREATE TYPE user_role AS ENUM ('admin', 'member', 'guest');
+
+CREATE TABLE public.accounts (
+    id BIGSERIAL PRIMARY KEY,
+    ext_id UUID NOT NULL,
+    email VARCHAR(255) NOT NULL,
+    role user_role NOT NULL,
+    balance NUMERIC(12, 2) NOT NULL,
+    score DOUBLE PRECISION,
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    meta JSONB,
+    raw_log JSON,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    deleted_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id INT PRIMARY KEY
+);
+
+CREATE INDEX idx_accounts_email ON accounts (email);
+COMMENT ON TABLE accounts IS 'User accounts';
+
+CREATE TABLE memberships (
+    org_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    note TEXT,
+    PRIMARY KEY (org_id, user_id)
+);
+
+CREATE TABLE legacy_tmp (x INT);
+DROP TABLE legacy_tmp;
+DROP TABLE IF EXISTS does_not_exist;
+
+ALTER TABLE accounts
+    ADD COLUMN nickname TEXT,
+    DROP COLUMN raw_log,
+    DROP COLUMN IF EXISTS nonexistent,
+    RENAME COLUMN email TO primary_email;
+
+ALTER TABLE accounts ALTER COLUMN score SET NOT NULL;
+ALTER TABLE accounts ALTER COLUMN is_active DROP NOT NULL;
+ALTER TABLE accounts ALTER COLUMN nickname SET DATA TYPE VARCHAR(64);
+ALTER TABLE accounts RENAME TO users;
+
+CREATE TABLE tags (
+    id SMALLINT,
+    label TEXT NOT NULL
+);
+ALTER TABLE tags ADD CONSTRAINT tags_pk PRIMARY KEY (id);
+
+COMMIT;
+"#;
+
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    assert_eq!(cat.format_version, FORMAT_VERSION);
+    assert!(cat.get("accounts").is_none());
+    assert!(cat.get("legacy_tmp").is_none());
+
+    let users = cat.get("users").unwrap();
+    assert_eq!(users.columns.get("id"), Some(&Type::int()));
+    assert_eq!(users.columns.get("ext_id"), Some(&Type::scalar("uuid")));
+    assert_eq!(
+        users.columns.get("primary_email"),
+        Some(&Type::scalar("text"))
+    );
+    assert!(users.columns.get("email").is_none());
+    assert!(users.columns.get("raw_log").is_none());
+    assert_eq!(users.columns.get("role"), Some(&Type::scalar("text")));
+    assert_eq!(users.columns.get("balance"), Some(&Type::scalar("numeric")));
+    assert_eq!(users.columns.get("score"), Some(&Type::scalar("float8")));
+    assert_eq!(
+        users.columns.get("is_active"),
+        Some(&Type::maybe(Type::bool()))
+    );
+    assert_eq!(
+        users.columns.get("meta"),
+        Some(&Type::maybe(Type::scalar("jsonb")))
+    );
+    assert_eq!(
+        users.columns.get("nickname"),
+        Some(&Type::maybe(Type::scalar("text")))
+    );
+    assert_eq!(
+        users.columns.get("created_at"),
+        Some(&Type::scalar("timestamptz"))
+    );
+    assert_eq!(
+        users.columns.get("deleted_at"),
+        Some(&Type::maybe(Type::scalar("timestamp")))
+    );
+
+    let memberships = cat.get("memberships").unwrap();
+    assert_eq!(memberships.columns.get("org_id"), Some(&Type::int()));
+    assert_eq!(memberships.columns.get("user_id"), Some(&Type::int()));
+    assert_eq!(
+        memberships.columns.get("note"),
+        Some(&Type::maybe(Type::scalar("text")))
+    );
+
+    let tags = cat.get("tags").unwrap();
+    assert_eq!(tags.columns.get("id"), Some(&Type::int()));
+    assert_eq!(tags.columns.get("label"), Some(&Type::scalar("text")));
+}
+
+#[test]
+fn ddl_interpreter_reports_errors() {
+    assert!(PgDialect.load_schema_ddl("DROP TABLE missing;").is_err());
+    assert!(PgDialect
+        .load_schema_ddl("ALTER TABLE missing ADD COLUMN x INT;")
+        .is_err());
+    assert!(PgDialect
+        .load_schema_ddl("CREATE TABLE t (id INT); ALTER TABLE t DROP COLUMN nope;")
+        .is_err());
+    assert!(PgDialect
+        .load_schema_ddl("CREATE TABLE t (id INT); CREATE TABLE t (id INT);")
+        .is_err());
+}
+
+#[test]
+fn json_is_not_equatable_or_orderable() {
+    let cat = PgDialect
+        .load_schema_ddl("CREATE TABLE docs (id INT PRIMARY KEY, raw JSON NOT NULL, bin JSONB NOT NULL);")
+        .unwrap();
+    let bad_eq = r#"
+import table docs;
+query eq_json() { docs.filter(\x -> x.raw == x.raw) }
+"#;
+    assert!(compile(bad_eq, &cat, &PgDialect).is_err());
+
+    let bad_ord = r#"
+import table docs;
+query ord_json() { docs.sort(:raw asc) }
+"#;
+    assert!(compile(bad_ord, &cat, &PgDialect).is_err());
+
+    let ok_jsonb = r#"
+import table docs;
+query eq_jsonb() { docs.filter(\x -> x.bin == x.bin) }
+"#;
+    assert!(compile(ok_jsonb, &cat, &PgDialect).is_ok());
+}
+
+#[test]
+fn sql_lowering_produces_valid_postgres_sql() {
+    let cat = PgDialect
+        .load_schema_ddl(
+            r#"
+CREATE TABLE users (
+    user_id BIGSERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    active BOOLEAN NOT NULL,
+    age INT
+);
+CREATE TABLE orders (
+    order_id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    amount INT NOT NULL
+);
+"#,
+        )
+        .unwrap();
+
+    let src = r#"
+import table users;
+import table orders;
+
+query by_ids(ids: List<int>) {
+    users.filter(\u -> u.user_id in ids)
+}
+
+query search(pat: text, min_age: int) {
+    users
+        .filter(\u -> u.active && ilike(u.name, pat) && !is_unknown(u.age) && u.age >= min_age)
+        .sort(:age desc unknowns_last, :name asc unknowns_first)
+        .offset(5)
+}
+
+query joined_outer() {
+    users
+        .outer_join(orders, \(u, o) -> u.user_id == o.user_id)
+        .map(\r -> { uid: r.user_id, name: r.name, amount: r.amount })
+}
+
+query cte_and_setop() {
+    let active = users.filter(\u -> u.active);
+    active.union(active).map(\u -> u { name => full_name, -age, flag: true })
+}
+"#;
+
+    let nonempty = lower_query(
+        &cat,
+        src,
+        "by_ids",
+        vec![Value::List(vec![
+            Value::Scalar(PgScalar::Int(1)),
+            Value::Scalar(PgScalar::Int(2)),
+        ])],
+    );
+    assert!(nonempty.sql.contains("= ANY($1)"), "got: {}", nonempty.sql);
+    assert_eq!(nonempty.param_bindings, vec![ParamBinding::Whole(0)]);
+
+    let empty = lower_query(&cat, src, "by_ids", vec![Value::List(vec![])]);
+    assert!(empty.sql.contains("FALSE"), "got: {}", empty.sql);
+    assert!(empty.param_bindings.is_empty());
+
+    let search = lower_query(
+        &cat,
+        src,
+        "search",
+        vec![
+            Value::Scalar(PgScalar::Text("a%".into())),
+            Value::Scalar(PgScalar::Int(21)),
+        ],
+    );
+    assert!(search.sql.contains("ILIKE"), "got: {}", search.sql);
+    assert!(search.sql.contains("$1") && search.sql.contains("$2"));
+    assert!(search.sql.contains("NULLS LAST"));
+    assert!(search.sql.contains("NULLS FIRST"));
+    assert!(search.sql.contains("OFFSET 5"));
+    assert!(!search.sql.contains("LIMIT -1"));
+
+    let outer = lower_query(&cat, src, "joined_outer", vec![]);
+    assert!(outer.sql.contains("FULL OUTER JOIN"));
+    assert!(outer.sql.contains("COALESCE("));
+
+    let cte = lower_query(&cat, src, "cte_and_setop", vec![]);
+    assert!(cte.sql.starts_with("WITH "));
+    assert!(cte.sql.contains("UNION"));
+    assert!(cte.sql.contains("TRUE"));
+}
+
+#[test]
+fn decode_query_args_json_supports_structs_enums_tuples_lists_and_maybe() {
+    let cat = PgDialect
+        .load_schema_ddl("CREATE TABLE t (id INT PRIMARY KEY);")
+        .unwrap();
+    let src = r#"
+import table t;
+
+enum FilterKind {
+    All,
+    Exact(int),
+    Pair(int, text),
+    Range { lo: int, hi: Maybe<int> },
+}
+
+struct Req {
+    kind: FilterKind,
+    ids: List<int>,
+    tag: Maybe<text>,
+    bounds: (int, bool),
+}
+
+query q(r: Req) { t }
+"#;
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+    let q = &compiled.module.queries[0];
+    let sid = compiled.module.structs[0].id;
+    let eid = compiled.module.enums[0].id;
+
+    let decoded = decode_query_args_json(
+        &compiled.module,
+        q,
+        &json!([{
+            "kind": { "Range": { "lo": 10 } },
+            "ids": [1, 2],
+            "tag": null,
+            "bounds": [5, true]
+        }]),
+    )
+    .unwrap();
+    assert_eq!(
+        decoded,
+        vec![Value::Struct {
+            struct_id: sid,
+            fields: BTreeMap::from([
+                ("bounds".into(), Value::Tuple(vec![Value::Scalar(PgScalar::Int(5)), Value::Scalar(PgScalar::Bool(true))])),
+                ("ids".into(), Value::List(vec![Value::Scalar(PgScalar::Int(1)), Value::Scalar(PgScalar::Int(2))])),
+                ("kind".into(), Value::Enum {
+                    enum_id: eid,
+                    variant: "Range".into(),
+                    payload: EnumPayload::Struct(BTreeMap::from([
+                        ("lo".into(), Value::Scalar(PgScalar::Int(10))),
+                        ("hi".into(), Value::Unknown),
+                    ])),
+                }),
+                ("tag".into(), Value::Unknown),
+            ]),
+        }]
+    );
+
+    let unit_ok = decode_query_args_json(
+        &compiled.module,
+        q,
+        &json!([{ "kind": "All", "ids": [], "bounds": [0, false] }]),
+    );
+    assert!(unit_ok.is_ok());
+
+    let exact_ok = decode_query_args_json(
+        &compiled.module,
+        q,
+        &json!([{ "kind": { "Exact": 7 }, "ids": [], "bounds": [0, false] }]),
+    );
+    assert!(exact_ok.is_ok());
+
+    let pair_ok = decode_query_args_json(
+        &compiled.module,
+        q,
+        &json!([{ "kind": { "Pair": [1, "x"] }, "ids": [], "bounds": [0, false] }]),
+    );
+    assert!(pair_ok.is_ok());
+
+    let bad_null = decode_query_args_json(
+        &compiled.module,
+        q,
+        &json!([{ "kind": "All", "ids": null, "bounds": [0, false] }]),
+    );
+    assert!(bad_null.is_err());
+}
+
+#[test]
+fn emit_sql_wrappers_avoids_dollar_quote_collisions() {
+    let cat = PgDialect
+        .load_schema_ddl("CREATE TABLE items (id BIGSERIAL PRIMARY KEY, label TEXT NOT NULL);")
+        .unwrap();
+    let src = r#"
+import table items;
+
+/// Look up items containing a marker.
+query find_marker() {
+    items.filter(\i -> i.label == "$rpcql$ marker")
+}
+"#;
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+    let sql = emit_sql_wrappers("my_app", &compiled.module).unwrap();
+    assert!(sql.contains("CREATE SCHEMA IF NOT EXISTS rpcql;"));
+    assert!(sql.contains("CREATE TABLE IF NOT EXISTS rpcql.modules"));
+    assert!(sql.contains("$rpcql_1$"), "expected fallback dollar tag, got:\n{sql}");
+    assert!(sql.contains("CREATE OR REPLACE FUNCTION rpcql.\"find_marker\"()"));
+    assert!(sql.contains("RETURNS TABLE (\"id\" BIGINT, \"label\" TEXT)"));
+    assert!(sql.contains("FROM rpcql._exec('my_app', 'find_marker', jsonb_build_array()) AS _row;"));
+    assert_valid_pg_sql(&sql);
+}
+
+#[test]
+fn compiled_module_embeds_schema_and_verifies_against_pg_catalog() {
+    assert_valid_pg_sql(PG_INTROSPECT_SQL);
+
+    let ddl = r#"
+CREATE TYPE status AS ENUM ('open', 'closed');
+CREATE TABLE tickets (
+    id BIGSERIAL PRIMARY KEY,
+    title TEXT NOT NULL,
+    state status NOT NULL,
+    assignee TEXT,
+    created_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE comments (
+    id INT PRIMARY KEY
+);
+"#;
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = compile("import table tickets; query all() { tickets }", &cat, &PgDialect).unwrap();
+
+    // Schema survives CompiledModule JSON round-trip.
+    let roundtrip: CompiledModule =
+        serde_json::from_str(&serde_json::to_string(&compiled.module).unwrap()).unwrap();
+    assert_eq!(roundtrip.schema, cat);
+
+    let col = |table: &str, column: &str, type_name: &str, is_enum: bool, not_null: bool| {
+        PgColumnInfo {
+            table: table.into(),
+            column: column.into(),
+            type_name: type_name.into(),
+            is_enum,
+            not_null,
+        }
+    };
+
+    let matching = vec![
+        col("tickets", "id", "int8", false, true),
+        col("tickets", "title", "text", false, true),
+        col("tickets", "state", "status", true, true),
+        col("tickets", "assignee", "varchar", false, false),
+        col("tickets", "created_at", "timestamptz", false, true),
+        col("comments", "id", "int4", false, true),
+        // Unrelated tables in the database are ignored.
+        col("unrelated_ext_table", "x", "int4", false, true),
+    ];
+    verify_pg_schema(&roundtrip.schema, &matching).unwrap();
+
+    let drifted = vec![
+        col("tickets", "id", "text", false, true),       // type changed int -> text
+        col("tickets", "title", "text", false, false),   // nullability changed text -> Maybe<text>
+        col("tickets", "state", "status", true, true),
+        col("tickets", "assignee", "text", false, true), // nullability changed Maybe<text> -> text
+        // `created_at` missing
+        col("tickets", "priority", "int4", false, true), // extra column
+        // `comments` table missing
+    ];
+    let err = verify_pg_schema(&roundtrip.schema, &drifted).unwrap_err();
+    assert!(err.mismatches.contains(&SchemaMismatch::MissingTable {
+        table: "comments".into(),
+    }));
+    assert!(err.mismatches.contains(&SchemaMismatch::MissingColumn {
+        table: "tickets".into(),
+        column: "created_at".into(),
+        expected: Type::scalar("timestamptz"),
+    }));
+    assert!(err.mismatches.contains(&SchemaMismatch::ExtraColumn {
+        table: "tickets".into(),
+        column: "priority".into(),
+        actual: Type::int(),
+    }));
+    assert!(err.mismatches.contains(&SchemaMismatch::ColumnTypeMismatch {
+        table: "tickets".into(),
+        column: "id".into(),
+        expected: Type::int(),
+        actual: Type::scalar("text"),
+    }));
+    assert!(err.mismatches.contains(&SchemaMismatch::ColumnTypeMismatch {
+        table: "tickets".into(),
+        column: "title".into(),
+        expected: Type::scalar("text"),
+        actual: Type::maybe(Type::scalar("text")),
+    }));
+    assert!(err.mismatches.contains(&SchemaMismatch::ColumnTypeMismatch {
+        table: "tickets".into(),
+        column: "assignee".into(),
+        expected: Type::maybe(Type::scalar("text")),
+        actual: Type::scalar("text"),
+    }));
+    assert_eq!(err.mismatches.len(), 6);
+    assert!(err.to_string().contains("6 mismatches"));
+}

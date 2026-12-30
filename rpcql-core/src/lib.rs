@@ -6,7 +6,7 @@ pub mod ops;
 pub mod span;
 pub mod types;
 
-pub use catalog::{Catalog, TableSchema, FORMAT_VERSION};
+pub use catalog::{Catalog, SchemaMismatch, SchemaMismatchError, TableSchema, FORMAT_VERSION};
 pub use dialect::{
     Dialect, DialectError, FnSig, HostRuntime, MockDialect, ParamBinding, ParamShape, SqlQuery,
 };
