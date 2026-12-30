@@ -178,19 +178,19 @@ fn json_is_not_equatable_or_orderable() {
         .load_schema_ddl("CREATE TABLE docs (id INT PRIMARY KEY, raw JSON NOT NULL, bin JSONB NOT NULL);")
         .unwrap();
     let bad_eq = r#"
-import table docs;
+import schema::docs;
 query eq_json() { docs.filter(\x -> x.raw == x.raw) }
 "#;
     assert!(compile(bad_eq, &cat, &PgDialect).is_err());
 
     let bad_ord = r#"
-import table docs;
+import schema::docs;
 query ord_json() { docs.sort(:raw asc) }
 "#;
     assert!(compile(bad_ord, &cat, &PgDialect).is_err());
 
     let ok_jsonb = r#"
-import table docs;
+import schema::docs;
 query eq_jsonb() { docs.filter(\x -> x.bin == x.bin).map(\x -> { id: x.id }) }
 "#;
     assert!(compile(ok_jsonb, &cat, &PgDialect).is_ok());
@@ -217,8 +217,8 @@ CREATE TABLE orders (
         .unwrap();
 
     let src = r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 query by_ids(ids: List<int>) {
     users.filter(\u -> u.user_id in ids).map(\u -> { user_id: u.user_id })
@@ -296,7 +296,7 @@ fn decode_query_args_json_supports_structs_enums_tuples_lists_and_maybe() {
         .load_schema_ddl("CREATE TABLE t (id INT PRIMARY KEY);")
         .unwrap();
     let src = r#"
-import table t;
+import schema::t;
 
 enum FilterKind {
     All,
@@ -385,7 +385,7 @@ fn emit_sql_wrappers_avoids_dollar_quote_collisions() {
         .load_schema_ddl("CREATE TABLE items (id BIGSERIAL PRIMARY KEY, label TEXT NOT NULL);")
         .unwrap();
     let src = r#"
-import table items;
+import schema::items;
 
 /// Look up items containing a marker.
 query find_marker() {
@@ -425,7 +425,7 @@ CREATE TABLE comments (
 "#;
     let cat = PgDialect.load_schema_ddl(ddl).unwrap();
     let compiled = compile(
-        r#"import table tickets; query all() { tickets.map(\t -> { id: t.id, title: t.title, state: t.state, assignee: t.assignee, created_at: t.created_at }) }"#,
+        r#"import schema::tickets; query all() { tickets.map(\t -> { id: t.id, title: t.title, state: t.state, assignee: t.assignee, created_at: t.created_at }) }"#,
         &cat,
         &PgDialect,
     )
@@ -442,7 +442,7 @@ CREATE TABLE comments (
         roundtrip.content_hash().unwrap()
     );
     let other = compile(
-        r#"import table tickets; query all() { tickets.map(\t -> { id: t.id }) }"#,
+        r#"import schema::tickets; query all() { tickets.map(\t -> { id: t.id }) }"#,
         &cat,
         &PgDialect,
     )
@@ -543,7 +543,7 @@ fn bytea_decodes_postgres_hex_format() {
         .load_schema_ddl("CREATE TABLE b (id INT PRIMARY KEY, data BYTEA NOT NULL);")
         .unwrap();
     let compiled = compile(
-        r#"import table b; query q(d: bytea) { b.filter(\x -> x.data == d).map(\x -> { id: x.id }) }"#,
+        r#"import schema::b; query q(d: bytea) { b.filter(\x -> x.data == d).map(\x -> { id: x.id }) }"#,
         &cat,
         &PgDialect,
     )

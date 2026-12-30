@@ -90,8 +90,8 @@ fn ddl_loader_maps_types_and_pk_non_null() {
 fn worked_example_joins_groupby_sort_and_pagination() {
     let (conn, cat) = setup_db();
     let src = r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 enum SortBy { Name, TotalDesc }
 
@@ -192,8 +192,8 @@ query summarize(f: Filter) {
 fn outer_and_right_join_equi_merge() {
     let (conn, cat) = setup_db();
     let src = r#"
-import table a;
-import table b;
+import schema::a;
+import schema::b;
 
 query full() {
     a.outer_join(b, \(x, y) -> x.k == y.k)
@@ -229,7 +229,7 @@ query right_j() {
 fn in_list_empty_and_nonempty_dynamic_or_and_sql_injection_safety() {
     let (conn, cat) = setup_db();
     let src = r#"
-import table users;
+import schema::users;
 
 query by_ids(ids: List<int>) {
     users.filter(\u -> u.user_id in ids).sort(:user_id asc).map(\u -> { user_id: u.user_id, name: u.name })
@@ -284,7 +284,7 @@ query starts_a() {
 fn record_update_aggregate_empty_set_ops_cte_and_pointers() {
     let (conn, cat) = setup_db();
     let src = r#"
-import table users;
+import schema::users;
 
 query swapped() {
     users.filter(\u -> u.user_id == 1)
@@ -339,7 +339,7 @@ query cte_and_ptr() {
 fn sqlite_prunes_unused_columns_and_verifies_schema() {
     let (conn, cat) = setup_db();
     let src = r#"
-import table users;
+import schema::users;
 query names() {
     users.sort(:user_id asc).map(\u -> { name: u.name })
 }

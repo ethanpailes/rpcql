@@ -70,12 +70,12 @@ When shared mutable reference semantics are desired in the script phase, rpcql p
 
 Database tables are **not** implicitly in scope; they must be imported via:
 
-- `import table name;` — binds the value `name` in the current scope (module-level or block-level) to the base table `name` from the host catalog, with type `rel R_name` where `R_name` is the table's schema. It is a compile-time error if `name` does not exist in the catalog.
+- `import schema::name;` — binds the value `name` in the current scope (module-level or block-level) to the base table `name` from the host catalog, with type `rel R_name` where `R_name` is the table's schema. It is a compile-time error if `name` does not exist in the catalog.
 - `import schema::*;` — brings all tables in the host catalog into the current scope as ambient bindings.
 
 **Precedence and shadowing**:
-- Explicit bindings (`let`, `var`, parameters, and explicit `import table name;`) shadow tables imported via `import schema::*;` without error.
-- Two explicit `import table name;` declarations for the same name in the same scope are a compile-time error.
+- Explicit bindings (`let`, `var`, parameters, and explicit `import schema::name;`) shadow tables imported via `import schema::*;` without error.
+- Two explicit `import schema::name;` declarations for the same name in the same scope are a compile-time error.
 - A table imported inside a block is scoped to that block and follows normal shadowing rules.
 - Imported table bindings are immutable (they cannot be assigned to, though they may be shadowed).
 
@@ -126,7 +126,7 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
 ### 3.3 Type Equality and Aliases
 
 - `type Alias<...> = T;` is a **transparent** alias; `Alias` is interchangeable with its expansion `T`.
-- `typeof(e)` resolves statically at compile time to the type of the script expression `e` without evaluating `e` (for an imported table `users`, `typeof(users)` is `rel R_users`). `e` must be well-typed and unambiguous in the enclosing scope where `typeof(e)` appears (e.g. a `fn` parameter typed `typeof(users)` references a module-level `import table users;`, not another parameter of the same `fn`).
+- `typeof(e)` resolves statically at compile time to the type of the script expression `e` without evaluating `e` (for an imported table `users`, `typeof(users)` is `rel R_users`). `e` must be well-typed and unambiguous in the enclosing scope where `typeof(e)` appears (e.g. a `fn` parameter typed `typeof(users)` references a module-level `import schema::users;`, not another parameter of the same `fn`).
 - Tuples are equal iff they have the same arity and pairwise-equal element types.
 - `rel R1 == rel R2` iff `R1 == R2`.
 - `fn(A1) -> B1 == fn(A2) -> B2` iff `A1 == A2` and `B1 == B2`.
@@ -545,15 +545,15 @@ The following are intentionally out of scope for v1, and v1 is designed not to p
 - **Nested record / tuple / relation fields** inside record types.
 - **First-class field accessors** (`Field<R, T>`).
 - **Data modification** (`insert`, `update`, `delete`).
-- **Explicit table aliases** in imports (e.g. `import table users as u;`) and multi-schema namespaces.
+- **Explicit table aliases** in imports (e.g. `import schema::users as u;`) and multi-schema namespaces.
 
 ---
 
 ## 9. Worked Example
 
 ```rust
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 struct OrderSummaryFilter {
     min_total: Maybe<int>,

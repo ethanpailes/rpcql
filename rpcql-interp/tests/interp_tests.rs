@@ -185,7 +185,7 @@ fn list_value_sem() -> (int, int) {
     (len(a), len(b))
 }
 
-import table users;
+import schema::users;
 query snapshot() {
     var x = 10;
     let q1 = users.filter(\u -> u.id == x);
@@ -292,7 +292,7 @@ fn make_min(x: int) -> Mode {
 #[test]
 fn dynamic_or_callback_beta_reduction_and_in_list_capture() {
     let src = r#"
-import table users;
+import schema::users;
 
 query find(names: List<string>, ids: List<int>) {
     var pred = \u -> false;
@@ -356,8 +356,8 @@ query find(names: List<string>, ids: List<int>) {
 #[test]
 fn join_aligns_predicate_and_projection_row_ids_and_shares_dag_nodes() {
     let src = r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 query q() {
     let active = users.filter(\u -> u.active);
@@ -399,7 +399,7 @@ query q() {
 fn runtime_errors_and_budgets() {
     let m = compile_mod(
         r#"
-import table users;
+import schema::users;
 
 query neg_lim(n: int) { users.map(\u -> { id: u.id }).limit(n) }
 query neg_off(n: int) { users.map(\u -> { id: u.id }).offset(n) }
@@ -502,7 +502,7 @@ fn test_recursive_enum() -> int {
     eval_tree(Expr::Add(Expr::Lit(3), Expr::Add(Expr::Lit(4), Expr::Lit(5))))
 }
 
-import table users;
+import schema::users;
 
 fn filter_active(q: *typeof(users)) {
     *q = q.filter(\u -> u.active);

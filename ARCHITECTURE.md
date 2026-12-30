@@ -222,5 +222,5 @@ All four initial roadmap stages are implemented:
 - Exact CTE materialization heuristic for shared `RelIr` nodes (currently every shared non-`Scan` node with refcount ≥ 2 becomes a `WITH` CTE).
 - Straight-line `LANGUAGE SQL` fast-path emission for non-dynamic Postgres queries.
 - Optional client-side Postgres runtime crate (`tokio-postgres`/`sqlx`) for managed Postgres deployments without custom extensions.
-- Schema-qualified `import table schema.table;` syntax for disambiguating identically named tables across Postgres schemas.
+- Schema-qualified `import schema::<ns>::<table>;` syntax for disambiguating identically named tables across Postgres schemas.
 - Code generators consuming `interface.json` (e.g. Rust/TypeScript/Go client stubs).

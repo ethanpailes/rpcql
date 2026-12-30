@@ -94,8 +94,8 @@ fn assert_err_contains(src: &str, needle: &str) {
 #[test]
 fn worked_example_and_interface_json_roundtrip() {
     let src = r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 //// Plain four-slash comment is ignored.
 
@@ -224,7 +224,7 @@ query summarize_orders(opts: OrderSummaryFilter) {
 #[test]
 fn inferred_return_types_and_mutual_recursion() {
     ok(r#"
-import table users;
+import schema::users;
 
 fn is_even(n: int) {
     if n == 0 { true } else { is_odd(n - 1) }
@@ -259,7 +259,7 @@ query bad() { 42 }
 #[test]
 fn maybe_flattening_widening_and_3vl() {
     ok(r#"
-import table users;
+import schema::users;
 
 type Flat = Maybe<Maybe<int>>;
 
@@ -298,7 +298,7 @@ fn bad(x: Maybe<bool>) -> int { if x { 1 } else { 2 } }
     // Ambiguous bare `unknown` in map without annotation or ascription.
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad() { users.map(\u -> { id: u.id, x: unknown }) }
 "#,
         "cannot infer type",
@@ -314,7 +314,7 @@ struct Filter {
 }
 
 query q(f: Filter) {
-    import table users;
+    import schema::users;
     let _s1: bool = 1 in f.ids;
     let _s2: Maybe<bool> = 1 in f.maybe_ages;
     let _s3: bool = 1 in [];
@@ -332,7 +332,7 @@ query q(f: Filter) {
     assert_err_contains(
         r#"
 query bad(ids: List<int>) {
-    import table users;
+    import schema::users;
     users.filter(\u -> is_unknown(ids))
 }
 "#,
@@ -448,7 +448,7 @@ fn bad(p: (int, int)) -> int {
 #[test]
 fn if_let_and_let_else() {
     ok(r#"
-import table users;
+import schema::users;
 enum Filter { Any, MinAge(int) }
 
 query q(f: Filter, lim: Maybe<int>) {
@@ -499,7 +499,7 @@ fn good(x: Maybe<int>) -> int {
 #[test]
 fn typeof_and_imports() {
     ok(r#"
-import table users;
+import schema::users;
 
 fn only_active(q: typeof(users)) {
     q.filter(\u -> u.active)
@@ -515,22 +515,22 @@ query q() {
 
     assert_err_contains(
         r#"
-import table does_not_exist;
+import schema::does_not_exist;
 "#,
         "unknown table",
     );
 
     assert_err_contains(
         r#"
-import table users;
-import table users;
+import schema::users;
+import schema::users;
 "#,
         "duplicate import",
     );
 
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad() {
     users = users.filter(\u -> u.active);
     users
@@ -580,7 +580,7 @@ fn bad() {
     // Whitespace between `:` and field selector rejected.
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad() { users.sort(: id) }
 "#,
         "whitespace is not allowed",
@@ -594,7 +594,7 @@ query bad() { users.sort(: id) }
 #[test]
 fn record_updates_value_and_type() {
     ok(r#"
-import table users;
+import schema::users;
 
 type Base = { a: int, b: string, c: bool };
 type Swapped = Base { a => b, b => a, -c, d: int };
@@ -647,8 +647,8 @@ type B = A;
 fn joins_and_same_name_equi_join_merging() {
     // Inner join on Maybe<int> == Maybe<int> narrows merged `k` to `int`!
     let out = ok(r#"
-import table nullable_keys;
-import table nullable_keys_b;
+import schema::nullable_keys;
+import schema::nullable_keys_b;
 query q() -> rel { k: int, v: string, w: string } {
     nullable_keys
         .inner_join(nullable_keys_b, \(a, b) -> a.k == b.k)
@@ -659,10 +659,10 @@ query q() -> rel { k: int, v: string, w: string } {
 
     // Left join preserves R1[f] (`int`), outer join on non-null + non-null stays `int`.
     ok(r#"
-import table users;
-import table orders;
-import table nonnull_keys_a;
-import table nonnull_keys_b;
+import schema::users;
+import schema::orders;
+import schema::nonnull_keys_a;
+import schema::nonnull_keys_b;
 
 query q_left() -> rel { user_id: int, id: int, name: string, active: bool, age: Maybe<int>, meta: json, order_id: Maybe<int>, amount: Maybe<int>, note: Maybe<string>, status: Maybe<string> } {
     users
@@ -690,8 +690,8 @@ query q_outer() -> rel { k: int, a: Maybe<int>, b: Maybe<int> } {
 
     // Outer join with Maybe + non-null yields Maybe<int>.
     ok(r#"
-import table nonnull_keys_a;
-import table nullable_keys;
+import schema::nonnull_keys_a;
+import schema::nullable_keys;
 query q() -> rel { k: Maybe<int>, a: Maybe<int>, v: Maybe<string> } {
     nonnull_keys_a
         .outer_join(nullable_keys, \(x, y) -> x.k == y.k)
@@ -702,8 +702,8 @@ query q() -> rel { k: Maybe<int>, a: Maybe<int>, v: Maybe<string> } {
     // Non-`==` / `||` predicate does NOT auto-merge -> collision error.
     assert_err_contains(
         r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 query bad() {
     users.inner_join(orders, \(u, o) -> u.user_id == o.user_id || u.active)
 }
@@ -714,8 +714,8 @@ query bad() {
     // Cross join with overlapping field fails without projection.
     assert_err_contains(
         r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 query bad() {
     users.cross_join(orders)
 }
@@ -727,7 +727,7 @@ query bad() {
 #[test]
 fn group_by_and_aggregate_rules() {
     ok(r#"
-import table orders;
+import schema::orders;
 
 query q() {
     let is_big = \o -> o.amount > 100;
@@ -747,7 +747,7 @@ query q() {
     // Non-grouping field directly referenced at group level.
     assert_err_contains(
         r#"
-import table orders;
+import schema::orders;
 query bad() {
     orders.group_by(:user_id, \o -> { user_id: o.user_id, amt: o.amount })
 }
@@ -758,7 +758,7 @@ query bad() {
     // Nested aggregate.
     assert_err_contains(
         r#"
-import table orders;
+import schema::orders;
 query bad() {
     orders.aggregate(\o -> { x: sum(max(o.amount)) })
 }
@@ -769,7 +769,7 @@ query bad() {
     // Aggregate outside group_by/aggregate.
     assert_err_contains(
         r#"
-import table orders;
+import schema::orders;
 query bad() {
     orders.filter(\o -> count() > 1)
 }
@@ -781,8 +781,8 @@ query bad() {
 #[test]
 fn captured_callback_inlining_and_staging() {
     ok(r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 query q(names: List<string>) {
     var pred = \u -> false;
@@ -800,7 +800,7 @@ query q(names: List<string>) {
     // Calling script `fn` inside `qexpr` is forbidden.
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 fn helper(x: int) -> int { x + 1 }
 query bad() {
     users.filter(\u -> helper(u.id) > 0)
@@ -822,7 +822,7 @@ fn bad(xs: List<int>) -> int { xs.len() }
 fn set_ops_sort_and_control_flow_errors() {
     // Field-order independent set op.
     ok(r#"
-import table users;
+import schema::users;
 query q() {
     let a = users.map(\u -> { x: u.id, y: u.name });
     let b = users.map(\u -> { y: u.name, x: u.id });
@@ -833,7 +833,7 @@ query q() {
     // Non-orderable sort column (`json`).
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad() { users.sort(:meta) }
 "#,
         "non-orderable field",
@@ -842,7 +842,7 @@ query bad() { users.sort(:meta) }
     // `limit` rejects `Maybe<int>`.
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad(n: Maybe<int>) { users.limit(n) }
 "#,
         "`limit` expects plain `int`",
@@ -874,7 +874,7 @@ fn neg(x: int) -> int { -x }
 
     // Return type with record type update followed by block body.
     ok(r#"
-import table users;
+import schema::users;
 type Base = { a: int, b: string };
 query q() -> rel Base {-b} {
     users.map(\u -> { a: u.id })
@@ -894,7 +894,7 @@ fn bad() {
     // Wrong callback parameter type passed to `filter`.
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad() {
     let f = \r: { nope: int } -> r.nope > 1;
     users.filter(f)
@@ -917,7 +917,7 @@ fn bad() -> *int {
     // Cannot pass `*T` as a `query` RPC parameter.
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad(p: *int) { users.limit(*p) }
 "#,
         "not allowed",
@@ -942,7 +942,7 @@ type Bad = { p: *int };
     // Cannot capture `*int` directly without dereferencing.
     assert_err_contains(
         r#"
-import table users;
+import schema::users;
 query bad() {
     var x = 1;
     let p = &x;
@@ -970,13 +970,13 @@ fn good() {
 #[test]
 fn top_level_query_requires_explicit_projection() {
     let rejected = [
-        "import table users; query q() { users }",
-        "import table users; query q() { users.filter(\\u -> u.active) }",
-        "import table users; query q() { users.map(\\u -> u) }",
-        "import table users; query q() { users.map(\\u -> u { extra: 1 }) }",
-        "import table users; import table orders; query q() { users.left_join(orders, \\(u, o) -> u.user_id == o.user_id) }",
-        "import table users; query q(b: bool) { if b { users.map(\\u -> { id: u.id, user_id: u.user_id, name: u.name, active: u.active, age: u.age, meta: u.meta }) } else { users.map(\\u -> u) } }",
-        "import table users; query q(b: bool) { if b { return users; } users.map(\\u -> { id: u.id, user_id: u.user_id, name: u.name, active: u.active, age: u.age, meta: u.meta }) }",
+        "import schema::users; query q() { users }",
+        "import schema::users; query q() { users.filter(\\u -> u.active) }",
+        "import schema::users; query q() { users.map(\\u -> u) }",
+        "import schema::users; query q() { users.map(\\u -> u { extra: 1 }) }",
+        "import schema::users; import schema::orders; query q() { users.left_join(orders, \\(u, o) -> u.user_id == o.user_id) }",
+        "import schema::users; query q(b: bool) { if b { users.map(\\u -> { id: u.id, user_id: u.user_id, name: u.name, active: u.active, age: u.age, meta: u.meta }) } else { users.map(\\u -> u) } }",
+        "import schema::users; query q(b: bool) { if b { return users; } users.map(\\u -> { id: u.id, user_id: u.user_id, name: u.name, active: u.active, age: u.age, meta: u.meta }) }",
     ];
     for src in rejected {
         assert_err_contains(src, "must explicitly project its output columns");
@@ -986,8 +986,8 @@ fn top_level_query_requires_explicit_projection() {
     // on an already-explicit relation, group_by, aggregate, join of two explicit relations, and
     // unprojected helper `fn`.
     ok(r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 fn active_users() { users.filter(\u -> u.active) }
 
@@ -1006,8 +1006,8 @@ query q5() {
 #[test]
 fn referenced_schema_tracks_only_used_tables_and_columns() {
     let out = ok(r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 fn unused_helper() {
     orders.filter(\o -> o.note == "never")

@@ -533,8 +533,8 @@ CREATE TABLE audit_log (
 "#;
 
     const TEST_SRC: &str = r#"
-import table users;
-import table orders;
+import schema::users;
+import schema::orders;
 
 enum SortBy { Name, TotalDesc }
 
@@ -818,9 +818,9 @@ INSERT INTO right_t VALUES (2, 'r2'), (3, 'r3');
         .unwrap();
 
         let src = r#"
-import table things;
-import table left_t;
-import table right_t;
+import schema::things;
+import schema::left_t;
+import schema::right_t;
 
 query match_all_types(
     flag: bool,
@@ -951,13 +951,13 @@ query right_j() {
         let cat = PgDialect.load_schema_ddl(ddl).unwrap();
 
         let m1 = rpcql_compiler::compile(
-            r#"import table items; query get_one() { items.map(\i -> { id: i.id }) }"#,
+            r#"import schema::items; query get_one() { items.map(\i -> { id: i.id }) }"#,
             &cat,
             &PgDialect,
         )
         .unwrap();
         let m2 = rpcql_compiler::compile(
-            r#"import table items; query get_one() { items.map(\i -> { id: i.id, name: i.name }) }
+            r#"import schema::items; query get_one() { items.map(\i -> { id: i.id, name: i.name }) }
                query spin(n: int) { var i = 0; while i < n { i = i + 1; } items.map(\x -> { id: x.id }) }"#,
             &cat,
             &PgDialect,

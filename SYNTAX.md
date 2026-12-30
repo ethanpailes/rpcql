@@ -55,8 +55,8 @@ IDENT_CONT  = IDENT_START | "0".."9" ;
 ```text
 break    continue  else      enum      false     fn
 for      if        import    in        let       match
-query    rel       return    schema    struct    table
-true     type      typeof    unknown   var       while
+query    rel       return    schema    struct    true
+type     typeof    unknown   var       while
 ```
 
 **Contextual keywords** (valid as `IDENT` elsewhere; carry special meaning only in `sort_key`):
@@ -126,15 +126,14 @@ item           = import_decl
 Table imports bring database tables from the host engine's catalog into scope without requiring the author to repeat their schemas. They may appear at the top level or inside any block (including function and query bodies).
 
 ```ebnf
-import_decl    = "import" "table" IDENT ";"
-               | "import" "schema" "::" "*" ";" ;
+import_decl    = "import" "schema" "::" ( IDENT | "*" ) ";" ;
 ```
 
 Examples:
 
 ```rust
 import schema::*;
-import table users;
+import schema::users;
 ```
 
 ### 3.2 Type Aliases, Structs, and Enums

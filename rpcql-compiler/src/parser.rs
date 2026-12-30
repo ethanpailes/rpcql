@@ -207,30 +207,20 @@ impl Parser {
 
     fn parse_import(&mut self) -> Option<ImportDecl> {
         let start = self.expect(&TokenKind::Import)?.span;
-        if self.eat(&TokenKind::Table).is_some() {
+        self.expect(&TokenKind::Schema)?;
+        self.expect(&TokenKind::ColonColon)?;
+        if self.eat(&TokenKind::Star).is_some() {
+            let end = self.expect(&TokenKind::Semi)?.span;
+            Some(ImportDecl::SchemaWildcard {
+                span: start.merge(end),
+            })
+        } else {
             let name = self.expect_ident()?;
             let end = self.expect(&TokenKind::Semi)?.span;
             Some(ImportDecl::Table {
                 name,
                 span: start.merge(end),
             })
-        } else if self.eat(&TokenKind::Schema).is_some() {
-            self.expect(&TokenKind::ColonColon)?;
-            self.expect(&TokenKind::Star)?;
-            let end = self.expect(&TokenKind::Semi)?.span;
-            Some(ImportDecl::SchemaWildcard {
-                span: start.merge(end),
-            })
-        } else {
-            let tok = self.peek().clone();
-            self.error(
-                tok.span,
-                format!(
-                    "expected `table` or `schema::*` after `import`, found {}",
-                    tok.kind.describe()
-                ),
-            );
-            None
         }
     }
 

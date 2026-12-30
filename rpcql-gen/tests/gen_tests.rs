@@ -50,7 +50,7 @@ fn generates_sqlite_rust_client_with_embedded_module_and_recursive_enum() {
     fs::write(
         &src,
         r#"
-import table items;
+import schema::items;
 
 /// Recursive arithmetic expression.
 enum Expr {
@@ -148,7 +148,7 @@ CREATE TABLE events (
     fs::write(
         &src,
         r#"
-import table events;
+import schema::events;
 
 struct Req {
     min_amount: numeric,

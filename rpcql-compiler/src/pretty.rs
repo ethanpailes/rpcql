@@ -147,7 +147,7 @@ impl Printer {
     fn print_import(&mut self, imp: &ImportDecl) {
         match imp {
             ImportDecl::Table { name, .. } => {
-                self.out.push_str("import table ");
+                self.out.push_str("import schema::");
                 self.out.push_str(&name.node);
                 self.out.push(';');
             }

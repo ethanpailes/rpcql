@@ -21,7 +21,7 @@ fn rpcqlc_compiles_ddl_and_emits_interface_and_module() {
     fs::write(
         &src_path,
         r#"
-import table items;
+import schema::items;
 
 /// Fetch a single item by id.
 query get_item(id: int) {
@@ -94,7 +94,7 @@ ALTER TABLE items ADD COLUMN archived BOOLEAN NOT NULL DEFAULT false;
     fs::write(
         &src_path,
         r#"
-import table items;
+import schema::items;
 
 /// Fetch active items by ids.
 query get_items(ids: List<int>) {
