@@ -1,35 +1,35 @@
-# rql
+# rpcql
 
-RPC Query Language or Relational Query Language pick your poison.
+RPC Query Language.
 
-rql is a query language for relational databases designed for applications
+rpcql is a query language for relational databases designed for applications
 to use.
 
 ## Execution Model
 
-rql's execution model differs a bit from the execution model for query languages
+rpcql's execution model differs a bit from the execution model for query languages
 you might be used to. Most query languages immediately begin querying the database
-based on the query they have been given. rql is a little different in that before
+based on the query they have been given. rpcql is a little different in that before
 actually running the query engine against live tables, it first executes a "script"
 metaprogramming phase that generates the query to be executed.
 
-The entry point for an rql query is indicated with the `query` keyword. Aside from
-this keyword, a query is just a regular rql script `fn` that must return a
+The entry point for an rpcql query is indicated with the `query` keyword. Aside from
+this keyword, a query is just a regular rpcql script `fn` that must return a
 value of type relation.
 
 ## The Script Phase
 
-Before executing the relation expression query itself, rql runs a script phase.
+Before executing the relation expression query itself, rpcql runs a script phase.
 Within the script phase, relation expressions are first class objects that can
-be manipulated by rql script code. The goal of this phase is to replace the metaprogramming
+be manipulated by rpcql script code. The goal of this phase is to replace the metaprogramming
 that most web applications perform on SQL via string manipulation. This metaprogramming
 is particularly prevalent on endpoints that filter over a flexible set of options.
 Manipulating strings to generate queries can make for hard to follow application code,
-and can lead to SQL injection vulnerabilities. By providing a script phase, rql
+and can lead to SQL injection vulnerabilities. By providing a script phase, rpcql
 aims to simplify application code and make it easier to avoid security vulnerabilities.
 
 Many queries don't require any metaprogramming at all, and queries like that don't
-need to do any scripting in rql. They can instead just directly return a relation
+need to do any scripting in rpcql. They can instead just directly return a relation
 expression to go straight to query evaluation.
 
 ### Script Syntax
@@ -38,15 +38,15 @@ Script code is imperative and tries to look like a C-family scripting language.
 It has all the usual imperative syntax: `if` for conditionals, `for value in list`
 to iterate lists, `while condition` for general looping. `fn` is used to define
 helper functions and lambda expressions. Scripts support all the same value
-types as the database engine rql is embedded in, plus tuples and structs.
+types as the database engine rpcql is embedded in, plus tuples and structs.
 Scripts do not support method syntax to avoid confusion with relation expressions.
 
 ## Relations & Relation Expressions
 
-The core object of an rql query is a relation. Relations are basically just tables,
+The core object of an rpcql query is a relation. Relations are basically just tables,
 except that they can also be the result of query operations layered on top of tables
 to filter, aggregate, map or combine. A little more formally, relations are ordered
-lists of records. A relation expression is any bit of rql syntax which evaluates to
+lists of records. A relation expression is any bit of rpcql syntax which evaluates to
 a relation type.
 
 A relation expression is equivalent to a regular SQL query in that it generally
@@ -54,9 +54,9 @@ supports all the same operations and can do the same sorts of things.
 
 ## Records
 
-Records are the equivalent of a row in rql. A record is a finite mapping of names
+Records are the equivalent of a row in rpcql. A record is a finite mapping of names
 to values of fixed types. They are just like structs in many programming languages.
-rql also has structs, which differ from records in that records only exist within
+rpcql also has structs, which differ from records in that records only exist within
 the context of relations and relation expressions. By contrast, structs are a scripting
 construct.
 
