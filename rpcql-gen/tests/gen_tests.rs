@@ -1,0 +1,254 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn rpcqlc_bin() -> PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap();
+    let bin = workspace_root.join("target").join("debug").join("rpcqlc");
+    assert!(
+        bin.exists(),
+        "expected `{}` to exist; run `cargo build -p rpcql-cli` first",
+        bin.display()
+    );
+    bin
+}
+
+fn rpcql_gen_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rpcql-gen"))
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rpcql_gen_int_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn generates_sqlite_rust_client_with_embedded_module_and_recursive_enum() {
+    let dir = TempDir::new("sqlite");
+    let ddl = dir.0.join("schema.sql");
+    let src = dir.0.join("orders.rpcql");
+    let out = dir.0.join("orders_client.rs");
+
+    fs::write(
+        &ddl,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT);",
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"
+import table items;
+
+/// Recursive arithmetic expression.
+enum Expr {
+    Lit(int),
+    Add(Expr, Expr),
+}
+
+enum SortBy { Name, IdDesc }
+
+struct Filter {
+    sort: SortBy,
+    limit: Maybe<int>,
+    expr: Expr,
+}
+
+fn eval_expr(e: Expr) -> int {
+    match e {
+        Expr::Lit(n) => n,
+        Expr::Add(a, b) => eval_expr(a) + eval_expr(b),
+    }
+}
+
+/// Fetch matching items.
+query list_items(f: Filter) {
+    let min_id = eval_expr(f.expr);
+    let q = items.filter(\i -> i.id >= min_id).map(\i -> { id: i.id, name: i.name, note: i.note });
+    let sorted = match f.sort {
+        SortBy::Name => q.sort(:name asc),
+        SortBy::IdDesc => q.sort(:id desc),
+    };
+    if let n = f.limit {
+        sorted.limit(n)
+    } else {
+        sorted
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let res = Command::new(rpcql_gen_bin())
+        .arg(&src)
+        .args([
+            "--lang",
+            "rust",
+            "--dialect",
+            "sqlite",
+            "--ddl",
+            ddl.to_str().unwrap(),
+            "--rpcqlc",
+            rpcqlc_bin().to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "rpcql-gen failed:\n{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let code = fs::read_to_string(&out).unwrap();
+    assert!(code.contains("const __RPCQL_MODULE_JSON: &str = r#\""));
+    assert!(code.contains("pub struct OrdersClient<'a>"));
+    assert!(code.contains("Add(Box<Expr>, Box<Expr>)"));
+    assert!(code.contains("/// Fetch matching items."));
+    assert!(code.contains("pub fn list_items(&self, f: Filter) -> Result<Vec<ListItemsRow>, Error>"));
+    assert!(code.contains("pub note: Option<String>,"));
+}
+
+#[test]
+fn generates_postgres_clients_for_all_drivers_config_and_versioned_schema() {
+    let dir = TempDir::new("pg");
+    let ddl = dir.0.join("schema.sql");
+    let src = dir.0.join("catalog.rpcql");
+    let cfg = dir.0.join("rpcql-gen.toml");
+    let sql_out = dir.0.join("catalog.sql");
+
+    fs::write(
+        &ddl,
+        r#"
+CREATE TABLE events (
+    id UUID PRIMARY KEY,
+    kind TEXT NOT NULL,
+    amount NUMERIC(10, 2) NOT NULL,
+    span INTERVAL NOT NULL,
+    at TIMESTAMPTZ NOT NULL,
+    payload JSONB NOT NULL,
+    src_ip INET NOT NULL
+);
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"
+import table events;
+
+struct Req {
+    min_amount: numeric,
+}
+
+query find_event(id: uuid, req: Req, span: interval, src_ip: inet) {
+    events
+        .filter(\e -> e.id == id && e.amount >= req.min_amount && e.span == span && e.src_ip == src_ip)
+        .map(\e -> { id: e.id, kind: e.kind, span: e.span, at: e.at, payload: e.payload })
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &cfg,
+        r#"
+[rust]
+client_name = "EventsApi"
+
+[rust.postgres.types]
+numeric = "String"
+timestamptz = "time::OffsetDateTime"
+"#,
+    )
+    .unwrap();
+
+    for (driver, expected_sig, expected_call) in [
+        (
+            "tokio-postgres",
+            "pub struct EventsApi<'a, C: tokio_postgres::GenericClient>",
+            "self.client.query(__SQL, &[",
+        ),
+        (
+            "postgres",
+            "pub struct EventsApi<'a, C: postgres::GenericClient>",
+            "pub fn find_event(&mut self,",
+        ),
+        (
+            "sqlx",
+            "pub struct EventsApi<'a> {\n    pool: &'a sqlx::PgPool,",
+            "sqlx::query(__SQL)",
+        ),
+    ] {
+        let out = dir.0.join(format!("{driver}.rs"));
+        let mut cmd = Command::new(rpcql_gen_bin());
+        cmd.arg(&src).args([
+            "--dialect",
+            "postgres",
+            "--driver",
+            driver,
+            "--ddl",
+            ddl.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+            "--pg-versioned",
+            "--rpcqlc",
+            rpcqlc_bin().to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+        if driver == "tokio-postgres" {
+            cmd.args(["--pg-sql-out", sql_out.to_str().unwrap()]);
+        }
+        let res = cmd.output().unwrap();
+        assert!(
+            res.status.success(),
+            "rpcql-gen ({driver}) failed:\n{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let code = fs::read_to_string(&out).unwrap();
+        assert!(code.contains(expected_sig), "{driver}:\n{code}");
+        assert!(code.contains(expected_call), "{driver}:\n{code}");
+        assert!(code.contains("id: uuid::Uuid"));
+        assert!(code.contains("pub min_amount: String"));
+        assert!(code.contains("pub at: time::OffsetDateTime"));
+        assert!(code.contains("pub payload: serde_json::Value"));
+        assert!(code.contains("src_ip: std::net::IpAddr"));
+        assert!(code.contains("CAST(CAST($3 AS TEXT) AS INTERVAL)"));
+        assert!(code.contains("CAST(\\\"span\\\" AS TEXT) AS \\\"span\\\""));
+        assert!(code.contains("FROM \\\"rpcql_"));
+    }
+
+    let sql = fs::read_to_string(&sql_out).unwrap();
+    assert!(sql.contains("CREATE SCHEMA IF NOT EXISTS \"rpcql_"));
+    assert!(sql.contains("find_event"));
+}
+
+#[test]
+fn accepts_pregenerated_interface_json_and_rejects_bad_version() {
+    let dir = TempDir::new("iface");
+    let iface = dir.0.join("bad.json");
+    fs::write(
+        &iface,
+        r#"{"format_version": 99, "dialect": "postgres", "content_hash": "000000000000", "queries": []}"#,
+    )
+    .unwrap();
+    let res = Command::new(rpcql_gen_bin())
+        .args(["--interface-json", iface.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(String::from_utf8_lossy(&res.stderr).contains("format_version 99"));
+}

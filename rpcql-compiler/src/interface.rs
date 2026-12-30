@@ -116,9 +116,14 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         })
         .collect();
 
+    let content_hash = module
+        .content_hash()
+        .expect("CompiledModule serialization is infallible");
+
     InterfaceSchema {
         format_version: FORMAT_VERSION,
         dialect: module.dialect.clone(),
+        content_hash,
         structs,
         enums,
         queries,

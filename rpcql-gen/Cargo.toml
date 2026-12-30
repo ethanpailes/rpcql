@@ -1,0 +1,16 @@
+[package]
+name = "rpcql-gen"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rpcql-gen"
+path = "src/main.rs"
+
+# Intentionally has zero `rpcql-*` dependencies: it works strictly from `rpcqlc`'s
+# public `interface.json` (and `--module-out` for SQLite) just like any third-party generator.
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"

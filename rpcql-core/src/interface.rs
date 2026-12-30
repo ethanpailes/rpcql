@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub struct InterfaceSchema {
     pub format_version: u32,
     pub dialect: String,
+    pub content_hash: String,
     pub structs: Vec<InterfaceStruct>,
     pub enums: Vec<InterfaceEnum>,
     pub queries: Vec<InterfaceQuery>,
