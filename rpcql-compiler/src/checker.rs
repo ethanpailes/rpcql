@@ -40,7 +40,6 @@ enum ValueEntry {
     Local {
         id: LocalId,
         ty: InfType,
-        mutable: bool,
     },
     Table(String),
 }
@@ -167,6 +166,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             name,
             ty: placeholder,
             mutable,
+            escaped: false,
         });
         self.current_local_types.insert(id, ty);
         id
@@ -218,6 +218,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     .collect(),
             )),
             InfType::Rel(r) => Type::rel(self.encode_resolved(r, span)),
+            InfType::Ptr(t) => Type::Ptr(Box::new(self.encode_resolved(t, span))),
             InfType::Fn { param, ret } => Type::Fn {
                 param: Box::new(self.encode_resolved(param, span)),
                 ret: Box::new(self.encode_resolved(ret, span)),
@@ -258,7 +259,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     *ty = inner_owned;
                 }
             }
-            Type::List(t) | Type::Rel(t) => self.finalize_type(t, fallback_span),
+            Type::List(t) | Type::Rel(t) | Type::Ptr(t) => self.finalize_type(t, fallback_span),
             Type::Tuple(ts) => {
                 for t in ts {
                     self.finalize_type(t, fallback_span);
@@ -316,7 +317,8 @@ impl<'a, D: Dialect> Checker<'a, D> {
             | ExprIrKind::Table(_)
             | ExprIrKind::FnRef(_)
             | ExprIrKind::Builtin(_)
-            | ExprIrKind::EnumTupleCtor { .. } => {}
+            | ExprIrKind::EnumTupleCtor { .. }
+            | ExprIrKind::AddrOfPlace(_) => {}
             ExprIrKind::EnumVariant { fields, .. } => match fields {
                 EnumVariantInitIr::Unit => {}
                 EnumVariantInitIr::Tuple(es) => {
@@ -342,7 +344,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
             ExprIrKind::FieldAccess { base, .. }
             | ExprIrKind::TupleAccess { base, .. }
-            | ExprIrKind::Unary { expr: base, .. } => self.finalize_expr(base, span),
+            | ExprIrKind::Unary { expr: base, .. }
+            | ExprIrKind::AddrOfValue(base)
+            | ExprIrKind::Deref(base) => self.finalize_expr(base, span),
             ExprIrKind::Binary { left, right, .. } => {
                 self.finalize_expr(left, span);
                 self.finalize_expr(right, span);
@@ -985,6 +989,10 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 let it = self.resolve_type_expr(inner);
                 InfType::rel(it)
             }
+            ast::TypeExprKind::Ptr(inner) => {
+                let it = self.resolve_type_expr(inner);
+                InfType::Ptr(Box::new(it))
+            }
             ast::TypeExprKind::Fn { params, ret } => {
                 let ptys: Vec<InfType> = params.iter().map(|p| self.resolve_type_expr(p)).collect();
                 let rty = self.resolve_type_expr(ret);
@@ -1364,7 +1372,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             1 => {
                 let p = &params[0];
                 let ir = self.check_pattern(&p.pattern, packed_ty, false, &mut seen, None);
-                self.insert_bindings(seen, false);
+                self.insert_bindings(seen);
                 ir
             }
             _ => {
@@ -1376,16 +1384,16 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 for (p, ety) in params.iter().zip(elem_tys.iter()) {
                     pats.push(self.check_pattern(&p.pattern, ety, false, &mut seen, None));
                 }
-                self.insert_bindings(seen, false);
+                self.insert_bindings(seen);
                 PatternIr::Tuple(pats)
             }
         }
     }
 
-    fn insert_bindings(&mut self, bindings: HashMap<String, (LocalId, InfType)>, mutable: bool) {
+    fn insert_bindings(&mut self, bindings: HashMap<String, (LocalId, InfType)>) {
         let scope = self.scopes.last_mut().unwrap();
         for (name, (id, ty)) in bindings {
-            scope.values.insert(name, ValueEntry::Local { id, ty, mutable });
+            scope.values.insert(name, ValueEntry::Local { id, ty });
         }
     }
 
@@ -1484,7 +1492,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 };
                 let mut seen = HashMap::new();
                 let pat_ir = self.check_pattern(pattern, &bind_ty, *mutable, &mut seen, None);
-                self.insert_bindings(seen, *mutable);
+                self.insert_bindings(seen);
                 Some(StmtIr::Let {
                     pattern: pat_ir,
                     value: val_ir,
@@ -1523,7 +1531,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 }
                 let mut seen = HashMap::new();
                 let pat_ir = self.check_pattern(pattern, &pat_target_ty, false, &mut seen, None);
-                self.insert_bindings(seen, false);
+                self.insert_bindings(seen);
                 Some(StmtIr::LetElse {
                     pattern: pat_ir,
                     value: val_ir,
@@ -1531,43 +1539,16 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     else_block: else_ir,
                 })
             }
-            ast::Stmt::Assign {
-                base,
-                fields,
-                value,
-                ..
-            } => {
-                let Some((_, entry)) = self.lookup_value(&base.node) else {
-                    self.error(base.span, format!("unknown variable `{}`", base.node));
+            ast::Stmt::Assign { target, value, .. } => {
+                let Some((lv_ir, cur_ty)) = self.check_lvalue(target, true, false, "assign to") else {
                     return None;
                 };
-                let (local_id, mut cur_ty, mutable) = match entry {
-                    ValueEntry::Local { id, ty, mutable } => (id, ty, mutable),
-                    ValueEntry::Table(_) => {
-                        self.error(base.span, format!("cannot assign to imported table `{}`", base.node));
-                        return None;
-                    }
-                };
-                if !mutable {
-                    self.error(
-                        base.span,
-                        format!("cannot assign to immutable binding `{}`; declare with `var`", base.node),
-                    );
-                }
-                let mut field_names = Vec::new();
-                for f in fields {
-                    cur_ty = self.resolve_struct_field(&cur_ty, f);
-                    field_names.push(f.node.clone());
-                }
                 let (val_ir, val_ty) = self.check_expr(value, Some(&cur_ty));
                 if let Err(msg) = self.tctx.coerce(&val_ty, &cur_ty) {
                     self.error(value.span, msg);
                 }
                 Some(StmtIr::Assign {
-                    target: LValueIr {
-                        base: local_id,
-                        fields: field_names,
-                    },
+                    target: lv_ir,
                     value: val_ir,
                 })
             }
@@ -1965,6 +1946,137 @@ impl<'a, D: Dialect> Checker<'a, D> {
         (ExprIr { kind, ty: encoded }, ty)
     }
 
+    fn insert_auto_derefs(
+        &mut self,
+        mut ir: ExprIr,
+        mut ty: InfType,
+        span: Span,
+    ) -> (ExprIr, InfType) {
+        loop {
+            let r = self.tctx.resolve(&ty);
+            if let InfType::Ptr(inner) = r {
+                let inner_ty = (*inner).clone();
+                let (next_ir, next_ty) =
+                    self.make_expr(ExprIrKind::Deref(Box::new(ir)), inner_ty, span);
+                ir = next_ir;
+                ty = next_ty;
+            } else {
+                return (ir, r);
+            }
+        }
+    }
+
+    fn check_lvalue(
+        &mut self,
+        lv: &ast::LValue,
+        require_mutable: bool,
+        mark_escaped: bool,
+        verb: &str,
+    ) -> Option<(LValueIr, InfType)> {
+        let (ir, ty) = self.check_lvalue_raw(lv, verb)?;
+        if require_mutable || mark_escaped {
+            self.enforce_lvalue_root(&ir, require_mutable, mark_escaped, lv.span(), verb);
+        }
+        Some((ir, ty))
+    }
+
+    fn check_lvalue_raw(&mut self, lv: &ast::LValue, verb: &str) -> Option<(LValueIr, InfType)> {
+        match lv {
+            ast::LValue::Local(ident) => {
+                let Some((sidx, entry)) = self.lookup_value(&ident.node) else {
+                    self.error(ident.span, format!("unknown variable `{}`", ident.node));
+                    return None;
+                };
+                match entry {
+                    ValueEntry::Local { id, ty, .. } => {
+                        self.note_lambda_capture(sidx, id);
+                        Some((LValueIr::Local(id), ty))
+                    }
+                    ValueEntry::Table(_) => {
+                        self.error(
+                            ident.span,
+                            format!("cannot {verb} imported table `{}`", ident.node),
+                        );
+                        None
+                    }
+                }
+            }
+            ast::LValue::Deref(inner) => {
+                let (iir, ity) = self.check_lvalue_raw(inner, verb)?;
+                let r = self.tctx.resolve(&ity);
+                let pointee = match r {
+                    InfType::Ptr(p) => (*p).clone(),
+                    InfType::Var(_) => {
+                        let p = self.tctx.fresh_var();
+                        let _ = self.tctx.unify(&r, &InfType::Ptr(Box::new(p.clone())));
+                        p
+                    }
+                    InfType::Error => InfType::Error,
+                    other => {
+                        self.error(
+                            lv.span(),
+                            format!("cannot dereference non-pointer type `{}`", self.tctx.fmt(&other)),
+                        );
+                        InfType::Error
+                    }
+                };
+                Some((LValueIr::Deref(Box::new(iir)), pointee))
+            }
+            ast::LValue::Field { base, field } => {
+                let (mut bir, mut bty) = self.check_lvalue_raw(base, verb)?;
+                loop {
+                    let r = self.tctx.resolve(&bty);
+                    if let InfType::Ptr(inner) = r {
+                        bir = LValueIr::Deref(Box::new(bir));
+                        bty = (*inner).clone();
+                    } else {
+                        break;
+                    }
+                }
+                let fty = self.resolve_struct_field(&bty, field);
+                Some((
+                    LValueIr::Field {
+                        base: Box::new(bir),
+                        field: field.node.clone(),
+                    },
+                    fty,
+                ))
+            }
+        }
+    }
+
+    fn enforce_lvalue_root(
+        &mut self,
+        ir: &LValueIr,
+        require_mutable: bool,
+        mark_escaped: bool,
+        span: Span,
+        verb: &str,
+    ) {
+        match ir {
+            // Crossing a pointer dereference targets a mutable arena cell, not the pointer binding.
+            LValueIr::Deref(_) => {}
+            LValueIr::Field { base, .. } => {
+                self.enforce_lvalue_root(base, require_mutable, mark_escaped, span, verb);
+            }
+            LValueIr::Local(id) => {
+                let idx = id.0 as usize;
+                if let Some(loc) = self.current_locals.get_mut(idx) {
+                    if mark_escaped {
+                        loc.escaped = true;
+                    }
+                    if require_mutable && !loc.mutable {
+                        let name = loc.name.clone();
+                        self.error(
+                            span,
+                            format!("cannot {verb} immutable binding `{name}`; declare with `var`"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn resolve_struct_field(&mut self, ty: &InfType, field: &Ident) -> InfType {
         let r = self.tctx.resolve(ty);
         match r {
@@ -2193,6 +2305,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
             ast::ExprKind::FieldAccess { base, field } => {
                 let (bir, bty) = self.check_expr(base, None);
+                let (bir, bty) = self.insert_auto_derefs(bir, bty, base.span);
                 let fty = self.resolve_struct_field(&bty, field);
                 self.make_expr(
                     ExprIrKind::FieldAccess {
@@ -2209,7 +2322,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 index_span,
             } => {
                 let (bir, bty) = self.check_expr(base, None);
-                let r = self.tctx.resolve(&bty);
+                let (bir, r) = self.insert_auto_derefs(bir, bty, base.span);
                 let ety = match r {
                     InfType::Tuple(ts) if *index < ts.len() => ts[*index].clone(),
                     InfType::Tuple(ts) => {
@@ -2230,6 +2343,45 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     ety,
                     span,
                 )
+            }
+            ast::ExprKind::AddrOf(inner) => {
+                if let Some(lv) = try_ast_lvalue(inner) {
+                    if let Some((lv_ir, ty)) =
+                        self.check_lvalue(&lv, true, true, "take address of")
+                    {
+                        self.make_expr(ExprIrKind::AddrOfPlace(lv_ir), InfType::Ptr(Box::new(ty)), span)
+                    } else {
+                        self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
+                    }
+                } else {
+                    let (iir, ity) = self.check_expr(inner, None);
+                    self.make_expr(
+                        ExprIrKind::AddrOfValue(Box::new(iir)),
+                        InfType::Ptr(Box::new(ity)),
+                        span,
+                    )
+                }
+            }
+            ast::ExprKind::Deref(inner) => {
+                let (iir, ity) = self.check_expr(inner, None);
+                let r = self.tctx.resolve(&ity);
+                let pointee = match r {
+                    InfType::Ptr(p) => (*p).clone(),
+                    InfType::Var(_) => {
+                        let p = self.tctx.fresh_var();
+                        let _ = self.tctx.unify(&r, &InfType::Ptr(Box::new(p.clone())));
+                        p
+                    }
+                    InfType::Error => InfType::Error,
+                    other => {
+                        self.error(
+                            span,
+                            format!("cannot dereference non-pointer type `{}`", self.tctx.fmt(&other)),
+                        );
+                        InfType::Error
+                    }
+                };
+                self.make_expr(ExprIrKind::Deref(Box::new(iir)), pointee, span)
             }
             ast::ExprKind::Unary { op, expr: inner } => {
                 let (iir, ity) = self.check_expr(inner, None);
@@ -2340,7 +2492,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         PatternIr::Tuple(ps)
                     }
                 };
-                self.insert_bindings(seen, false);
+                self.insert_bindings(seen);
 
                 let (body_ir, body_ty) = self.check_expr(body, Some(&ret_ty));
                 if let Err(msg) = self.tctx.coerce(&body_ty, &ret_ty) {
@@ -2446,7 +2598,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.push_scope(false);
                 let mut seen = HashMap::new();
                 let pat_ir = self.check_pattern(pattern, &target_ty, false, &mut seen, None);
-                self.insert_bindings(seen, false);
+                self.insert_bindings(seen);
                 let (tir, tty) = self.check_block(then_block, expected);
                 self.pop_scope();
 
@@ -2497,7 +2649,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         _ => resolved_s.clone(),
                     };
                     let pat_ir = self.check_pattern(&arm.pattern, &pat_ty, false, &mut seen, None);
-                    self.insert_bindings(seen, false);
+                    self.insert_bindings(seen);
 
                     let guard_ir = if let Some(g) = &arm.guard {
                         let (gir, gty) = self.check_expr(g, Some(&InfType::bool()));
@@ -2610,7 +2762,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.push_scope(false);
                 let mut seen = HashMap::new();
                 let pat_ir = self.check_pattern(pattern, &elem_ty, false, &mut seen, None);
-                self.insert_bindings(seen, false);
+                self.insert_bindings(seen);
                 self.loop_depth += 1;
                 let (bir, _) = self.check_block(body, None);
                 self.loop_depth -= 1;
@@ -2858,6 +3010,8 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 } else if op.is_ordering() && !self.dialect.is_orderable(sc) {
                     self.error(span, format!("type `{sc}` is not orderable with `{op}`"));
                 }
+            } else if matches!(s, InfType::Ptr(_)) && op.is_ordering() {
+                self.error(span, format!("pointers do not support ordering `{op}`"));
             }
             InfType::bool()
         } else if op.is_arithmetic() {
@@ -2977,6 +3131,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
     fn check_rel_op(&mut self, base: &ast::Expr, op: &ast::RelOpCall, span: Span) -> (ExprIr, InfType) {
         let (bir, bty) = self.check_expr(base, None);
+        let (bir, bty) = self.insert_auto_derefs(bir, bty, base.span);
         match op {
             ast::RelOpCall::GroupBy { keys, proj, .. } => {
                 let Some(row_fields) = self.expect_rel_record(&bty, base.span, "group_by") else {
@@ -3636,6 +3791,10 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     steps.push(QPathStep::TupleIndex(*index, *index_span));
                     cur = base;
                 }
+                QExprKind::Deref(base) => {
+                    steps.push(QPathStep::Deref);
+                    cur = base;
+                }
                 QExprKind::Ident(ident) => {
                     if qctx.rows.contains_key(&ident.node) {
                         return None;
@@ -3673,11 +3832,34 @@ impl<'a, D: Dialect> Checker<'a, D> {
         let mut path_steps = Vec::new();
         for step in steps {
             match step {
+                QPathStep::Deref => {
+                    let r = self.tctx.resolve(&cur_ty);
+                    cur_ty = match r {
+                        InfType::Ptr(inner) => (*inner).clone(),
+                        InfType::Error => InfType::Error,
+                        other => {
+                            self.error(
+                                span,
+                                format!("cannot dereference non-pointer type `{}`", self.tctx.fmt(&other)),
+                            );
+                            InfType::Error
+                        }
+                    };
+                    path_steps.push(PathStep::Deref);
+                }
                 QPathStep::Field(f) => {
+                    while let InfType::Ptr(inner) = self.tctx.resolve(&cur_ty) {
+                        cur_ty = (*inner).clone();
+                        path_steps.push(PathStep::Deref);
+                    }
                     cur_ty = self.resolve_struct_field(&cur_ty, f);
                     path_steps.push(PathStep::Field(f.node.clone()));
                 }
                 QPathStep::TupleIndex(idx, ispan) => {
+                    while let InfType::Ptr(inner) = self.tctx.resolve(&cur_ty) {
+                        cur_ty = (*inner).clone();
+                        path_steps.push(PathStep::Deref);
+                    }
                     let r = self.tctx.resolve(&cur_ty);
                     cur_ty = match r {
                         InfType::Tuple(ts) if *idx < ts.len() => ts[*idx].clone(),
@@ -3817,6 +3999,10 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     self.error(span, msg);
                 }
                 self.make_scalar(ir.kind, target, span)
+            }
+            QExprKind::Deref(_) => {
+                self.error(span, "dereference `*` inside a query expression is only allowed on captured script pointers");
+                self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
             }
             QExprKind::Unary { op, expr: inner } => {
                 let (iir, ity) = self.check_qexpr(inner, qctx, None);
@@ -4302,6 +4488,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
         self.error(name.span, format!("unknown function `{fname}` in query expression"));
         self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+    }
+}
+
+fn try_ast_lvalue(expr: &ast::Expr) -> Option<ast::LValue> {
+    match &expr.kind {
+        ast::ExprKind::Path(p) if p.member.is_none() => Some(ast::LValue::Local(p.base.clone())),
+        ast::ExprKind::Deref(inner) => Some(ast::LValue::Deref(Box::new(try_ast_lvalue(inner)?))),
+        ast::ExprKind::FieldAccess { base, field } => Some(ast::LValue::Field {
+            base: Box::new(try_ast_lvalue(base)?),
+            field: field.clone(),
+        }),
+        _ => None,
     }
 }
 

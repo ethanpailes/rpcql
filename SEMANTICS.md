@@ -20,28 +20,39 @@ rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type c
 A relation callback `\p -> qexpr` constructs a fragment of a query expression. When `qexpr` references a variable or field path bound in an enclosing **script** scope (for example, `v` or `opts.min_age`):
 
 - **Capture by value (snapshotting)**: The captured expression is evaluated **immediately** when the callback expression is evaluated in the script phase, and its value is attached to the query expression as a **bound query parameter** (never interpolated as text). Subsequent reassignment of a `var` binding in the script phase does **not** affect previously constructed relation expressions.
-- **Capturable types**: Values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`), `List<S>` and `List<Maybe<S>>` (used solely as the right-hand side of `in` inside `qexpr`), and query callbacks `\T -> U` (used solely as the callee of a call `cb(...)` inside `qexpr`) may be captured across the stage boundary. (Capturing a field `opts.min_age` or `opts.ids` of a script `struct` is valid as long as the field's type is capturable; the field value itself is captured, not the whole `struct`.)
+- **Capturable types**: Values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`), `List<S>` and `List<Maybe<S>>` (used solely as the right-hand side of `in` inside `qexpr`), and query callbacks `\T -> U` (used solely as the callee of a call `cb(...)` inside `qexpr`) may be captured across the stage boundary. (Capturing a field `opts.min_age`, `opts.ids`, or a dereferenced pointer `*min_id` / `opts_ptr.min_age` of a script `struct` or pointer is valid as long as the resulting type is capturable; the value itself is snapshotted, not the whole `struct` or pointer.)
 - **No script functions in queries; callback inlining**: Calling a user-defined script `fn` (or a script lambda) inside `qexpr` is a compile-time error. Only built-in operators, built-in scalar functions available in both phases (`is_unknown`), built-in aggregate functions (in aggregate contexts), host-engine scalar functions, and captured `\T -> U` query callbacks may appear in `qexpr`.
   - When a captured callback `cb: \T -> U` is invoked as `cb(arg)` inside `qexpr` (with `cb(a, b)` passing `(a, b)` and `cb()` passing `()`), it is eliminated during the **script phase** via capture-avoiding AST substitution (inlining/beta-reduction), preserving any bound parameters `cb` itself already captured. No callbacks remain when the relation expression is lowered to SQL or relational algebra.
   - Because a callback can only capture already-constructed callback values from enclosing scopes, callbacks cannot call themselves recursively and substitution always terminates.
   - Substitution has **inlining (call-by-name)** semantics: if `cb` references its parameter more than once, an argument containing a non-deterministic host function (e.g. `random()`) may be evaluated multiple times.
   - To reuse query predicates or transformations, write a script `fn` that accepts/returns a `rel R` or returns a relation callback `\R -> T` (for instance, building a dynamic `OR` predicate across a `for` loop).
 
-### 1.2 Value Semantics
+### 1.2 Value Semantics & Non-Null Pointers (`*T`)
 
-All script values (scalars, `Maybe<T>`, tuples, `struct`s, `enum`s, `List<T>`, and `rel R`) have **value semantics**:
-- Assigning or passing a value copies it logically (no observable aliasing between bindings).
-- `let` vs. `var` controls only whether a binding (or a field path rooted at that binding, e.g. `opts.limit = 10;`) can be reassigned. There is no borrow checker or reference type.
+By default, all script values (scalars, `Maybe<T>`, tuples, `struct`s, `enum`s, `List<T>`, and `rel R`) have **value semantics**:
+- Assigning, passing, or capturing a value copies it logically (no implicit aliasing between bindings).
+- `let` vs. `var` controls whether a binding can be reassigned. There is no borrow checker.
 - `List<T>` operations (such as `append`) return new lists rather than mutating in place.
+
+When shared mutable reference semantics are desired in the script phase, rpcql provides **non-null pointers** (`*T`):
+- **Always occupied & safe**: A `*T` always points to a live value of type `T`. There is no `nil`/`null` pointer (use `Maybe<*T>` for an optional pointer), no pointer arithmetic, and no dangling pointers. Pointers are allocated in a per-query-invocation arena and freed together when the query finishes (so cyclic pointers never leak and require no GC).
+- **Taking a reference (`&expr`)**:
+  - `&x` (or `&s.a`, an interior field of a struct) is allowed only on mutable `var` bindings (or places reached by dereferencing an existing pointer, such as `&p.a` or `&*p`). Taking the address of an immutable `let` binding is a compile-time error.
+  - **Aliasing**: Taking `&x` on a `var x` moves `x` into the arena so mutations through `*p` or `p.a` are visible through `x` (and vice versa). Copying `let t = x;` still copies `x`'s current value.
+  - `&anon_expr` (e.g. `&Foo { a: 1 }` or `&(x + 1)`) allocates a fresh mutable arena cell initialized with `anon_expr`'s value and returns a `*T` pointing to it.
+- **Mutability**: All `*T` are mutable pointers (there is no `*const T` vs. `*mut T`). `let p: *int = &x;` forbids reseating `p = &y;`, while `*p = 2;` and `p.a = 2;` are permitted.
+- **Dereferencing (`*p`) & auto-deref**: `*p` reads the pointed-to value (or writes it on the LHS of `=`). The `.` operator automatically dereferences pointers for field access (`p.a`), tuple indexing (`p.0`), field assignment (`p.a = 2`), and relation operations (`q.filter(...)`).
+- **Equality**: `==` and `!=` on `*T` (and `Maybe<*T>`) compare pointer identity (same arena cell and field path). Ordering (`<`, `<=`, `>`, `>=`) is not defined on pointers.
+- **Script phase only**: `*T` cannot appear in record field types or `query` RPC parameter types. Dereferencing a captured pointer (`*p`, `p.a`) inside `qexpr` snapshots the dereferenced value at callback creation time.
 
 ### 1.3 Purity, Termination, and Runtime Errors
 
 - **Purity**: The script phase has no side effects (no I/O, no network calls, no database access, no global mutable state).
-- **Termination & size budgets**: Because scripts support `while` loops, recursive `fn`s, and callback inlining (which can duplicate ASTs if a callback uses its parameter multiple times), termination and query size are not guaranteed statically. Embedders should enforce execution-step, recursion-depth, and query-AST-node budgets and abort the script phase with a runtime error if exceeded.
+- **Termination & size budgets**: Because scripts support `while` loops, recursive `fn`s, heap-allocated pointers (`&expr`), and callback inlining (which can duplicate ASTs if a callback uses its parameter multiple times), termination and memory/query size are not guaranteed statically. Embedders should enforce execution-step, recursion-depth, arena-cell, and query-AST-node budgets and abort the script phase with a runtime error if exceeded.
 - **Script-phase runtime errors** abort query execution before touching the database. Standard causes include:
   - Negative argument to `limit(n)` or `offset(n)`.
   - Division or remainder by zero in script arithmetic (or integer overflow, per host scalar rules).
-  - Step, recursion, or query-AST-node budget exhaustion.
+  - Step, recursion, arena-cell, or query-AST-node budget exhaustion.
 - **Query-phase runtime errors** (e.g. database division by zero, overflow, serialization failure, or query timeout) are reported by the host database engine.
 
 ---
@@ -92,6 +103,7 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
 | Tuple | `(T1, T2, ...)` | Fixed-length heterogeneous product |
 | Struct | `struct Name { ... }` | Nominal; **script phase only** |
 | Enum | `enum Name { ... }` | Nominal tagged union; **script phase only** |
+| Pointer | `*T` | Non-null mutable arena pointer; **script phase only** |
 | Record | `{f1: T1, f2: T2, ...}` | Structural; **query/relation phase only** |
 | Relation | `rel R` | Multiset of records of record type `R` |
 | Script function | `fn(T) -> U` | First-class script function or lambda |

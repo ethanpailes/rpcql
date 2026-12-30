@@ -230,20 +230,21 @@ fn is_useful(
                     // Uninhabited type (e.g. empty enum): no witness exists.
                     return false;
                 }
-                all.iter().any(|c| {
-                    let arity = c.arity(enums);
-                    let spec_m = specialize_matrix(matrix, c, arity);
-                    let mut spec_r = vec![Pat::Wild; arity];
-                    spec_r.extend_from_slice(&row[1..]);
-                    let mut spec_tys = ctor_arg_types(&tys[0], c, structs, enums);
-                    spec_tys.extend_from_slice(&tys[1..]);
-                    is_useful(&spec_m, &spec_r, &spec_tys, structs, enums)
-                })
-            } else {
-                // Open type (int, float, string, ...): check default matrix.
-                let def_m = default_matrix(matrix);
-                is_useful(&def_m, &row[1..], &tys[1..], structs, enums)
+                if present.len() == all.len() {
+                    return all.iter().any(|c| {
+                        let arity = c.arity(enums);
+                        let spec_m = specialize_matrix(matrix, c, arity);
+                        let mut spec_r = vec![Pat::Wild; arity];
+                        spec_r.extend_from_slice(&row[1..]);
+                        let mut spec_tys = ctor_arg_types(&tys[0], c, structs, enums);
+                        spec_tys.extend_from_slice(&tys[1..]);
+                        is_useful(&spec_m, &spec_r, &spec_tys, structs, enums)
+                    });
+                }
             }
+            // Incomplete signature (including empty `present` on recursive types) or open type: check default matrix.
+            let def_m = default_matrix(matrix);
+            is_useful(&def_m, &row[1..], &tys[1..], structs, enums)
         }
     }
 }

@@ -1,0 +1,10 @@
+[package]
+name = "rpcql-interp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rpcql-core = { path = "../rpcql-core" }
+
+[dev-dependencies]
+rpcql-compiler = { path = "../rpcql-compiler" }

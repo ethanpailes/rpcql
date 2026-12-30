@@ -100,7 +100,7 @@ No whitespace is permitted between `:` and `IDENT`.
 
 ```text
 (  )  {  }  [  ]  ,  ;  :  ::  .  ..  \  |  ->  =>  =
-+  -  *  /  %  !  &&  ||  ??
++  -  *  /  %  !  &  &&  ||  ??
 ==  !=  <  <=  >  >=
 ```
 
@@ -180,11 +180,13 @@ param          = pattern ":" type_expr ;
 type_expr          = fn_type
                    | callback_type
                    | rel_type
+                   | ptr_type
                    | postfix_type ;
 
 fn_type            = "fn" "(" type_list? ")" "->" type_expr ;
 callback_type      = "\" type_expr "->" type_expr ;
 rel_type           = "rel" postfix_type ;
+ptr_type           = "*" type_expr ;
 
 postfix_type       = primary_type record_type_update* ;
 
@@ -292,7 +294,10 @@ let_stmt       = "let" pattern ( ":" type_expr )? "=" expr ";"
 var_stmt       = "var" pattern ( ":" type_expr )? "=" expr ";" ;
 
 assign_stmt    = lvalue "=" expr ";" ;
-lvalue         = IDENT ( "." IDENT )* ;
+lvalue         = IDENT
+               | "*" lvalue
+               | lvalue "." IDENT
+               | "(" lvalue ")" ;
 
 return_stmt    = "return" expr? ";" ;
 break_stmt     = "break" ";" ;
@@ -328,7 +333,7 @@ Listed from **lowest** to **highest** precedence:
 | 5 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | Non-associative | Comparison, list membership |
 | 6 | `+`, `-` | Left | Addition, subtraction |
 | 7 | `*`, `/`, `%` | Left | Multiplication, division, remainder |
-| 8 | `!`, `-` | Right (prefix) | Logical NOT, unary negation |
+| 8 | `!`, `-`, `&`, `*` | Right (prefix) | Logical NOT, unary negation, address-of, dereference |
 | 9 | `e(args)`, `e.f`, `e.0`, `e.op(...)`, `e { ... }` | Left (postfix) | Call, field/tuple access, relation op, record update |
 
 Comparison operators are non-associative, so `a < b < c` is a syntax error; write `a < b && b < c`.
@@ -376,7 +381,7 @@ cmp_expr       = add_expr ( cmp_op add_expr )? ;
 cmp_op         = "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" ;
 add_expr       = mul_expr ( ( "+" | "-" ) mul_expr )* ;
 mul_expr       = unary_expr ( ( "*" | "/" | "%" ) unary_expr )* ;
-unary_expr     = ( "!" | "-" ) unary_expr
+unary_expr     = ( "!" | "-" | "&" | "*" ) unary_expr
                | postfix_expr ;
 
 postfix_expr   = primary_expr postfix_op* ;
@@ -461,10 +466,10 @@ q_and_expr     = q_cmp_expr ( "&&" q_cmp_expr )* ;
 q_cmp_expr     = q_add_expr ( q_cmp_op q_add_expr | "in" q_in_rhs )? ;
 q_cmp_op       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
 q_in_rhs       = "[" ( qexpr ( "," qexpr )* ","? )? "]"
-               | IDENT ( "." IDENT | "." INT_LIT )* ;
+               | "*"* IDENT ( "." IDENT | "." INT_LIT )* ;
 q_add_expr     = q_mul_expr ( ( "+" | "-" ) q_mul_expr )* ;
 q_mul_expr     = q_unary_expr ( ( "*" | "/" | "%" ) q_unary_expr )* ;
-q_unary_expr   = ( "!" | "-" ) q_unary_expr
+q_unary_expr   = ( "!" | "-" | "*" ) q_unary_expr
                | q_postfix_expr ;
 
 q_postfix_expr = q_primary_expr q_postfix_op* ;

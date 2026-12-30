@@ -87,6 +87,7 @@ pub enum Type {
         name: String,
         args: Vec<Type>,
     },
+    Ptr(Box<Type>),
     Record(RecordType),
     Rel(Box<Type>),
     Fn {
@@ -165,7 +166,7 @@ impl Type {
         match self {
             Type::TypeParam { .. } => true,
             Type::Scalar(_) | Type::Unit => false,
-            Type::Maybe(t) | Type::List(t) | Type::Rel(t) => t.has_type_params(),
+            Type::Maybe(t) | Type::List(t) | Type::Rel(t) | Type::Ptr(t) => t.has_type_params(),
             Type::Tuple(ts) => ts.iter().any(Type::has_type_params),
             Type::Struct { args, .. } | Type::Enum { args, .. } => {
                 args.iter().any(Type::has_type_params)
@@ -187,6 +188,7 @@ impl Type {
             Type::Maybe(t) => Type::maybe(t.substitute(args)),
             Type::List(t) => Type::list(t.substitute(args)),
             Type::Rel(t) => Type::rel(t.substitute(args)),
+            Type::Ptr(t) => Type::Ptr(Box::new(t.substitute(args))),
             Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| t.substitute(args)).collect()),
             Type::Struct {
                 id,
@@ -269,6 +271,7 @@ impl fmt::Display for Type {
                 write!(f, "}}")
             }
             Type::Rel(r) => write!(f, "rel {r}"),
+            Type::Ptr(t) => write!(f, "*{t}"),
             Type::Fn { param, ret } => write!(f, "fn({param}) -> {ret}"),
             Type::Callback { param, ret } => write!(f, "\\{param} -> {ret}"),
             Type::TypeParam { name, .. } => write!(f, "{name}"),

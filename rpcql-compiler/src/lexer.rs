@@ -396,11 +396,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::AndAnd
                 } else {
-                    self.errors.push(Diagnostic::error(
-                        Span::new(start, self.pos),
-                        "unexpected `&`; did you mean `&&`?",
-                    ));
-                    return None;
+                    TokenKind::Amp
                 }
             }
             '|' => {

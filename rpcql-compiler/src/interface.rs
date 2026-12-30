@@ -133,7 +133,7 @@ fn collect_reachable(
 ) {
     match ty {
         Type::Scalar(_) | Type::Unit | Type::TypeParam { .. } => {}
-        Type::Maybe(t) | Type::List(t) | Type::Rel(t) => {
+        Type::Maybe(t) | Type::List(t) | Type::Rel(t) | Type::Ptr(t) => {
             collect_reachable(t, module, structs, enums);
         }
         Type::Tuple(ts) => {

@@ -138,6 +138,7 @@ pub enum TypeExprKind {
     Tuple(Vec<TypeExpr>),
     Unit,
     Rel(Box<TypeExpr>),
+    Ptr(Box<TypeExpr>),
     Fn {
         params: Vec<TypeExpr>,
         ret: Box<TypeExpr>,
@@ -187,6 +188,23 @@ pub enum PatternKind {
     Or(Vec<Pattern>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LValue {
+    Local(Ident),
+    Deref(Box<LValue>),
+    Field { base: Box<LValue>, field: Ident },
+}
+
+impl LValue {
+    pub fn span(&self) -> Span {
+        match self {
+            LValue::Local(i) => i.span,
+            LValue::Deref(b) => b.span(),
+            LValue::Field { base, field } => base.span().merge(field.span),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
@@ -213,8 +231,7 @@ pub enum Stmt {
         span: Span,
     },
     Assign {
-        base: Ident,
-        fields: Vec<Ident>,
+        target: LValue,
         value: Expr,
         span: Span,
     },
@@ -308,6 +325,8 @@ pub enum ExprKind {
         op: UnOp,
         expr: Box<Expr>,
     },
+    AddrOf(Box<Expr>),
+    Deref(Box<Expr>),
     Binary {
         op: BinOp,
         left: Box<Expr>,
@@ -403,6 +422,7 @@ pub enum QInRhs {
 pub enum QPathStep {
     Field(Ident),
     TupleIndex(usize, Span),
+    Deref,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -435,6 +455,7 @@ pub enum QExprKind {
         op: UnOp,
         expr: Box<QExpr>,
     },
+    Deref(Box<QExpr>),
     Binary {
         op: BinOp,
         left: Box<QExpr>,

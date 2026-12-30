@@ -246,7 +246,10 @@ impl Printer {
             TypeExprKind::RecordUpdate { base, clauses } => {
                 let need_paren = matches!(
                     base.kind,
-                    TypeExprKind::Fn { .. } | TypeExprKind::Callback { .. } | TypeExprKind::Rel(_)
+                    TypeExprKind::Fn { .. }
+                        | TypeExprKind::Callback { .. }
+                        | TypeExprKind::Rel(_)
+                        | TypeExprKind::Ptr(_)
                 );
                 if need_paren {
                     self.out.push('(');
@@ -297,7 +300,10 @@ impl Printer {
                 self.out.push_str("rel ");
                 let need_paren = matches!(
                     inner.kind,
-                    TypeExprKind::Fn { .. } | TypeExprKind::Callback { .. } | TypeExprKind::Rel(_)
+                    TypeExprKind::Fn { .. }
+                        | TypeExprKind::Callback { .. }
+                        | TypeExprKind::Rel(_)
+                        | TypeExprKind::Ptr(_)
                 );
                 if need_paren {
                     self.out.push('(');
@@ -306,6 +312,10 @@ impl Printer {
                 if need_paren {
                     self.out.push(')');
                 }
+            }
+            TypeExprKind::Ptr(inner) => {
+                self.out.push('*');
+                self.print_type_expr(inner);
             }
             TypeExprKind::Fn { params, ret } => {
                 self.out.push_str("fn(");
@@ -464,17 +474,8 @@ impl Printer {
                 self.print_block(else_block);
                 self.out.push(';');
             }
-            Stmt::Assign {
-                base,
-                fields,
-                value,
-                ..
-            } => {
-                self.out.push_str(&base.node);
-                for f in fields {
-                    self.out.push('.');
-                    self.out.push_str(&f.node);
-                }
+            Stmt::Assign { target, value, .. } => {
+                self.print_lvalue(target);
                 self.out.push_str(" = ");
                 self.print_expr(value, false);
                 self.out.push(';');
@@ -494,6 +495,28 @@ impl Printer {
                 if *has_semi {
                     self.out.push(';');
                 }
+            }
+        }
+    }
+
+    fn print_lvalue(&mut self, lv: &LValue) {
+        match lv {
+            LValue::Local(i) => self.out.push_str(&i.node),
+            LValue::Deref(inner) => {
+                self.out.push('*');
+                self.print_lvalue(inner);
+            }
+            LValue::Field { base, field } => {
+                let need_paren = matches!(base.as_ref(), LValue::Deref(_));
+                if need_paren {
+                    self.out.push('(');
+                }
+                self.print_lvalue(base);
+                if need_paren {
+                    self.out.push(')');
+                }
+                self.out.push('.');
+                self.out.push_str(&field.node);
             }
         }
     }
@@ -675,6 +698,29 @@ impl Printer {
                         }
                         self.out.push(')');
                     }
+                }
+            }
+            ExprKind::AddrOf(inner) => {
+                self.out.push('&');
+                // Parenthesize `&(&x)` so it isn't lexed as `&&`.
+                let need_paren =
+                    expr_prec(inner) < 8 || matches!(inner.kind, ExprKind::AddrOf(_));
+                if need_paren {
+                    self.out.push('(');
+                    self.print_expr(inner, false);
+                    self.out.push(')');
+                } else {
+                    self.print_expr(inner, no_brace);
+                }
+            }
+            ExprKind::Deref(inner) => {
+                self.out.push('*');
+                if expr_prec(inner) < 8 {
+                    self.out.push('(');
+                    self.print_expr(inner, false);
+                    self.out.push(')');
+                } else {
+                    self.print_expr(inner, no_brace);
                 }
             }
             ExprKind::Unary { op, expr } => {
@@ -959,6 +1005,16 @@ impl Printer {
                 self.print_type_expr(ty);
                 self.out.push(')');
             }
+            QExprKind::Deref(inner) => {
+                self.out.push('*');
+                if qexpr_prec(inner) < 8 {
+                    self.out.push('(');
+                    self.print_qexpr(inner, false);
+                    self.out.push(')');
+                } else {
+                    self.print_qexpr(inner, no_brace);
+                }
+            }
             QExprKind::Unary { op, expr } => {
                 let _ = write!(self.out, "{op}");
                 let need_paren = qexpr_prec(expr) < 8
@@ -1016,8 +1072,16 @@ impl Printer {
                         self.out.push(']');
                     }
                     QInRhs::Path { base, steps } => {
+                        let trailing_derefs = steps
+                            .iter()
+                            .rev()
+                            .take_while(|s| matches!(s, QPathStep::Deref))
+                            .count();
+                        for _ in 0..trailing_derefs {
+                            self.out.push('*');
+                        }
                         self.out.push_str(&base.node);
-                        for s in steps {
+                        for s in &steps[..steps.len() - trailing_derefs] {
                             match s {
                                 QPathStep::Field(f) => {
                                     self.out.push('.');
@@ -1026,6 +1090,7 @@ impl Printer {
                                 QPathStep::TupleIndex(idx, _) => {
                                     let _ = write!(self.out, ".{idx}");
                                 }
+                                QPathStep::Deref => {}
                             }
                         }
                     }
@@ -1104,7 +1169,7 @@ fn expr_prec(expr: &Expr) -> u8 {
         | ExprKind::For { .. } => 0,
         ExprKind::ScriptLambda { .. } | ExprKind::QueryCallback(_) => 1,
         ExprKind::Binary { op, .. } => binop_prec(*op),
-        ExprKind::Unary { .. } => 8,
+        ExprKind::Unary { .. } | ExprKind::AddrOf(_) | ExprKind::Deref(_) => 8,
         _ => 9,
     }
 }
@@ -1114,7 +1179,7 @@ fn qexpr_prec(expr: &QExpr) -> u8 {
         QExprKind::If { .. } => 0,
         QExprKind::Binary { op, .. } => binop_prec(*op),
         QExprKind::In { .. } => 5,
-        QExprKind::Unary { .. } => 8,
+        QExprKind::Unary { .. } | QExprKind::Deref(_) => 8,
         _ => 9,
     }
 }
@@ -1258,7 +1323,7 @@ fn zero_type(t: &mut TypeExpr) {
         }
         TypeExprKind::Tuple(ts) => ts.iter_mut().for_each(zero_type),
         TypeExprKind::Unit => {}
-        TypeExprKind::Rel(i) => zero_type(i),
+        TypeExprKind::Rel(i) | TypeExprKind::Ptr(i) => zero_type(i),
         TypeExprKind::Fn { params, ret } => {
             params.iter_mut().for_each(zero_type);
             zero_type(ret);
@@ -1331,13 +1396,11 @@ fn zero_block(b: &mut Block) {
                 *span = z();
             }
             Stmt::Assign {
-                base,
-                fields,
+                target,
                 value,
                 span,
             } => {
-                zero_ident(base);
-                fields.iter_mut().for_each(zero_ident);
+                zero_lvalue(target);
                 zero_expr(value);
                 *span = z();
             }
@@ -1355,6 +1418,17 @@ fn zero_block(b: &mut Block) {
     }
     if let Some(t) = &mut b.tail {
         zero_expr(t);
+    }
+}
+
+fn zero_lvalue(lv: &mut LValue) {
+    match lv {
+        LValue::Local(i) => zero_ident(i),
+        LValue::Deref(b) => zero_lvalue(b),
+        LValue::Field { base, field } => {
+            zero_lvalue(base);
+            zero_ident(field);
+        }
     }
 }
 
@@ -1418,7 +1492,9 @@ fn zero_expr(e: &mut Expr) {
                 }
             }
         }
-        ExprKind::Unary { expr, .. } => zero_expr(expr),
+        ExprKind::Unary { expr, .. } | ExprKind::AddrOf(expr) | ExprKind::Deref(expr) => {
+            zero_expr(expr);
+        }
         ExprKind::Binary { left, right, .. } => {
             zero_expr(left);
             zero_expr(right);
@@ -1559,7 +1635,7 @@ fn zero_qexpr(e: &mut QExpr) {
             zero_qexpr(expr);
             zero_type(ty);
         }
-        QExprKind::Unary { expr, .. } => zero_qexpr(expr),
+        QExprKind::Unary { expr, .. } | QExprKind::Deref(expr) => zero_qexpr(expr),
         QExprKind::Binary { left, right, .. } => {
             zero_qexpr(left);
             zero_qexpr(right);
@@ -1574,6 +1650,7 @@ fn zero_qexpr(e: &mut QExpr) {
                         match s {
                             QPathStep::Field(f) => zero_ident(f),
                             QPathStep::TupleIndex(_, sp) => *sp = z(),
+                            QPathStep::Deref => {}
                         }
                     }
                 }

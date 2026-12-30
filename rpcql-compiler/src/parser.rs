@@ -483,6 +483,15 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::Star => {
+                let start = self.bump().span;
+                let inner = self.parse_type_expr_inner(before_block)?;
+                let span = start.merge(inner.span);
+                Some(TypeExpr {
+                    kind: TypeExprKind::Ptr(Box::new(inner)),
+                    span,
+                })
+            }
             _ => self.parse_postfix_type(before_block),
         }
     }
@@ -948,10 +957,9 @@ impl Parser {
                     if self.eat(&TokenKind::Eq).is_some() {
                         let value = self.parse_expr(false)?;
                         let end = self.expect(&TokenKind::Semi)?.span;
-                        if let Some((base, fields)) = expr_to_lvalue(&expr) {
+                        if let Some(target) = expr_to_lvalue(&expr) {
                             stmts.push(Stmt::Assign {
-                                base,
-                                fields,
+                                target,
                                 value,
                                 span: expr.span.merge(end),
                             });
@@ -1401,24 +1409,50 @@ impl Parser {
     }
 
     fn parse_unary_expr(&mut self, no_brace: bool) -> Option<Expr> {
-        let op = match self.peek_kind() {
-            TokenKind::Bang => Some(UnOp::Not),
-            TokenKind::Minus => Some(UnOp::Neg),
-            _ => None,
-        };
-        if let Some(op) = op {
-            let start = self.bump().span;
-            let expr = self.parse_unary_expr(no_brace)?;
-            let span = start.merge(expr.span);
-            Some(Expr {
-                kind: ExprKind::Unary {
-                    op,
-                    expr: Box::new(expr),
-                },
-                span,
-            })
-        } else {
-            self.parse_postfix_expr(no_brace)
+        match self.peek_kind() {
+            TokenKind::Bang => {
+                let start = self.bump().span;
+                let expr = self.parse_unary_expr(no_brace)?;
+                let span = start.merge(expr.span);
+                Some(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(expr),
+                    },
+                    span,
+                })
+            }
+            TokenKind::Minus => {
+                let start = self.bump().span;
+                let expr = self.parse_unary_expr(no_brace)?;
+                let span = start.merge(expr.span);
+                Some(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Neg,
+                        expr: Box::new(expr),
+                    },
+                    span,
+                })
+            }
+            TokenKind::Amp => {
+                let start = self.bump().span;
+                let expr = self.parse_unary_expr(no_brace)?;
+                let span = start.merge(expr.span);
+                Some(Expr {
+                    kind: ExprKind::AddrOf(Box::new(expr)),
+                    span,
+                })
+            }
+            TokenKind::Star => {
+                let start = self.bump().span;
+                let expr = self.parse_unary_expr(no_brace)?;
+                let span = start.merge(expr.span);
+                Some(Expr {
+                    kind: ExprKind::Deref(Box::new(expr)),
+                    span,
+                })
+            }
+            _ => self.parse_postfix_expr(no_brace),
         }
     }
 
@@ -1879,6 +1913,10 @@ impl Parser {
                 let end = self.expect(&TokenKind::RBracket)?.span;
                 (QInRhs::List(items), end)
             } else {
+                let mut deref_count = 0usize;
+                while self.eat(&TokenKind::Star).is_some() {
+                    deref_count += 1;
+                }
                 let base = self.expect_ident()?;
                 let mut end = base.span;
                 let mut steps = Vec::new();
@@ -1900,6 +1938,9 @@ impl Parser {
                             return None;
                         }
                     }
+                }
+                for _ in 0..deref_count {
+                    steps.push(QPathStep::Deref);
                 }
                 (QInRhs::Path { base, steps }, end)
             };
@@ -1976,24 +2017,41 @@ impl Parser {
     }
 
     fn parse_q_unary(&mut self, no_brace: bool) -> Option<QExpr> {
-        let op = match self.peek_kind() {
-            TokenKind::Bang => Some(UnOp::Not),
-            TokenKind::Minus => Some(UnOp::Neg),
-            _ => None,
-        };
-        if let Some(op) = op {
-            let start = self.bump().span;
-            let expr = self.parse_q_unary(no_brace)?;
-            let span = start.merge(expr.span);
-            Some(QExpr {
-                kind: QExprKind::Unary {
-                    op,
-                    expr: Box::new(expr),
-                },
-                span,
-            })
-        } else {
-            self.parse_q_postfix(no_brace)
+        match self.peek_kind() {
+            TokenKind::Bang => {
+                let start = self.bump().span;
+                let expr = self.parse_q_unary(no_brace)?;
+                let span = start.merge(expr.span);
+                Some(QExpr {
+                    kind: QExprKind::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(expr),
+                    },
+                    span,
+                })
+            }
+            TokenKind::Minus => {
+                let start = self.bump().span;
+                let expr = self.parse_q_unary(no_brace)?;
+                let span = start.merge(expr.span);
+                Some(QExpr {
+                    kind: QExprKind::Unary {
+                        op: UnOp::Neg,
+                        expr: Box::new(expr),
+                    },
+                    span,
+                })
+            }
+            TokenKind::Star => {
+                let start = self.bump().span;
+                let expr = self.parse_q_unary(no_brace)?;
+                let span = start.merge(expr.span);
+                Some(QExpr {
+                    kind: QExprKind::Deref(Box::new(expr)),
+                    span,
+                })
+            }
+            _ => self.parse_q_postfix(no_brace),
         }
     }
 
@@ -2203,20 +2261,14 @@ impl Parser {
     }
 }
 
-fn expr_to_lvalue(expr: &Expr) -> Option<(Ident, Vec<Ident>)> {
-    let mut fields = Vec::new();
-    let mut cur = expr;
-    loop {
-        match &cur.kind {
-            ExprKind::FieldAccess { base, field } => {
-                fields.push(field.clone());
-                cur = base;
-            }
-            ExprKind::Path(path) if path.member.is_none() => {
-                fields.reverse();
-                return Some((path.base.clone(), fields));
-            }
-            _ => return None,
-        }
+fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
+    match &expr.kind {
+        ExprKind::Path(path) if path.member.is_none() => Some(LValue::Local(path.base.clone())),
+        ExprKind::Deref(inner) => Some(LValue::Deref(Box::new(expr_to_lvalue(inner)?))),
+        ExprKind::FieldAccess { base, field } => Some(LValue::Field {
+            base: Box::new(expr_to_lvalue(base)?),
+            field: field.clone(),
+        }),
+        _ => None,
     }
 }

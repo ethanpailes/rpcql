@@ -882,4 +882,67 @@ query bad() {
 "#,
         "callback parameter mismatch",
     );
+
+    // Cannot take address of immutable `let` binding.
+    assert_err_contains(
+        r#"
+fn bad() -> *int {
+    let x = 1;
+    &x
+}
+"#,
+        "cannot take address of immutable binding",
+    );
+
+    // Cannot pass `*T` as a `query` RPC parameter.
+    assert_err_contains(
+        r#"
+import table users;
+query bad(p: *int) { users.limit(*p) }
+"#,
+        "not allowed",
+    );
+
+    // Cannot order pointers.
+    assert_err_contains(
+        r#"
+fn bad(a: *int, b: *int) -> bool { a < b }
+"#,
+        "do not support ordering",
+    );
+
+    // Cannot put `*T` in a record field.
+    assert_err_contains(
+        r#"
+type Bad = { p: *int };
+"#,
+        "column type",
+    );
+
+    // Cannot capture `*int` directly without dereferencing.
+    assert_err_contains(
+        r#"
+import table users;
+query bad() {
+    var x = 1;
+    let p = &x;
+    users.filter(\u -> u.id == p)
+}
+"#,
+        "cannot capture value",
+    );
+
+    // Double-reference `let pp = &(&x)` and auto-deref on `let` pointer binding.
+    ok(r#"
+struct S { a: int }
+fn good() {
+    var x = 1;
+    let p = &x;
+    *p = 2;
+    let _pp = &(&x);
+    let sp = &S { a: 3 };
+    sp.a = 4;
+    let _pa = &sp.a;
+}
+"#);
 }

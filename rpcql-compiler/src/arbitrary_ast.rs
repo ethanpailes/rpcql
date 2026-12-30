@@ -360,7 +360,14 @@ fn gen_type_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<TypeExpr> {
                     .collect::<Result<_>>()?;
                 TypeExprKind::Tuple(items)
             }
-            6 => TypeExprKind::Rel(Box::new(gen_type_expr(u, depth - 1)?)),
+            6 => {
+                let inner = Box::new(gen_type_expr(u, depth - 1)?);
+                if u.arbitrary()? {
+                    TypeExprKind::Rel(inner)
+                } else {
+                    TypeExprKind::Ptr(inner)
+                }
+            }
             7 => {
                 let np = u.int_in_range(0..=2)?;
                 let params = (0..np)
@@ -571,10 +578,20 @@ fn gen_stmt(u: &mut Unstructured<'_>, depth: usize) -> Result<Stmt> {
             })
         }
         4 => {
-            let nf = u.int_in_range(0..=2)?;
+            let mut target = LValue::Local(gen_ident(u)?);
+            let nsteps = u.int_in_range(0..=3)?;
+            for _ in 0..nsteps {
+                if u.arbitrary()? {
+                    target = LValue::Deref(Box::new(target));
+                } else {
+                    target = LValue::Field {
+                        base: Box::new(target),
+                        field: gen_ident(u)?,
+                    };
+                }
+            }
             Ok(Stmt::Assign {
-                base: gen_ident(u)?,
-                fields: (0..nf).map(|_| gen_ident(u)).collect::<Result<_>>()?,
+                target,
                 value: gen_expr(u, depth)?,
                 span: z(),
             })
@@ -745,9 +762,17 @@ fn gen_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
                 };
                 ExprKind::RelOp { base, op }
             }
-            10 => ExprKind::Unary {
-                op: if u.arbitrary()? { UnOp::Neg } else { UnOp::Not },
-                expr: Box::new(gen_expr(u, d)?),
+            10 => match u.int_in_range(0..=3)? {
+                0 => ExprKind::Unary {
+                    op: UnOp::Neg,
+                    expr: Box::new(gen_expr(u, d)?),
+                },
+                1 => ExprKind::Unary {
+                    op: UnOp::Not,
+                    expr: Box::new(gen_expr(u, d)?),
+                },
+                2 => ExprKind::AddrOf(Box::new(gen_expr(u, d)?)),
+                _ => ExprKind::Deref(Box::new(gen_expr(u, d)?)),
             },
             11 => ExprKind::Binary {
                 op: *u.choose(BIN_OPS)?,
@@ -912,9 +937,16 @@ fn gen_qexpr(u: &mut Unstructured<'_>, depth: usize) -> Result<QExpr> {
                 expr: Box::new(gen_qexpr(u, d)?),
                 ty: gen_type_expr(u, d.min(1))?,
             },
-            8 => QExprKind::Unary {
-                op: if u.arbitrary()? { UnOp::Neg } else { UnOp::Not },
-                expr: Box::new(gen_qexpr(u, d)?),
+            8 => match u.int_in_range(0..=2)? {
+                0 => QExprKind::Unary {
+                    op: UnOp::Neg,
+                    expr: Box::new(gen_qexpr(u, d)?),
+                },
+                1 => QExprKind::Unary {
+                    op: UnOp::Not,
+                    expr: Box::new(gen_qexpr(u, d)?),
+                },
+                _ => QExprKind::Deref(Box::new(gen_qexpr(u, d)?)),
             },
             9 => QExprKind::Binary {
                 op: *u.choose(Q_BIN_OPS)?,

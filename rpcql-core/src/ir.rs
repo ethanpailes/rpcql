@@ -18,6 +18,9 @@ pub struct LocalDef {
     pub name: String,
     pub ty: Type,
     pub mutable: bool,
+    /// True if `&local` (or `&local.field`) was taken, requiring an arena cell for aliasing.
+    #[serde(default)]
+    pub escaped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,9 +82,13 @@ pub enum StmtIr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LValueIr {
-    pub base: LocalId,
-    pub fields: Vec<String>,
+pub enum LValueIr {
+    Local(LocalId),
+    Deref(Box<LValueIr>),
+    Field {
+        base: Box<LValueIr>,
+        field: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,6 +141,12 @@ pub enum ExprIrKind {
         op: UnOp,
         expr: Box<ExprIr>,
     },
+    /// `&place` referencing an existing `var` arena cell (or dereferenced pointer place).
+    AddrOfPlace(LValueIr),
+    /// `&expr` allocating a fresh arena cell initialized with `expr`.
+    AddrOfValue(Box<ExprIr>),
+    /// `*expr` reading the pointed-to value.
+    Deref(Box<ExprIr>),
     Binary {
         op: BinOp,
         left: Box<ExprIr>,
@@ -271,6 +284,7 @@ pub enum RelOpIr {
 pub enum PathStep {
     Field(String),
     TupleIndex(usize),
+    Deref,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

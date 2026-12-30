@@ -309,6 +309,10 @@ fn arb_type_expr() -> BoxedStrategy<TypeExpr> {
                 kind: TypeExprKind::Rel(Box::new(t)),
                 span: z()
             }),
+            inner.clone().prop_map(|t| TypeExpr {
+                kind: TypeExprKind::Ptr(Box::new(t)),
+                span: z()
+            }),
             (prop::collection::vec(inner.clone(), 0..=2), inner.clone()).prop_map(
                 |(params, ret)| TypeExpr {
                     kind: TypeExprKind::Fn {
@@ -547,6 +551,14 @@ fn arb_expr(depth: usize) -> BoxedStrategy<Expr> {
             },
             span: z(),
         }),
+        arb_expr(d).prop_map(|expr| Expr {
+            kind: ExprKind::AddrOf(Box::new(expr)),
+            span: z(),
+        }),
+        arb_expr(d).prop_map(|expr| Expr {
+            kind: ExprKind::Deref(Box::new(expr)),
+            span: z(),
+        }),
         (arb_binop(true), arb_expr(d), arb_expr(d)).prop_map(|(op, left, right)| Expr {
             kind: ExprKind::Binary {
                 op,
@@ -732,13 +744,25 @@ fn arb_stmt(depth: usize) -> BoxedStrategy<Stmt> {
         (
             arb_ident(),
             prop::collection::vec(arb_ident(), 0..=2),
+            any::<bool>(),
             arb_expr(depth)
         )
-            .prop_map(|(base, fields, value)| Stmt::Assign {
-                base,
-                fields,
-                value,
-                span: z(),
+            .prop_map(|(base, fields, deref, value)| {
+                let mut target = LValue::Local(base);
+                if deref {
+                    target = LValue::Deref(Box::new(target));
+                }
+                for f in fields {
+                    target = LValue::Field {
+                        base: Box::new(target),
+                        field: f,
+                    };
+                }
+                Stmt::Assign {
+                    target,
+                    value,
+                    span: z(),
+                }
             }),
         prop::option::of(arb_expr(depth)).prop_map(|value| Stmt::Return { value, span: z() }),
         Just(Stmt::Break(z())),

@@ -3,10 +3,12 @@ resolver = "2"
 members = [
     "rpcql-core",
     "rpcql-compiler",
+    "rpcql-interp",
 ]
 default-members = [
     "rpcql-core",
     "rpcql-compiler",
+    "rpcql-interp",
 ]
 exclude = [
     "fuzz",
