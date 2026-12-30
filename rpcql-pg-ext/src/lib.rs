@@ -9,20 +9,21 @@ use rpcql_core::{
 };
 use rpcql_interp::Interpreter;
 use rpcql_pg::{
-    decode_query_args_json, verify_pg_schema, PgColumnInfo, PgDialect, PgRuntime, PgScalar,
-    PG_INTROSPECT_SQL,
+    attach_full_schema_hint, decode_query_args_json, verify_module_pg_schema, PgColumnInfo,
+    PgDialect, PgRuntime, PgScalar, PG_INTROSPECT_SQL,
 };
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 ::pgrx::pg_module_magic!(name, version);
 
 thread_local! {
-    /// Modules whose compile-time schema has already been verified in this PostgreSQL backend.
-    /// Verification runs lazily on first use in a backend rather than in `_PG_init()` because
-    /// `_PG_init()` has no database connection under `shared_preload_libraries` (and
+    /// Maps each module name to the SHA-256 content hash of the `CompiledModule` whose schema
+    /// was last verified in this PostgreSQL backend. Verification runs lazily on first use (and
+    /// again whenever the module's stored content hash changes) rather than in `_PG_init()`,
+    /// because `_PG_init()` has no database connection under `shared_preload_libraries` (and
     /// `rpcql.modules` may not exist yet during `CREATE EXTENSION`).
-    static VERIFIED_MODULES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static VERIFIED_MODULES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 pgrx::extension_sql!(
@@ -59,16 +60,20 @@ mod rpcql {
         pgrx::iter::SetOfIterator::new(rows)
     }
 
-    /// Verifies that the live PostgreSQL catalog matches the compile-time schema stored in
-    /// `module_name`, raising a PostgreSQL `ERROR` if any table or column has drifted.
-    /// Always re-checks the catalog (bypassing the per-backend cache) and updates the cache.
+    /// Verifies that the live PostgreSQL catalog is compatible with `module_name`'s
+    /// `referenced_schema` (ignoring extra columns and allowing `Maybe<T>` -> `T`), raising a
+    /// PostgreSQL `ERROR` on mismatch. Always bypasses and updates the per-backend cache.
     #[pg_extern(name = "check_schema", stable)]
     fn rpcql_check_schema(module_name: &str) {
-        let res = crate::load_module(module_name)
-            .and_then(|m| crate::verify_live_schema(&m.schema));
+        let res = crate::load_module(module_name).and_then(|(m, hash)| {
+            crate::verify_live_module_schema(&m)?;
+            Ok(hash)
+        });
         match res {
-            Ok(()) => {
-                crate::VERIFIED_MODULES.with(|m| m.borrow_mut().insert(module_name.to_string()));
+            Ok(hash) => {
+                crate::VERIFIED_MODULES.with(|m| {
+                    m.borrow_mut().insert(module_name.to_string(), hash);
+                });
             }
             Err(msg) => {
                 crate::VERIFIED_MODULES.with(|m| m.borrow_mut().remove(module_name));
@@ -78,13 +83,21 @@ mod rpcql {
     }
 }
 
-fn ensure_schema_verified(module_name: &str, expected: &Catalog) -> Result<(), String> {
-    let already_verified = VERIFIED_MODULES.with(|m| m.borrow().contains(module_name));
+fn ensure_schema_verified(
+    module_name: &str,
+    content_hash: &str,
+    module: &CompiledModule,
+) -> Result<(), String> {
+    let already_verified = VERIFIED_MODULES
+        .with(|m| m.borrow().get(module_name).map(String::as_str) == Some(content_hash));
     if already_verified {
         return Ok(());
     }
-    verify_live_schema(expected)?;
-    VERIFIED_MODULES.with(|m| m.borrow_mut().insert(module_name.to_string()));
+    verify_live_module_schema(module)?;
+    VERIFIED_MODULES.with(|m| {
+        m.borrow_mut()
+            .insert(module_name.to_string(), content_hash.to_string());
+    });
     Ok(())
 }
 
@@ -93,8 +106,8 @@ fn exec_inner(
     query_name: &str,
     args_json: serde_json::Value,
 ) -> Result<Vec<pgrx::JsonB>, String> {
-    let module = load_module(module_name)?;
-    ensure_schema_verified(module_name, &module.schema)?;
+    let (module, content_hash) = load_module(module_name)?;
+    ensure_schema_verified(module_name, &content_hash, &module)?;
 
     let query = module
         .queries
@@ -136,7 +149,7 @@ fn exec_inner(
     })
 }
 
-fn load_module(module_name: &str) -> Result<CompiledModule, String> {
+fn load_module(module_name: &str) -> Result<(CompiledModule, String), String> {
     let payload_json = load_module_payload(module_name)?;
     let module: CompiledModule = serde_json::from_value(payload_json)
         .map_err(|e| format!("failed to deserialize module `{module_name}`: {e}"))?;
@@ -152,15 +165,18 @@ fn load_module(module_name: &str) -> Result<CompiledModule, String> {
             module.dialect
         ));
     }
-    Ok(module)
+    let hash = module
+        .content_hash()
+        .map_err(|e| format!("failed to hash module `{module_name}`: {e}"))?;
+    Ok((module, hash))
 }
 
-fn verify_live_schema(expected: &Catalog) -> Result<(), String> {
-    if expected.tables.is_empty() {
-        return Ok(());
+fn introspect_tables(catalog: &Catalog) -> Result<Vec<PgColumnInfo>, String> {
+    if catalog.tables.is_empty() {
+        return Ok(Vec::new());
     }
-    let table_names: Vec<String> = expected.tables.keys().cloned().collect();
-    let cols = pgrx::Spi::connect(|client| {
+    let table_names: Vec<String> = catalog.tables.keys().cloned().collect();
+    pgrx::Spi::connect(|client| {
         let args = [pgrx::datum::DatumWithOid::from(table_names)];
         let table = client
             .select(PG_INTROSPECT_SQL, None, &args)
@@ -196,8 +212,18 @@ fn verify_live_schema(expected: &Catalog) -> Result<(), String> {
             });
         }
         Ok::<_, String>(out)
-    })?;
-    verify_pg_schema(expected, &cols).map_err(|e| e.to_string())
+    })
+}
+
+fn verify_live_module_schema(module: &CompiledModule) -> Result<(), String> {
+    let cols = introspect_tables(&module.referenced_schema)?;
+    if let Err(mut err) = verify_module_pg_schema(module, &cols) {
+        if let Ok(full_cols) = introspect_tables(&module.schema) {
+            attach_full_schema_hint(&mut err, &module.schema, &full_cols);
+        }
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 fn load_module_payload(module_name: &str) -> Result<serde_json::Value, String> {
@@ -358,13 +384,19 @@ CREATE TABLE users (
     user_id BIGSERIAL PRIMARY KEY,
     name TEXT NOT NULL,
     status user_status NOT NULL,
-    age INT
+    age INT,
+    bio TEXT
 );
 
 CREATE TABLE orders (
     order_id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL,
     amount INT NOT NULL
+);
+
+CREATE TABLE audit_log (
+    id INT PRIMARY KEY,
+    detail TEXT NOT NULL
 );
 "#;
 
@@ -414,12 +446,12 @@ query search(pat: text) {
 }
 
 query cte_setop() {
-    let active = users.filter(\u -> u.status == "active");
+    let active = users.filter(\u -> u.status == "active").map(\u -> { user_id: u.user_id, name: u.name });
     active.union(active).sort(:user_id asc).map(\u -> { name: u.name })
 }
 "#;
 
-    fn install_fixture(module_name: &str) -> rpcql_core::Catalog {
+    fn install_fixture(module_name: &str) -> rpcql_core::CompiledModule {
         pgrx::Spi::run(TEST_DDL).unwrap();
         pgrx::Spi::run(
             r#"
@@ -439,7 +471,7 @@ INSERT INTO orders (order_id, user_id, amount) VALUES
         let compiled = rpcql_compiler::compile(TEST_SRC, &cat, &PgDialect).unwrap();
         let wrappers = emit_sql_wrappers(module_name, &compiled.module).unwrap();
         pgrx::Spi::run(&wrappers).unwrap();
-        cat
+        compiled.module
     }
 
     #[pg_test]
@@ -522,65 +554,79 @@ INSERT INTO orders (order_id, user_id, amount) VALUES
     }
 
     #[pg_test]
-    fn schema_verification_detects_all_drift_kinds() {
-        let cat = install_fixture("drift_mod");
-        crate::verify_live_schema(&cat).unwrap();
+    fn schema_verification_rollout_safety_and_drift() {
+        let module = install_fixture("drift_mod");
+        crate::verify_live_module_schema(&module).unwrap();
 
         // Extra unrelated table is ignored.
         pgrx::Spi::run("CREATE TABLE unrelated_tbl (x INT);").unwrap();
-        crate::verify_live_schema(&cat).unwrap();
+        crate::verify_live_module_schema(&module).unwrap();
 
-        // Extra column on tracked table.
+        // Safe rollout changes: adding a column, dropping an unreferenced column/table,
+        // and narrowing Maybe<T> -> T all pass (even on a fresh backend).
         pgrx::Spi::run("ALTER TABLE users ADD COLUMN nickname TEXT;").unwrap();
-        let err = crate::verify_live_schema(&cat).unwrap_err();
-        assert!(err.contains("unexpected column `users.nickname`"), "got: {err}");
+        pgrx::Spi::run("ALTER TABLE users DROP COLUMN bio;").unwrap();
+        pgrx::Spi::run("DROP TABLE audit_log;").unwrap();
+        pgrx::Spi::run("UPDATE users SET age = 0 WHERE age IS NULL;").unwrap();
+        pgrx::Spi::run("ALTER TABLE users ALTER COLUMN age SET NOT NULL;").unwrap();
+        crate::verify_live_module_schema(&module).unwrap();
 
-        // Nullability flip (NOT NULL -> nullable).
+        // Executing a fresh (never-verified) module after safe rollout succeeds.
+        let c = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.by_ids(ARRAY[1]::bigint[])")
+            .unwrap();
+        assert_eq!(c, Some(1));
+
+        // Breaking changes on referenced columns/tables fail, with a hint about additional
+        // full-schema incompatibilities (here: missing `users.bio` and `audit_log`).
         pgrx::Spi::run("ALTER TABLE users ALTER COLUMN name DROP NOT NULL;").unwrap();
-        let err = crate::verify_live_schema(&cat).unwrap_err();
+        let err = crate::verify_live_module_schema(&module).unwrap_err();
         assert!(err.contains("column `users.name` type mismatch"), "got: {err}");
+        assert!(err.contains("2 additional differences"), "got: {err}");
 
-        // Type change (INT -> TEXT).
         pgrx::Spi::run("ALTER TABLE orders ALTER COLUMN amount TYPE TEXT;").unwrap();
-        let err = crate::verify_live_schema(&cat).unwrap_err();
+        let err = crate::verify_live_module_schema(&module).unwrap_err();
         assert!(err.contains("column `orders.amount` type mismatch"), "got: {err}");
 
-        // Dropped column.
         pgrx::Spi::run("ALTER TABLE users DROP COLUMN age;").unwrap();
-        let err = crate::verify_live_schema(&cat).unwrap_err();
+        let err = crate::verify_live_module_schema(&module).unwrap_err();
         assert!(err.contains("missing column `users.age`"), "got: {err}");
 
-        // Dropped table.
         pgrx::Spi::run("DROP TABLE orders;").unwrap();
-        let err = crate::verify_live_schema(&cat).unwrap_err();
+        let err = crate::verify_live_module_schema(&module).unwrap_err();
         assert!(err.contains("missing table `orders`"), "got: {err}");
     }
 
     #[pg_test(
         error = "rpcql: database schema does not match compiled module (1 mismatch):\n  - missing column `users.age` (expected `Maybe<int>`)"
     )]
-    fn exec_fails_fast_when_schema_drifts() {
+    fn exec_fails_fast_when_referenced_column_drifts() {
         install_fixture("fail_fast_mod");
         pgrx::Spi::run("ALTER TABLE users DROP COLUMN age;").unwrap();
         let _ = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.by_ids(ARRAY[1]::bigint[])");
     }
 
     #[pg_test]
-    fn schema_verified_once_per_backend() {
-        let cat = install_fixture("once_mod");
-        // First execution verifies and caches the module for this backend.
+    fn schema_verified_once_per_backend_and_invalidated_by_content_hash() {
+        let mut module = install_fixture("once_mod");
         let c1 = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.by_ids(ARRAY[1]::bigint[])")
             .unwrap();
         assert_eq!(c1, Some(1));
 
-        // Subsequent execution does not re-verify the schema.
-        pgrx::Spi::run("ALTER TABLE users ADD COLUMN unindexed_extra TEXT;").unwrap();
+        // Dropping a referenced column `age` is not re-checked while the module hash is unchanged.
+        pgrx::Spi::run("ALTER TABLE users DROP COLUMN age;").unwrap();
         let c2 = pgrx::Spi::get_one::<i64>("SELECT count(*) FROM rpcql.by_ids(ARRAY[1]::bigint[])")
             .unwrap();
         assert_eq!(c2, Some(1));
 
-        // Explicit verification still detects the drift.
-        assert!(crate::verify_live_schema(&cat).is_err());
+        // Updating the stored module changes its content hash, triggering re-verification.
+        module.queries[0].doc = Some("Updated doc".to_string());
+        let updated_json = serde_json::to_string(&module).unwrap();
+        pgrx::Spi::run(&format!(
+            "UPDATE rpcql.modules SET payload = '{updated_json}'::jsonb WHERE name = 'once_mod'"
+        ))
+        .unwrap();
+        let err = crate::exec_inner("once_mod", "by_ids", serde_json::json!([[1]])).unwrap_err();
+        assert!(err.contains("missing column `users.age`"), "got: {err}");
     }
 }
 

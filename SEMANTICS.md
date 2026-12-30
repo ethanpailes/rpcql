@@ -11,7 +11,7 @@ rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type c
 1. **Static Checking (Compile Time)**
    The compiler parses the module, resolves `import` declarations against the host database catalog, checks all types, staging boundaries, and aggregate contexts, and rejects ill-typed programs before executing any code.
 2. **Script Phase**
-   The caller invokes a `query` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (an abstract query plan/IR). No database tables are read or mutated during this phase.
+   The caller invokes a `query` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (an abstract query plan/IR). No database tables are read or mutated during this phase. Every top-level `query` must return an **explicitly projected** column list (e.g. constructed via a record literal in `map`, `group_by`, `aggregate`, or a projecting `join`, optionally followed by `filter`, `sort`, `limit`, `offset`, `distinct`, set operations, or record updates on an already-explicit relation); unprojected table scans (`SELECT *`) are permitted only in intermediate expressions and helper `fn`s, not as top-level `query` results.
 3. **Query Phase**
    The host engine compiles (e.g. lowers to SQL) and executes the returned relation expression against the live database, returning the resulting multiset of records.
 

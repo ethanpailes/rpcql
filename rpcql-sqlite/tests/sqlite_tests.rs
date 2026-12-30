@@ -196,11 +196,15 @@ import table a;
 import table b;
 
 query full() {
-    a.outer_join(b, \(x, y) -> x.k == y.k).sort(:k asc)
+    a.outer_join(b, \(x, y) -> x.k == y.k)
+        .sort(:k asc)
+        .map(\r -> { k: r.k, va: r.va, vb: r.vb })
 }
 
 query right_j() {
-    a.right_join(b, \(x, y) -> x.k == y.k).sort(:k asc)
+    a.right_join(b, \(x, y) -> x.k == y.k)
+        .sort(:k asc)
+        .map(\r -> { k: r.k, va: r.va, vb: r.vb })
 }
 "#;
     let rows = run(&conn, &cat, src, "full", vec![]);
@@ -228,7 +232,7 @@ fn in_list_empty_and_nonempty_dynamic_or_and_sql_injection_safety() {
 import table users;
 
 query by_ids(ids: List<int>) {
-    users.filter(\u -> u.user_id in ids).sort(:user_id asc)
+    users.filter(\u -> u.user_id in ids).sort(:user_id asc).map(\u -> { user_id: u.user_id, name: u.name })
 }
 
 query by_names(names: List<text>) {
@@ -237,15 +241,15 @@ query by_names(names: List<text>) {
         let prev = pred;
         pred = \u -> prev(u) || u.name == n;
     }
-    users.filter(pred).sort(:user_id asc)
+    users.filter(pred).sort(:user_id asc).map(\u -> { user_id: u.user_id, name: u.name })
 }
 
 query by_name(n: text) {
-    users.filter(\u -> u.name == n)
+    users.filter(\u -> u.name == n).map(\u -> { user_id: u.user_id, name: u.name })
 }
 
 query starts_a() {
-    users.filter(\u -> like(u.name, "a%"))
+    users.filter(\u -> like(u.name, "a%")).map(\u -> { user_id: u.user_id, name: u.name })
 }
 "#;
     let rows = run(&conn, &cat, src, "by_ids", vec![Value::List(vec![int(3), int(1)])]);

@@ -7,12 +7,22 @@ use serde::{Deserialize, Serialize};
 pub struct CompiledModule {
     pub format_version: u32,
     pub dialect: String,
-    /// Schema catalog captured at compile time for runtime verification against the live database.
+    /// Full schema catalog captured at compile time (for strict checks and mismatch diagnostics).
     pub schema: Catalog,
+    /// Subset of `schema` (tables and columns) actually referenced by this module's queries.
+    pub referenced_schema: Catalog,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub functions: Vec<ScriptFn>,
     pub queries: Vec<ScriptQuery>,
+}
+
+impl CompiledModule {
+    /// Returns a deterministic SHA-256 hex digest of this module's canonical JSON serialization.
+    pub fn content_hash(&self) -> Result<String, serde_json::Error> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(crate::hash::sha256_hex(&bytes))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

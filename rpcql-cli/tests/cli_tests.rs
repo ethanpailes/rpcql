@@ -25,7 +25,7 @@ import table items;
 
 /// Fetch a single item by id.
 query get_item(id: int) {
-    items.filter(\i -> i.id == id)
+    items.filter(\i -> i.id == id).map(\i -> { id: i.id, title: i.title })
 }
 "#,
     )
@@ -98,7 +98,7 @@ import table items;
 
 /// Fetch active items by ids.
 query get_items(ids: List<int>) {
-    items.filter(\i -> !i.archived && i.id in ids)
+    items.filter(\i -> !i.archived && i.id in ids).map(\i -> { id: i.id })
 }
 "#,
     )
@@ -138,6 +138,10 @@ query get_items(ids: List<int>) {
     assert_eq!(module.dialect, "postgres");
     let items_tbl = module.schema.get("items").unwrap();
     assert_eq!(items_tbl.columns.get("archived"), Some(&rpcql_core::Type::bool()));
+    let ref_tbl = module.referenced_schema.get("items").unwrap();
+    assert!(ref_tbl.columns.contains_key("id"));
+    assert!(ref_tbl.columns.contains_key("archived"));
+    assert!(!ref_tbl.columns.contains_key("title"));
 
     let wrappers = fs::read_to_string(&sql_path).unwrap();
     assert!(wrappers.contains("INSERT INTO rpcql.modules"));

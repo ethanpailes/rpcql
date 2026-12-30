@@ -1,3 +1,4 @@
+pub mod analysis;
 #[cfg(feature = "arbitrary")]
 pub mod arbitrary_ast;
 pub mod ast;

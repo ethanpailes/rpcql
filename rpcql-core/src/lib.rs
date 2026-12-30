@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod dialect;
+pub mod hash;
 pub mod interface;
 pub mod ir;
 pub mod ops;
@@ -7,6 +8,7 @@ pub mod span;
 pub mod types;
 
 pub use catalog::{Catalog, SchemaMismatch, SchemaMismatchError, TableSchema, FORMAT_VERSION};
+pub use hash::sha256_hex;
 pub use dialect::{
     Dialect, DialectError, FnSig, HostRuntime, MockDialect, ParamBinding, ParamShape, SqlQuery,
 };

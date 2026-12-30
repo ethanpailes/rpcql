@@ -3,7 +3,7 @@ use rpcql_core::{
     RelNode, RelNodeKind, RowId, ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp,
     UnknownsOrder,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// Lowers a callback-free `RelGraph` into parameterized PostgreSQL SQL (`$1, $2, ...`).
@@ -31,11 +31,14 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         .map(|&id| (id, format!("__cte_{}", id.0)))
         .collect();
 
+    let needed_cols = compute_needed_cols(graph)?;
+
     let mut emitter = Emitter {
         graph,
         param_shapes,
         cte_names,
         emitted_ctes: HashSet::new(),
+        needed_cols,
         bindings: Vec::new(),
         next_alias: 0,
     };
@@ -55,7 +58,7 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         sql.push(' ');
     }
 
-    let root_sql = emitter.emit_node_ref(graph.root)?;
+    let root_sql = emitter.emit_node_ref(graph.root, None)?;
     sql.push_str(&root_sql);
 
     Ok(SqlQuery {
@@ -100,6 +103,7 @@ struct Emitter<'a> {
     param_shapes: &'a [ParamShape],
     cte_names: HashMap<RelId, String>,
     emitted_ctes: HashSet<RelId>,
+    needed_cols: HashMap<RelId, BTreeSet<String>>,
     bindings: Vec<ParamBinding>,
     next_alias: u32,
 }
@@ -111,17 +115,45 @@ impl<'a> Emitter<'a> {
         format!("_s{id}")
     }
 
-    fn emit_node_ref(&mut self, id: RelId) -> Result<String, DialectError> {
+    fn node_cols(&self, id: RelId) -> Vec<String> {
+        self.needed_cols
+            .get(&id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn emit_node_ref(
+        &mut self,
+        id: RelId,
+        only_cols: Option<&[String]>,
+    ) -> Result<String, DialectError> {
         if self.emitted_ctes.contains(&id) {
             let name = &self.cte_names[&id];
-            return Ok(format!("SELECT * FROM {}", quote_ident(name)));
+            let select = match only_cols {
+                Some(cols) => select_cols_plain(cols),
+                None => select_cols_plain(&self.node_cols(id)),
+            };
+            return Ok(format!("SELECT {select} FROM {}", quote_ident(name)));
         }
-        self.emit_node_inline(id)
+        let inner = self.emit_node_inline(id)?;
+        if let Some(cols) = only_cols {
+            let full = self.node_cols(id);
+            if cols != full.as_slice() {
+                let alias = self.fresh_alias();
+                return Ok(format!(
+                    "SELECT {} FROM ({inner}) AS {}",
+                    select_cols_qualified(&alias, cols),
+                    quote_ident(&alias)
+                ));
+            }
+        }
+        Ok(inner)
     }
 
     fn emit_node_inline(&mut self, id: RelId) -> Result<String, DialectError> {
         let n = node(self.graph, id);
-        let cols = record_columns(&n.row_type);
+        let cols = self.node_cols(id);
+        let col_set: HashSet<&str> = cols.iter().map(String::as_str).collect();
         match &n.kind {
             RelNodeKind::Scan { table } => {
                 let select = select_cols_plain(&cols);
@@ -129,7 +161,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Filter { input, row, pred } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let where_sql = self.emit_scalar(pred, &rows)?;
@@ -141,11 +173,11 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Map { input, row, proj } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &rows)?;
+                let select = self.emit_select_map(&fields, &col_set, &rows)?;
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
@@ -163,15 +195,15 @@ impl<'a> Emitter<'a> {
             } => {
                 let l_alias = row_alias(*left_row);
                 let r_alias = row_alias(*right_row);
-                let l_sub = self.emit_node_ref(*left)?;
-                let r_sub = self.emit_node_ref(*right)?;
+                let l_sub = self.emit_node_ref(*left, None)?;
+                let r_sub = self.emit_node_ref(*right, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*left_row, l_alias.clone());
                 rows.insert(*right_row, r_alias.clone());
 
                 let select = if let Some(p) = proj {
                     let fields = expand_record(p)?;
-                    self.emit_select_map(&fields, &rows)?
+                    self.emit_select_map(&fields, &col_set, &rows)?
                 } else if cols.is_empty() {
                     "1 AS \"__empty\"".to_string()
                 } else {
@@ -238,11 +270,11 @@ impl<'a> Emitter<'a> {
                 proj,
             } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &rows)?;
+                let select = self.emit_select_map(&fields, &col_set, &rows)?;
                 let group_by: Vec<String> = keys
                     .iter()
                     .map(|k| format!("{}.{}", quote_ident(&alias), quote_ident(k)))
@@ -255,11 +287,11 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Aggregate { input, row, proj } => {
                 let alias = row_alias(*row);
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &rows)?;
+                let select = self.emit_select_map(&fields, &col_set, &rows)?;
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
@@ -267,7 +299,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Sort { input, keys } => {
                 let alias = self.fresh_alias();
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let select = select_cols_qualified(&alias, &cols);
                 let order: Vec<String> = keys
                     .iter()
@@ -291,7 +323,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Limit { input, count } => {
                 let alias = self.fresh_alias();
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, Some(&cols))?;
                 Ok(format!(
                     "SELECT * FROM ({sub}) AS {} LIMIT {count}",
                     quote_ident(&alias)
@@ -299,7 +331,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Offset { input, count } => {
                 let alias = self.fresh_alias();
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, Some(&cols))?;
                 Ok(format!(
                     "SELECT * FROM ({sub}) AS {} OFFSET {count}",
                     quote_ident(&alias)
@@ -307,7 +339,7 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Distinct { input } => {
                 let alias = self.fresh_alias();
-                let sub = self.emit_node_ref(*input)?;
+                let sub = self.emit_node_ref(*input, None)?;
                 let select = select_cols_qualified(&alias, &cols);
                 Ok(format!(
                     "SELECT DISTINCT {select} FROM ({sub}) AS {}",
@@ -317,8 +349,15 @@ impl<'a> Emitter<'a> {
             RelNodeKind::SetOp { kind, left, right } => {
                 let la = self.fresh_alias();
                 let ra = self.fresh_alias();
-                let l_sub = self.emit_node_ref(*left)?;
-                let r_sub = self.emit_node_ref(*right)?;
+                let branch_cols: Option<&[String]> = if matches!(kind, SetOpKind::UnionAll) {
+                    Some(&cols)
+                } else {
+                    None
+                };
+                let all_cols = record_columns(&n.row_type);
+                let req = branch_cols.unwrap_or(&all_cols);
+                let l_sub = self.emit_node_ref(*left, Some(req))?;
+                let r_sub = self.emit_node_ref(*right, Some(req))?;
                 let op = match kind {
                     SetOpKind::Union => "UNION",
                     SetOpKind::UnionAll => "UNION ALL",
@@ -338,15 +377,19 @@ impl<'a> Emitter<'a> {
     fn emit_select_map(
         &mut self,
         fields: &BTreeMap<String, ScalarIr>,
+        keep: &HashSet<&str>,
         rows: &HashMap<RowId, String>,
     ) -> Result<String, DialectError> {
-        if fields.is_empty() {
-            return Ok("1 AS \"__empty\"".to_string());
-        }
         let mut parts = Vec::with_capacity(fields.len());
         for (name, expr) in fields {
+            if !keep.contains(name.as_str()) {
+                continue;
+            }
             let e = self.emit_scalar(expr, rows)?;
             parts.push(format!("{e} AS {}", quote_ident(name)));
+        }
+        if parts.is_empty() {
+            return Ok("1 AS \"__empty\"".to_string());
         }
         Ok(parts.join(", "))
     }
@@ -598,4 +641,188 @@ fn row_alias(row: RowId) -> String {
 
 pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Computes the minimal set of columns required from each `RelNode` so unreferenced columns
+/// are pruned from `Scan` and intermediate subqueries (and dropping an unread column on a live
+/// table does not break SQL execution).
+fn compute_needed_cols(graph: &RelGraph) -> Result<HashMap<RelId, BTreeSet<String>>, DialectError> {
+    let mut needed: HashMap<RelId, BTreeSet<String>> = HashMap::new();
+    let root_cols: BTreeSet<String> = record_columns(&node(graph, graph.root).row_type)
+        .into_iter()
+        .collect();
+    needed.insert(graph.root, root_cols);
+
+    for raw_id in (0..graph.nodes.len()).rev() {
+        let id = RelId(raw_id as u32);
+        let Some(out) = needed.get(&id).cloned() else {
+            continue;
+        };
+        let n = node(graph, id);
+        match &n.kind {
+            RelNodeKind::Scan { .. } => {}
+            RelNodeKind::Filter { input, row, pred } => {
+                let req = needed.entry(*input).or_default();
+                req.extend(out);
+                collect_scalar_cols(pred, *row, req);
+            }
+            RelNodeKind::Sort { input, keys } => {
+                let req = needed.entry(*input).or_default();
+                req.extend(out);
+                for k in keys {
+                    req.insert(k.field.clone());
+                }
+            }
+            RelNodeKind::Limit { input, .. } | RelNodeKind::Offset { input, .. } => {
+                needed.entry(*input).or_default().extend(out);
+            }
+            RelNodeKind::Distinct { input } => {
+                let all = record_columns(&node(graph, *input).row_type);
+                needed.entry(*input).or_default().extend(all);
+            }
+            RelNodeKind::Map { input, row, proj } => {
+                let fields = expand_record(proj)?;
+                let req = needed.entry(*input).or_default();
+                for (k, expr) in &fields {
+                    if out.contains(k) {
+                        collect_scalar_cols(expr, *row, req);
+                    }
+                }
+            }
+            RelNodeKind::GroupBy {
+                input,
+                row,
+                keys,
+                proj,
+            } => {
+                let fields = expand_record(proj)?;
+                let req = needed.entry(*input).or_default();
+                req.extend(keys.iter().cloned());
+                for (k, expr) in &fields {
+                    if out.contains(k) {
+                        collect_scalar_cols(expr, *row, req);
+                    }
+                }
+            }
+            RelNodeKind::Aggregate { input, row, proj } => {
+                let fields = expand_record(proj)?;
+                let req = needed.entry(*input).or_default();
+                for (k, expr) in &fields {
+                    if out.contains(k) {
+                        collect_scalar_cols(expr, *row, req);
+                    }
+                }
+            }
+            RelNodeKind::Join {
+                left,
+                right,
+                left_row,
+                right_row,
+                pred,
+                proj,
+                merged_keys,
+                ..
+            } => {
+                let mut l_req = BTreeSet::new();
+                let mut r_req = BTreeSet::new();
+                if let Some(p) = pred {
+                    collect_scalar_cols(p, *left_row, &mut l_req);
+                    collect_scalar_cols(p, *right_row, &mut r_req);
+                }
+                if let Some(p) = proj {
+                    let fields = expand_record(p)?;
+                    for (k, expr) in &fields {
+                        if out.contains(k) {
+                            collect_scalar_cols(expr, *left_row, &mut l_req);
+                            collect_scalar_cols(expr, *right_row, &mut r_req);
+                        }
+                    }
+                } else {
+                    let merged_set: HashSet<&str> =
+                        merged_keys.iter().map(|(k, _)| k.as_str()).collect();
+                    let l_cols: HashSet<String> =
+                        record_columns(&node(graph, *left).row_type)
+                            .into_iter()
+                            .collect();
+                    for c in &out {
+                        if merged_set.contains(c.as_str()) {
+                            l_req.insert(c.clone());
+                            r_req.insert(c.clone());
+                        } else if l_cols.contains(c) {
+                            l_req.insert(c.clone());
+                        } else {
+                            r_req.insert(c.clone());
+                        }
+                    }
+                }
+                needed.entry(*left).or_default().extend(l_req);
+                needed.entry(*right).or_default().extend(r_req);
+            }
+            RelNodeKind::SetOp { kind, left, right } => {
+                if matches!(kind, SetOpKind::UnionAll) {
+                    needed.entry(*left).or_default().extend(out.iter().cloned());
+                    needed.entry(*right).or_default().extend(out);
+                } else {
+                    let all = record_columns(&n.row_type);
+                    needed.entry(*left).or_default().extend(all.iter().cloned());
+                    needed.entry(*right).or_default().extend(all);
+                }
+            }
+        }
+    }
+    Ok(needed)
+}
+
+fn collect_scalar_cols(s: &ScalarIr, target_row: RowId, out: &mut BTreeSet<String>) {
+    match &s.kind {
+        ScalarIrKind::Col { row, field } if *row == target_row => {
+            out.insert(field.clone());
+        }
+        ScalarIrKind::Unary { expr, .. }
+        | ScalarIrKind::IsUnknown(expr)
+        | ScalarIrKind::InCapture { expr, .. }
+        | ScalarIrKind::InParam { expr, .. } => collect_scalar_cols(expr, target_row, out),
+        ScalarIrKind::Binary { left, right, .. } => {
+            collect_scalar_cols(left, target_row, out);
+            collect_scalar_cols(right, target_row, out);
+        }
+        ScalarIrKind::InList { expr, items } => {
+            collect_scalar_cols(expr, target_row, out);
+            for it in items {
+                collect_scalar_cols(it, target_row, out);
+            }
+        }
+        ScalarIrKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_scalar_cols(cond, target_row, out);
+            collect_scalar_cols(then_expr, target_row, out);
+            collect_scalar_cols(else_expr, target_row, out);
+        }
+        ScalarIrKind::HostCall { args, .. } | ScalarIrKind::CallbackCall { args, .. } => {
+            for a in args {
+                collect_scalar_cols(a, target_row, out);
+            }
+        }
+        ScalarIrKind::Agg { arg: Some(a), .. } => collect_scalar_cols(a, target_row, out),
+        ScalarIrKind::RecordLit(items) => {
+            for (_, e) in items {
+                collect_scalar_cols(e, target_row, out);
+            }
+        }
+        ScalarIrKind::RecordUpdate { base, assigns, .. } => {
+            collect_scalar_cols(base, target_row, out);
+            for (_, e) in assigns {
+                collect_scalar_cols(e, target_row, out);
+            }
+        }
+        ScalarIrKind::Col { .. }
+        | ScalarIrKind::Row(_)
+        | ScalarIrKind::Literal(_)
+        | ScalarIrKind::Capture(_)
+        | ScalarIrKind::Param(_)
+        | ScalarIrKind::Agg { arg: None, .. } => {}
+    }
 }

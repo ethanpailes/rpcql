@@ -57,10 +57,11 @@ impl Catalog {
         self.tables.get(name)
     }
 
-    /// Compares every table declared in `self` (the compile-time schema) against `actual`
-    /// (the live database schema). Tables present only in `actual` are ignored so unrelated
-    /// database or extension tables do not trigger false mismatches; extra columns on a
-    /// checked table are reported.
+    /// Checks that every table and column declared in `self` is compatibly satisfied by `actual`.
+    /// Tables present only in `actual` and extra columns on existing tables are ignored, and
+    /// narrowing `Maybe<T>` to `T` (e.g. `ALTER COLUMN ... SET NOT NULL`) is allowed.
+    /// Missing tables/columns, incompatible base types, and widening `T` to `Maybe<T>` are
+    /// reported as mismatches.
     pub fn diff(&self, actual: &Catalog) -> Vec<SchemaMismatch> {
         let mut mismatches = Vec::new();
         for (table_name, expected_table) in &self.tables {
@@ -77,7 +78,7 @@ impl Catalog {
                         column: col_name.clone(),
                         expected: expected_ty.clone(),
                     }),
-                    Some(actual_ty) if actual_ty != expected_ty => {
+                    Some(actual_ty) if !is_type_compatible(expected_ty, actual_ty) => {
                         mismatches.push(SchemaMismatch::ColumnTypeMismatch {
                             table: table_name.clone(),
                             column: col_name.clone(),
@@ -88,28 +89,27 @@ impl Catalog {
                     Some(_) => {}
                 }
             }
-            for (col_name, actual_ty) in &actual_table.columns {
-                if !expected_table.columns.contains_key(col_name) {
-                    mismatches.push(SchemaMismatch::ExtraColumn {
-                        table: table_name.clone(),
-                        column: col_name.clone(),
-                        actual: actual_ty.clone(),
-                    });
-                }
-            }
         }
         mismatches
     }
 
-    /// Verifies that every table in `self` matches `actual`, returning all mismatches on failure.
+    /// Verifies that `actual` is compatibly satisfied by `self`, returning all mismatches on failure.
     pub fn verify_against(&self, actual: &Catalog) -> Result<(), SchemaMismatchError> {
         let mismatches = self.diff(actual);
         if mismatches.is_empty() {
             Ok(())
         } else {
-            Err(SchemaMismatchError { mismatches })
+            Err(SchemaMismatchError {
+                mismatches,
+                note: None,
+            })
         }
     }
+}
+
+fn is_type_compatible(expected: &Type, actual: &Type) -> bool {
+    expected == actual
+        || matches!(expected, Type::Maybe(inner) if inner.as_ref() == actual)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,11 +121,6 @@ pub enum SchemaMismatch {
         table: String,
         column: String,
         expected: Type,
-    },
-    ExtraColumn {
-        table: String,
-        column: String,
-        actual: Type,
     },
     ColumnTypeMismatch {
         table: String,
@@ -144,11 +139,6 @@ impl fmt::Display for SchemaMismatch {
                 column,
                 expected,
             } => write!(f, "missing column `{table}.{column}` (expected `{expected}`)"),
-            Self::ExtraColumn {
-                table,
-                column,
-                actual,
-            } => write!(f, "unexpected column `{table}.{column}` of type `{actual}`"),
             Self::ColumnTypeMismatch {
                 table,
                 column,
@@ -165,6 +155,7 @@ impl fmt::Display for SchemaMismatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaMismatchError {
     pub mismatches: Vec<SchemaMismatch>,
+    pub note: Option<String>,
 }
 
 impl fmt::Display for SchemaMismatchError {
@@ -177,6 +168,9 @@ impl fmt::Display for SchemaMismatchError {
         )?;
         for m in &self.mismatches {
             write!(f, "\n  - {m}")?;
+        }
+        if let Some(note) = &self.note {
+            write!(f, "\n  note: {note}")?;
         }
         Ok(())
     }

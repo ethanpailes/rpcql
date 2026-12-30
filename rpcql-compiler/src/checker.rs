@@ -20,12 +20,20 @@ pub fn check_and_lower<D: Dialect>(
     dialect: &D,
 ) -> CompileResult<CompiledModule> {
     let mut checker = Checker::new(catalog, dialect);
-    let module = checker.run(program);
-    if checker.errors.is_empty() {
-        Ok(module)
-    } else {
-        Err(checker.errors)
+    let mut module = checker.run(program);
+    if !checker.errors.is_empty() {
+        return Err(checker.errors);
     }
+    let query_spans: HashMap<&str, Span> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Query(q) => Some((q.name.node.as_str(), q.span)),
+            _ => None,
+        })
+        .collect();
+    module.referenced_schema = crate::analysis::analyze_module(&module, catalog, &query_spans)?;
+    Ok(module)
 }
 
 #[derive(Clone, Copy)]
@@ -870,6 +878,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             format_version: FORMAT_VERSION,
             dialect: self.dialect.name().to_string(),
             schema: self.catalog.clone(),
+            referenced_schema: Catalog::new(),
             structs,
             enums,
             functions,

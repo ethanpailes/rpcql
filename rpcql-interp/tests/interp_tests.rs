@@ -191,7 +191,7 @@ query snapshot() {
     let q1 = users.filter(\u -> u.id == x);
     x = 20;
     let q2 = users.filter(\u -> u.id == x);
-    q1.union_all(q2)
+    q1.union_all(q2).map(\u -> { id: u.id })
 }
 "#,
     );
@@ -300,7 +300,7 @@ query find(names: List<string>, ids: List<int>) {
         let prev = pred;
         pred = \u -> prev(u) || u.name == name;
     }
-    users.filter(\u -> pred(u) && u.id in ids)
+    users.map(\u -> { id: u.id, name: u.name }).filter(\u -> pred(u) && u.id in ids)
 }
 "#;
     let out = run_query(
@@ -401,8 +401,8 @@ fn runtime_errors_and_budgets() {
         r#"
 import table users;
 
-query neg_lim(n: int) { users.limit(n) }
-query neg_off(n: int) { users.offset(n) }
+query neg_lim(n: int) { users.map(\u -> { id: u.id }).limit(n) }
+query neg_off(n: int) { users.map(\u -> { id: u.id }).offset(n) }
 
 fn div_zero() -> int { 10 / 0 }
 
@@ -421,7 +421,7 @@ query blowup() {
         f = \u -> prev(u) + prev(u);
         i = i + 1;
     }
-    users.filter(\u -> f(u) > 0)
+    users.filter(\u -> f(u) > 0).map(\u -> { id: u.id })
 }
 "#,
     );
@@ -518,7 +518,7 @@ query ptr_capture() {
     var ids = [1, 2];
     let ip = &ids;
     let q2 = q.filter(\u -> u.id >= *p && u.id in *ip);
-    q1.union_all(q2)
+    q1.union_all(q2).map(\u -> { id: u.id })
 }
 
 fn alloc_loop() {

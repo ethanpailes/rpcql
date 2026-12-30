@@ -240,7 +240,8 @@ fn noop() {
 
 query q(n: int) {
     noop();
-    if is_even(n) { users } else { users.filter(\u -> u.active) }
+    let r = if is_even(n) { users } else { users.filter(\u -> u.active) };
+    r.map(\u -> { id: u.id })
 }
 "#);
 }
@@ -323,7 +324,7 @@ query q(f: Filter) {
         && u.name in ["alice", "bob"]
         && u.age in f.maybe_ages
         && u.id in []
-    )
+    ).map(\u -> { id: u.id })
 }
 "#);
 
@@ -456,9 +457,9 @@ query q(f: Filter, lim: Maybe<int>) {
         out = out.filter(\u -> u.age >= a);
     }
     let n = lim else {
-        return out;
+        return out.map(\u -> { id: u.id });
     };
-    out.limit(n)
+    out.limit(n).map(\u -> { id: u.id })
 }
 "#);
 
@@ -508,7 +509,7 @@ query q() {
     import schema::*;
     // Explicit local shadows wildcard table `orders`.
     let orders = 5;
-    only_active(users).limit(orders)
+    only_active(users).limit(orders).map(\u -> { id: u.id })
 }
 "#);
 
@@ -649,7 +650,9 @@ fn joins_and_same_name_equi_join_merging() {
 import table nullable_keys;
 import table nullable_keys_b;
 query q() -> rel { k: int, v: string, w: string } {
-    nullable_keys.inner_join(nullable_keys_b, \(a, b) -> a.k == b.k)
+    nullable_keys
+        .inner_join(nullable_keys_b, \(a, b) -> a.k == b.k)
+        .map(\r -> { k: r.k, v: r.v, w: r.w })
 }
 "#);
     assert_eq!(out.interface.queries[0].returns.fields.len(), 3);
@@ -662,11 +665,26 @@ import table nonnull_keys_a;
 import table nonnull_keys_b;
 
 query q_left() -> rel { user_id: int, id: int, name: string, active: bool, age: Maybe<int>, meta: json, order_id: Maybe<int>, amount: Maybe<int>, note: Maybe<string>, status: Maybe<string> } {
-    users.left_join(orders, \(u, o) -> o.user_id == u.user_id && o.amount > 0)
+    users
+        .left_join(orders, \(u, o) -> o.user_id == u.user_id && o.amount > 0)
+        .map(\r -> {
+            user_id: r.user_id,
+            id: r.id,
+            name: r.name,
+            active: r.active,
+            age: r.age,
+            meta: r.meta,
+            order_id: r.order_id,
+            amount: r.amount,
+            note: r.note,
+            status: r.status,
+        })
 }
 
 query q_outer() -> rel { k: int, a: Maybe<int>, b: Maybe<int> } {
-    nonnull_keys_a.outer_join(nonnull_keys_b, \(x, y) -> x.k == y.k)
+    nonnull_keys_a
+        .outer_join(nonnull_keys_b, \(x, y) -> x.k == y.k)
+        .map(\r -> { k: r.k, a: r.a, b: r.b })
 }
 "#);
 
@@ -675,7 +693,9 @@ query q_outer() -> rel { k: int, a: Maybe<int>, b: Maybe<int> } {
 import table nonnull_keys_a;
 import table nullable_keys;
 query q() -> rel { k: Maybe<int>, a: Maybe<int>, v: Maybe<string> } {
-    nonnull_keys_a.outer_join(nullable_keys, \(x, y) -> x.k == y.k)
+    nonnull_keys_a
+        .outer_join(nullable_keys, \(x, y) -> x.k == y.k)
+        .map(\r -> { k: r.k, a: r.a, v: r.v })
 }
 "#);
 
@@ -945,4 +965,80 @@ fn good() {
     let _pa = &sp.a;
 }
 "#);
+}
+
+#[test]
+fn top_level_query_requires_explicit_projection() {
+    let rejected = [
+        "import table users; query q() { users }",
+        "import table users; query q() { users.filter(\\u -> u.active) }",
+        "import table users; query q() { users.map(\\u -> u) }",
+        "import table users; query q() { users.map(\\u -> u { extra: 1 }) }",
+        "import table users; import table orders; query q() { users.left_join(orders, \\(u, o) -> u.user_id == o.user_id) }",
+        "import table users; query q(b: bool) { if b { users.map(\\u -> { id: u.id, user_id: u.user_id, name: u.name, active: u.active, age: u.age, meta: u.meta }) } else { users.map(\\u -> u) } }",
+        "import table users; query q(b: bool) { if b { return users; } users.map(\\u -> { id: u.id, user_id: u.user_id, name: u.name, active: u.active, age: u.age, meta: u.meta }) }",
+    ];
+    for src in rejected {
+        assert_err_contains(src, "must explicitly project its output columns");
+    }
+
+    // Allowed forms: explicit record literal, post-projection filter/sort/limit, record update
+    // on an already-explicit relation, group_by, aggregate, join of two explicit relations, and
+    // unprojected helper `fn`.
+    ok(r#"
+import table users;
+import table orders;
+
+fn active_users() { users.filter(\u -> u.active) }
+
+query q1() { active_users().map(\u -> { id: u.id }).sort(:id asc).limit(5) }
+query q2() { users.map(\u -> { id: u.id }).map(\r -> r { id => uid, extra: 1 }) }
+query q3() { users.group_by((:active,), \g -> { active: g.active, n: count() }) }
+query q4() { users.aggregate(\_ -> { n: count() }) }
+query q5() {
+    let u = users.map(\u -> { user_id: u.user_id, name: u.name });
+    let o = orders.map(\o -> { user_id: o.user_id, amount: o.amount });
+    u.left_join(o, \(x, y) -> x.user_id == y.user_id)
+}
+"#);
+}
+
+#[test]
+fn referenced_schema_tracks_only_used_tables_and_columns() {
+    let out = ok(r#"
+import table users;
+import table orders;
+
+fn unused_helper() {
+    orders.filter(\o -> o.note == "never")
+}
+
+query q(names: List<string>) {
+    var pred = \u -> u.active;
+    for n in names {
+        let prev = pred;
+        pred = \u -> prev(u) || u.name == n;
+    }
+    users.filter(pred).sort(:age asc).map(\u -> { id: u.id })
+}
+
+query cnt() {
+    orders.aggregate(\_ -> { n: count() })
+}
+"#);
+    let r = &out.module.referenced_schema;
+    // Full catalog is still retained alongside referenced_schema.
+    assert!(out.module.schema.get("users").unwrap().columns.contains_key("meta"));
+    assert!(out.module.schema.get("nullable_keys").is_some());
+
+    // Unreferenced table omitted.
+    assert!(r.get("nullable_keys").is_none());
+
+    // Only `id`, `active`, `name`, `age` referenced on `users` (`user_id` and `meta` omitted).
+    let u_cols: Vec<&String> = r.get("users").unwrap().columns.keys().collect();
+    assert_eq!(u_cols, vec!["active", "age", "id", "name"]);
+
+    // `orders` is referenced by `count()` with 0 columns (`unused_helper` is unreachable).
+    let o_tbl = r.get("orders").unwrap();
+    assert!(o_tbl.columns.is_empty());
 }

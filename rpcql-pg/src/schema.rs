@@ -1,4 +1,4 @@
-use rpcql_core::{Catalog, SchemaMismatchError, TableSchema, Type};
+use rpcql_core::{Catalog, CompiledModule, SchemaMismatchError, TableSchema, Type};
 use std::collections::BTreeMap;
 
 /// SQL query against PostgreSQL system catalogs to introspect the visible columns of the
@@ -81,11 +81,42 @@ pub fn catalog_from_pg_columns(rows: &[PgColumnInfo]) -> Catalog {
     catalog
 }
 
-/// Verifies a compile-time `expected` catalog against introspected live PostgreSQL columns.
+/// Verifies a compile-time `expected` catalog compatibly against introspected PostgreSQL columns
+/// (ignoring extra columns and allowing `Maybe<T>` -> `T`).
 pub fn verify_pg_schema(
     expected: &Catalog,
     actual_rows: &[PgColumnInfo],
 ) -> Result<(), SchemaMismatchError> {
     let actual = catalog_from_pg_columns(actual_rows);
     expected.verify_against(&actual)
+}
+
+/// Verifies `module.referenced_schema` compatibly against introspected PostgreSQL columns.
+pub fn verify_module_pg_schema(
+    module: &CompiledModule,
+    actual_rows: &[PgColumnInfo],
+) -> Result<(), SchemaMismatchError> {
+    verify_pg_schema(&module.referenced_schema, actual_rows)
+}
+
+/// Attaches a diagnostic note summarizing additional incompatibilities found in the full
+/// compile-time `schema` when a referenced-schema check fails (helping spot DDL-interpreter /
+/// engine misalignment).
+pub fn attach_full_schema_hint(
+    err: &mut SchemaMismatchError,
+    full_schema: &Catalog,
+    full_actual_rows: &[PgColumnInfo],
+) {
+    let actual = catalog_from_pg_columns(full_actual_rows);
+    let full_diffs = full_schema.diff(&actual);
+    let extra = full_diffs
+        .iter()
+        .filter(|m| !err.mismatches.contains(m))
+        .count();
+    if extra > 0 {
+        err.note = Some(format!(
+            "full inferred schema also has {extra} additional difference{} against the live database (possible DDL/engine misalignment)",
+            if extra == 1 { "" } else { "s" }
+        ));
+    }
 }

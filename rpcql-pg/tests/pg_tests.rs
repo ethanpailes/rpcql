@@ -5,8 +5,8 @@ use rpcql_core::{
 };
 use rpcql_interp::{EnumPayload, Interpreter, Value};
 use rpcql_pg::{
-    decode_query_args_json, emit_sql_wrappers, verify_pg_schema, PgColumnInfo, PgDialect,
-    PgRuntime, PgScalar, PG_INTROSPECT_SQL,
+    attach_full_schema_hint, decode_query_args_json, emit_sql_wrappers, verify_module_pg_schema,
+    verify_pg_schema, PgColumnInfo, PgDialect, PgRuntime, PgScalar, PG_INTROSPECT_SQL,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -191,7 +191,7 @@ query ord_json() { docs.sort(:raw asc) }
 
     let ok_jsonb = r#"
 import table docs;
-query eq_jsonb() { docs.filter(\x -> x.bin == x.bin) }
+query eq_jsonb() { docs.filter(\x -> x.bin == x.bin).map(\x -> { id: x.id }) }
 "#;
     assert!(compile(ok_jsonb, &cat, &PgDialect).is_ok());
 }
@@ -221,7 +221,7 @@ import table users;
 import table orders;
 
 query by_ids(ids: List<int>) {
-    users.filter(\u -> u.user_id in ids)
+    users.filter(\u -> u.user_id in ids).map(\u -> { user_id: u.user_id })
 }
 
 query search(pat: text, min_age: int) {
@@ -229,6 +229,7 @@ query search(pat: text, min_age: int) {
         .filter(\u -> u.active && ilike(u.name, pat) && !is_unknown(u.age) && u.age >= min_age)
         .sort(:age desc unknowns_last, :name asc unknowns_first)
         .offset(5)
+        .map(\u -> { user_id: u.user_id, name: u.name })
 }
 
 query joined_outer() {
@@ -238,7 +239,7 @@ query joined_outer() {
 }
 
 query cte_and_setop() {
-    let active = users.filter(\u -> u.active);
+    let active = users.filter(\u -> u.active).map(\u -> { user_id: u.user_id, name: u.name, age: u.age });
     active.union(active).map(\u -> u { name => full_name, -age, flag: true })
 }
 "#;
@@ -307,7 +308,7 @@ struct Req {
     bounds: (int, bool),
 }
 
-query q(r: Req) { t }
+query q(r: Req) { t.map(\x -> { id: x.id }) }
 "#;
     let compiled = compile(src, &cat, &PgDialect).unwrap();
     let q = &compiled.module.queries[0];
@@ -384,7 +385,7 @@ import table items;
 
 /// Look up items containing a marker.
 query find_marker() {
-    items.filter(\i -> i.label == "$rpcql$ marker")
+    items.filter(\i -> i.label == "$rpcql$ marker").map(\i -> { id: i.id, label: i.label })
 }
 "#;
     let compiled = compile(src, &cat, &PgDialect).unwrap();
@@ -416,12 +417,33 @@ CREATE TABLE comments (
 );
 "#;
     let cat = PgDialect.load_schema_ddl(ddl).unwrap();
-    let compiled = compile("import table tickets; query all() { tickets }", &cat, &PgDialect).unwrap();
+    let compiled = compile(
+        r#"import table tickets; query all() { tickets.map(\t -> { id: t.id, title: t.title, state: t.state, assignee: t.assignee, created_at: t.created_at }) }"#,
+        &cat,
+        &PgDialect,
+    )
+    .unwrap();
 
-    // Schema survives CompiledModule JSON round-trip.
+    // Schema and referenced_schema survive CompiledModule JSON round-trip.
     let roundtrip: CompiledModule =
         serde_json::from_str(&serde_json::to_string(&compiled.module).unwrap()).unwrap();
     assert_eq!(roundtrip.schema, cat);
+    assert!(roundtrip.referenced_schema.get("tickets").is_some());
+    assert!(roundtrip.referenced_schema.get("comments").is_none());
+    assert_eq!(
+        compiled.module.content_hash().unwrap(),
+        roundtrip.content_hash().unwrap()
+    );
+    let other = compile(
+        r#"import table tickets; query all() { tickets.map(\t -> { id: t.id }) }"#,
+        &cat,
+        &PgDialect,
+    )
+    .unwrap();
+    assert_ne!(
+        compiled.module.content_hash().unwrap(),
+        other.module.content_hash().unwrap()
+    );
 
     let col = |table: &str, column: &str, type_name: &str, is_enum: bool, not_null: bool| {
         PgColumnInfo {
@@ -447,11 +469,11 @@ CREATE TABLE comments (
 
     let drifted = vec![
         col("tickets", "id", "text", false, true),       // type changed int -> text
-        col("tickets", "title", "text", false, false),   // nullability changed text -> Maybe<text>
+        col("tickets", "title", "text", false, false),   // nullability widened text -> Maybe<text>
         col("tickets", "state", "status", true, true),
-        col("tickets", "assignee", "text", false, true), // nullability changed Maybe<text> -> text
+        col("tickets", "assignee", "text", false, true), // nullability narrowed Maybe<text> -> text (allowed)
         // `created_at` missing
-        col("tickets", "priority", "int4", false, true), // extra column
+        col("tickets", "priority", "int4", false, true), // extra column (ignored)
         // `comments` table missing
     ];
     let err = verify_pg_schema(&roundtrip.schema, &drifted).unwrap_err();
@@ -462,11 +484,6 @@ CREATE TABLE comments (
         table: "tickets".into(),
         column: "created_at".into(),
         expected: Type::scalar("timestamptz"),
-    }));
-    assert!(err.mismatches.contains(&SchemaMismatch::ExtraColumn {
-        table: "tickets".into(),
-        column: "priority".into(),
-        actual: Type::int(),
     }));
     assert!(err.mismatches.contains(&SchemaMismatch::ColumnTypeMismatch {
         table: "tickets".into(),
@@ -480,12 +497,35 @@ CREATE TABLE comments (
         expected: Type::scalar("text"),
         actual: Type::maybe(Type::scalar("text")),
     }));
-    assert!(err.mismatches.contains(&SchemaMismatch::ColumnTypeMismatch {
-        table: "tickets".into(),
-        column: "assignee".into(),
-        expected: Type::maybe(Type::scalar("text")),
-        actual: Type::scalar("text"),
-    }));
-    assert_eq!(err.mismatches.len(), 6);
-    assert!(err.to_string().contains("6 mismatches"));
+    assert_eq!(err.mismatches.len(), 4);
+    assert!(err.to_string().contains("4 mismatches"));
+
+    // Module verification checks referenced_schema (ignores extra columns, unused tables,
+    // and safe nullability narrowing Maybe<T> -> T).
+    let compat_rows = vec![
+        col("tickets", "id", "int8", false, true),
+        col("tickets", "title", "text", false, true),
+        col("tickets", "state", "status", true, true),
+        col("tickets", "assignee", "text", false, true), // narrowed Maybe<text> -> text
+        col("tickets", "created_at", "timestamptz", false, true),
+        col("tickets", "extra_col", "int4", false, false), // new column
+        // `comments` table dropped (unreferenced by `roundtrip`)
+    ];
+    verify_module_pg_schema(&roundtrip, &compat_rows).unwrap();
+
+    // Unsafe widening (T -> Maybe<T>) fails, and attaching a full-schema hint surfaces
+    // additional incompatibility on the full inferred schema (missing `comments`).
+    let widened_rows = vec![
+        col("tickets", "id", "int8", false, false), // widened int -> Maybe<int>
+        col("tickets", "title", "text", false, true),
+        col("tickets", "state", "status", true, true),
+        col("tickets", "assignee", "text", false, false),
+        col("tickets", "created_at", "timestamptz", false, true),
+        col("tickets", "extra_col", "int4", false, false),
+    ];
+    let mut compat_err = verify_module_pg_schema(&roundtrip, &widened_rows).unwrap_err();
+    assert_eq!(compat_err.mismatches.len(), 1);
+    attach_full_schema_hint(&mut compat_err, &roundtrip.schema, &widened_rows);
+    let msg = compat_err.to_string();
+    assert!(msg.contains("1 additional difference"), "got: {msg}");
 }
