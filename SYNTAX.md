@@ -1,0 +1,534 @@
+# rpcql Syntax Specification (v1)
+
+This document defines the lexical and syntactic grammar of **rpcql** (v1). For type rules, staging behavior, and evaluation semantics, see [SEMANTICS.md](./SEMANTICS.md). For the high-level vision, see [README.md](./README.md).
+
+## 1. Notation
+
+Grammar rules use Extended Backus-Naur Form (EBNF):
+
+| Form | Meaning |
+| --- | --- |
+| `"text"` | Terminal literal token |
+| `UPPER_CASE` | Lexical token |
+| `lower_case` | Non-terminal rule |
+| `a b` | Sequence (`a` followed by `b`) |
+| `a \| b` | Alternation (`a` or `b`) |
+| `a?` | Optional (zero or one) |
+| `a*` | Zero or more |
+| `a+` | One or more |
+| `( ... )` | Grouping |
+| `a - b` | Set difference (`a` excluding `b`) |
+
+Trailing commas are permitted in all comma-separated lists enclosed by `(...)`, `[...]`, or `{...}`.
+
+---
+
+## 2. Lexical Structure
+
+Source files are encoded as UTF-8.
+
+### 2.1 Whitespace and Comments
+
+Whitespace (` `, `\t`, `\r`, `\n`) separates tokens and is otherwise insignificant.
+
+- **Line comments** begin with `//` and run to the next `\n` or end of file.
+- **Block comments** begin with `/*` and end at the first `*/` (non-nested).
+
+### 2.2 Identifiers
+
+```ebnf
+IDENT       = IDENT_START IDENT_CONT* - KEYWORD ;
+IDENT_START = "a".."z" | "A".."Z" | "_" ;
+IDENT_CONT  = IDENT_START | "0".."9" ;
+```
+
+**Conventions** (not enforced by the lexer unless noted in [SEMANTICS.md](./SEMANTICS.md)):
+- `snake_case` for variables, functions, queries, fields, and tables.
+- `lowercase` for built-in and pluggable host-engine scalar types (e.g. `bool`, `int`, `string`, `float64`, `timestamp`).
+- `PascalCase` for `struct` names, `type` aliases, generic type parameters, and built-in parameterized types (`Maybe`, `List`).
+
+### 2.3 Keywords
+
+**Reserved keywords** (cannot be used as `IDENT`):
+
+```text
+break    continue  else      enum      false     fn
+for      if        import    in        let       match
+query    rel       return    schema    struct    table
+true     type      unknown   var       while
+```
+
+**Contextual keywords** (valid as `IDENT` elsewhere; carry special meaning only in `sort_key`):
+
+```text
+asc   desc   unknowns_first   unknowns_last
+```
+
+### 2.4 Literals
+
+```ebnf
+INT_LIT    = DIGIT ( DIGIT | "_" )* ;
+FLOAT_LIT  = DIGIT ( DIGIT | "_" )* "." DIGIT ( DIGIT | "_" )* EXPONENT?
+           | DIGIT ( DIGIT | "_" )* EXPONENT ;
+EXPONENT   = ( "e" | "E" ) ( "+" | "-" )? DIGIT ( DIGIT | "_" )* ;
+DIGIT      = "0".."9" ;
+
+STRING_LIT = '"' ( STRING_CHAR | ESCAPE )* '"' ;
+STRING_CHAR = /* any Unicode scalar except '"', '\', and '\n' */ ;
+ESCAPE     = "\" ( '"' | "\" | "n" | "r" | "t" | "0" | "u{" HEX+ "}" ) ;
+HEX        = "0".."9" | "a".."f" | "A".."F" ;
+
+BOOL_LIT   = "true" | "false" ;
+```
+
+The `unknown` literal represents an absent/unknown value of type `Maybe<T>`.
+
+The unit literal is written `()`.
+
+### 2.5 Field Selectors
+
+Field selectors name a record field in dedicated relational-operation positions (`group_by` and `sort`). They are **syntax-only** and cannot appear as general script or query expressions.
+
+```ebnf
+field_selector = ":" IDENT ;
+```
+
+No whitespace is permitted between `:` and `IDENT`.
+
+### 2.6 Punctuation and Operators
+
+```text
+(  )  {  }  [  ]  ,  ;  :  ::  .  ..  \  |  ->  =>  =
++  -  *  /  %  !  &&  ||  ??
+==  !=  <  <=  >  >=
+```
+
+---
+
+## 3. Program Structure
+
+An rpcql file (module) consists of zero or more top-level items.
+
+```ebnf
+program        = item* EOF ;
+
+item           = import_decl
+               | type_alias_decl
+               | struct_decl
+               | enum_decl
+               | fn_decl
+               | query_decl ;
+```
+
+### 3.1 Table Imports
+
+Table imports bring database tables from the host engine's catalog into scope without requiring the author to repeat their schemas. They may appear at the top level or inside any block (including function and query bodies).
+
+```ebnf
+import_decl    = "import" "table" IDENT ";"
+               | "import" "schema" "::" "*" ";" ;
+```
+
+Examples:
+
+```rust
+import schema::*;
+import table users;
+```
+
+### 3.2 Type Aliases, Structs, and Enums
+
+```ebnf
+type_alias_decl = "type" IDENT type_params? "=" type_expr ";" ;
+
+struct_decl     = "struct" IDENT type_params? "{" ( struct_field ( "," struct_field )* ","? )? "}" ;
+struct_field    = IDENT ":" type_expr ;
+
+enum_decl       = "enum" IDENT type_params? "{" ( enum_variant ( "," enum_variant )* ","? )? "}" ;
+enum_variant    = IDENT                                                        /* unit variant */
+                | IDENT "(" ( type_expr ( "," type_expr )* ","? )? ")"         /* tuple variant */
+                | IDENT "{" ( struct_field ( "," struct_field )* ","? )? "}" ; /* struct variant */
+
+type_params     = "<" IDENT ( "," IDENT )* ","? ">" ;
+```
+
+`struct` and `enum` declare **nominal** scripting types (used for RPC parameters and helper state). `enum` is a Rust-style tagged union supporting unit, tuple, and struct variants; variants are always referenced qualified with `::` (e.g. `SortBy::Name`, `DateFilter::After(ts)`). Structural record types are written with `{ ... }` in `type_expr` and may be named with `type`.
+
+### 3.3 Functions and Queries
+
+```ebnf
+fn_decl        = "fn" IDENT type_params? "(" param_list? ")" ( "->" type_expr )? block ;
+query_decl     = "query" IDENT type_params? "(" param_list? ")" ( "->" type_expr )? block ;
+
+param_list     = param ( "," param )* ","? ;
+param          = pattern ":" type_expr ;
+```
+
+- `fn` defines a script helper function. If `-> type_expr` is omitted, the return type is inferred from the body (a block with no trailing expression and no value-bearing `return` infers `()`).
+- `query` defines an RPC query entry point. Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a relation type `rel R`.
+- Functions always conceptually take a **single parameter**:
+  - `fn f() -> T` desugars to a single parameter of type `()`.
+  - `fn f(a: A, b: B) -> T` desugars to a single tuple parameter `(a, b): (A, B)`.
+  - `fn f(a: A) -> T` takes a single parameter of type `A`.
+
+---
+
+## 4. Type Syntax
+
+```ebnf
+type_expr          = fn_type
+                   | callback_type
+                   | rel_type
+                   | postfix_type ;
+
+fn_type            = "fn" "(" type_list? ")" "->" type_expr ;
+callback_type      = "\" type_expr "->" type_expr ;
+rel_type           = "rel" postfix_type ;
+
+postfix_type       = primary_type record_type_update* ;
+
+primary_type       = named_type
+                   | record_type
+                   | tuple_or_paren_type ;
+
+named_type         = IDENT type_args? ;
+type_args          = "<" type_expr ( "," type_expr )* ","? ">" ;
+
+record_type        = "{" ( record_type_field ( "," record_type_field )* ","? )? "}" ;
+record_type_field  = IDENT ":" type_expr ;
+
+record_type_update = "{" ( record_type_clause ( "," record_type_clause )* ","? )? "}" ;
+record_type_clause = IDENT ":" type_expr       /* add or overwrite field type */
+                   | "-" IDENT                 /* remove field */
+                   | IDENT "=>" IDENT ;        /* rename field */
+
+tuple_or_paren_type = "(" ")"                                             /* unit */
+                    | "(" type_expr "," ")"                               /* 1-tuple */
+                    | "(" type_expr ( "," type_expr )+ ","? ")"           /* n-tuple */
+                    | "(" type_expr ")" ;                                 /* grouping */
+
+type_list          = type_expr ( "," type_expr )* ","? ;
+```
+
+**Notes**:
+- `rel` binds looser than record type updates, so `rel User {-deleted_at}` parses as `rel (User {-deleted_at})`.
+- `fn(A, B) -> C` desugars to `fn((A, B)) -> C`; `fn() -> C` desugars to `fn(()) -> C`.
+- Multi-parameter relation callbacks use a tuple type: `\(R1, R2) -> bool`.
+- `->` is right-associative: `fn(A) -> fn(B) -> C` parses as `fn(A) -> (fn(B) -> C)`.
+- `Maybe<T>` and `List<T>` use standard `named_type` syntax.
+
+---
+
+## 5. Patterns
+
+**Irrefutable patterns** (`pattern`) are used in `let`, `var`, `if let`, `for`, `fn`/`query` parameters, and `\` callbacks (struct destructuring applies only to script `struct`s, not records inside `\r -> ...`).
+
+```ebnf
+pattern        = "_"
+               | IDENT
+               | "(" ")"
+               | "(" pattern "," ")"
+               | "(" pattern ( "," pattern )+ ","? ")"
+               | "(" pattern ")"
+               | IDENT "{" struct_pattern_fields? "}" ;
+
+struct_pattern_fields
+               = struct_pattern_field ( "," struct_pattern_field )* ( "," ".." )? ","?
+               | ".." ;
+struct_pattern_field
+               = IDENT ( ":" pattern )? ;
+```
+
+**Match patterns** (`match_pattern`) may be refutable and are used in `match` arms (script phase only).
+
+```ebnf
+match_pattern  = single_pattern ( "|" single_pattern )* ;
+
+single_pattern = "_"
+               | pat_literal
+               | type_path "(" ( match_pattern ( "," match_pattern )* ","? )? ")"   /* enum tuple variant */
+               | type_path "{" match_struct_fields? "}"                             /* struct or enum struct variant */
+               | type_path                                                          /* binding IDENT or Enum::Variant */
+               | "(" ")"
+               | "(" match_pattern "," ")"
+               | "(" match_pattern ( "," match_pattern )+ ","? ")"
+               | "(" match_pattern ")" ;
+
+pat_literal    = "-"? INT_LIT | "-"? FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
+
+match_struct_fields
+               = match_struct_field ( "," match_struct_field )* ( "," ".." )? ","?
+               | ".." ;
+match_struct_field
+               = IDENT ( ":" match_pattern )? ;
+
+type_path      = IDENT ( "::" IDENT )? ;
+```
+
+---
+
+## 6. Statements and Blocks
+
+```ebnf
+block          = "{" stmt* expr? "}" ;
+
+stmt           = ";"
+               | import_decl
+               | let_stmt
+               | var_stmt
+               | assign_stmt
+               | return_stmt
+               | break_stmt
+               | continue_stmt
+               | block_expr_stmt
+               | expr_stmt ;
+
+let_stmt       = "let" pattern ( ":" type_expr )? "=" expr ";" ;
+var_stmt       = "var" pattern ( ":" type_expr )? "=" expr ";" ;
+
+assign_stmt    = lvalue "=" expr ";" ;
+lvalue         = IDENT ( "." IDENT )* ;
+
+return_stmt    = "return" expr? ";" ;
+break_stmt     = "break" ";" ;
+continue_stmt  = "continue" ";" ;
+
+block_expr_stmt = if_expr | match_expr | while_expr | for_expr | block ;
+expr_stmt      = expr ";" ;
+```
+
+- `let` introduces an immutable binding; `var` introduces a mutable binding.
+- A trailing `expr` without a trailing `;` supplies the block's value (and acts as an implicit return when the block is a `fn` or `query` body). If omitted, the block evaluates to `()`.
+- `block_expr_stmt` (`if`, `match`, `while`, `for`, or bare `{ ... }`) does not require a trailing `;` when used as a statement.
+
+---
+
+## 7. Expressions
+
+rpcql has two syntactic/semantic expression contexts that share core operators and literals:
+
+- **Script expressions** (`expr`): evaluated during the script phase. May contain control flow (`if`, `match`, `while`, `for`), blocks, script lambdas (`fn`), `struct` and `enum` literals, `List` literals, relation values, and relation operations (`rel.op(...)`). May **not** contain standalone record literals or record updates.
+- **Query expressions** (`qexpr`): appear inside relation callbacks (`\r -> ...`) and compile into the database query expression. May contain literals, operators, field access, conditional `if`/`else`, host-engine function calls, record literals, and record updates. May **not** contain blocks with statements, `match`, loops (`while`, `for`), `let`/`var`, script lambdas, or `struct`/`enum` literals.
+
+### 7.1 Operator Precedence and Associativity
+
+Listed from **lowest** to **highest** precedence:
+
+| Precedence | Operators | Associativity | Description |
+| --- | --- | --- | --- |
+| 1 | `\p -> e`, `fn(...) -> e` | Right | Callback / script lambda |
+| 2 | `??` | Right | Unknown-coalescing |
+| 3 | `\|\|` | Left | Logical OR (Kleene 3VL) |
+| 4 | `&&` | Left | Logical AND (Kleene 3VL) |
+| 5 | `==`, `!=`, `<`, `<=`, `>`, `>=` | Non-associative | Comparison |
+| 6 | `+`, `-` | Left | Addition, subtraction |
+| 7 | `*`, `/`, `%` | Left | Multiplication, division, remainder |
+| 8 | `!`, `-` | Right (prefix) | Logical NOT, unary negation |
+| 9 | `e(args)`, `e.f`, `e.0`, `e.op(...)`, `e { ... }` | Left (postfix) | Call, field/tuple access, relation op, record update |
+
+Comparison operators are non-associative, so `a < b < c` is a syntax error; write `a < b && b < c`.
+
+### 7.2 Header-Expression Restriction (`expr_no_brace`)
+
+In `if`, `match`, `while`, and `for` headers, unparenthesized trailing `{ ... }` expressions (struct/enum-variant literals `Foo { ... }` / `E::V { ... }` and record updates `r { ... }`) are disallowed so that `{` unambiguously opens the branch, match, or loop body. Wrap the expression in parentheses if needed, e.g. `if (Foo { a: 1 }) == x { ... }`.
+
+The grammar marks these positions with `expr_no_brace` (and `qexpr_no_brace` in query `if` conditions). They are identical to `expr` / `qexpr` except `struct_lit` and `record_update` are excluded unless enclosed in `(...)` or `[...]`.
+
+### 7.3 Script Expressions
+
+```ebnf
+expr           = if_expr
+               | match_expr
+               | while_expr
+               | for_expr
+               | block
+               | script_lambda
+               | query_callback
+               | coalesce_expr ;
+
+if_expr        = "if" "let" pattern "=" expr_no_brace block else_clause?
+               | "if" expr_no_brace block else_clause? ;
+else_clause    = "else" ( if_expr | block ) ;
+
+match_expr      = "match" expr_no_brace "{" match_arm_list? "}" ;
+match_arm_list  = ( block_match_arm ","? | expr_match_arm "," )* ( block_match_arm ","? | expr_match_arm ","? ) ;
+block_match_arm = match_pattern match_guard? "=>" block_expr_stmt ;
+expr_match_arm  = match_pattern match_guard? "=>" expr ;
+match_guard     = "if" expr ;
+
+while_expr     = "while" expr_no_brace block ;
+for_expr       = "for" pattern "in" expr_no_brace block ;
+
+script_lambda  = "fn" "(" lambda_param_list? ")" "->" expr
+               | "fn" "(" lambda_param_list? ")" ( "->" type_expr )? block ;
+lambda_param_list = lambda_param ( "," lambda_param )* ","? ;
+lambda_param   = pattern ( ":" type_expr )? ;
+
+coalesce_expr  = or_expr ( "??" coalesce_expr )? ;
+or_expr        = and_expr ( "||" and_expr )* ;
+and_expr       = cmp_expr ( "&&" cmp_expr )* ;
+cmp_expr       = add_expr ( cmp_op add_expr )? ;
+cmp_op         = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+add_expr       = mul_expr ( ( "+" | "-" ) mul_expr )* ;
+mul_expr       = unary_expr ( ( "*" | "/" | "%" ) unary_expr )* ;
+unary_expr     = ( "!" | "-" ) unary_expr
+               | postfix_expr ;
+
+postfix_expr   = primary_expr postfix_op* ;
+postfix_op     = "(" arg_list? ")"             /* function call */
+               | "." rel_op_call               /* relation operation (only on rel) */
+               | "." IDENT                     /* struct field access */
+               | "." INT_LIT ;                 /* tuple element access */
+
+primary_expr   = literal
+               | struct_lit                    /* excluded in expr_no_brace */
+               | type_path                     /* variable IDENT or enum variant Enum::Variant */
+               | list_lit
+               | tuple_or_paren_expr ;
+
+struct_lit     = type_path "{" ( struct_lit_field ( "," struct_lit_field )* ","? )? "}" ;
+struct_lit_field = IDENT ":" expr ;
+
+list_lit       = "[" ( expr ( "," expr )* ","? )? "]" ;
+
+tuple_or_paren_expr = "(" ")"
+                    | "(" expr "," ")"
+                    | "(" expr ( "," expr )+ ","? ")"
+                    | "(" expr ")" ;
+
+arg_list       = expr ( "," expr )* ","? ;
+
+literal        = INT_LIT | FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
+```
+
+**Notes**:
+- For `script_lambda`, a single-expression body uses `->` (e.g. `fn(x) -> x + 1`). When both a return type and a single-expression body are desired, use a block: `fn(x: int) -> int { x + 1 }`. (More precisely: `fn(params) -> expr` and `fn(params) ( "->" type_expr )? block`.)
+- Methods on non-relation values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R`.
+
+### 7.4 Relation Operations
+
+```ebnf
+rel_op_call    = "group_by" "(" group_keys "," query_callback ","? ")"
+               | "aggregate" "(" query_callback ","? ")"
+               | "sort" "(" sort_key ( "," sort_key )* ","? ")"
+               | IDENT "(" arg_list? ")" ;
+
+group_keys     = field_selector
+               | "(" field_selector ( "," field_selector )* ","? ")" ;
+
+sort_key       = field_selector sort_dir? unknowns_pos? ;
+sort_dir       = "asc" | "desc" ;
+unknowns_pos   = "unknowns_first" | "unknowns_last" ;
+```
+
+Standard `IDENT "(" arg_list? ")"` relation operations in v1 are:
+- `filter(pred)`
+- `map(proj)`
+- `inner_join(other, pred)` and `inner_join(other, pred, proj)`
+- `left_join(other, pred)` and `left_join(other, pred, proj)`
+- `right_join(other, pred)` and `right_join(other, pred, proj)`
+- `outer_join(other, pred)` and `outer_join(other, pred, proj)`
+- `cross_join(other)` and `cross_join(other, proj)`
+- `limit(n)`
+- `offset(n)`
+- `distinct()`
+- `union(other)`
+- `union_all(other)`
+- `intersect(other)`
+- `except(other)`
+
+`group_by` and `aggregate` require an inline `query_callback` literal (rather than an arbitrary callback expression) so that aggregate-context rules can be checked statically against the grouping keys.
+
+### 7.5 Query Callbacks and Query Expressions
+
+```ebnf
+query_callback = "\" pattern ( ":" type_expr )? "->" qexpr ;
+
+qexpr          = q_if_expr
+               | q_coalesce_expr ;
+
+q_if_expr      = "if" qexpr_no_brace "{" qexpr "}" "else" ( q_if_expr | "{" qexpr "}" ) ;
+
+q_coalesce_expr = q_or_expr ( "??" q_coalesce_expr )? ;
+q_or_expr      = q_and_expr ( "||" q_and_expr )* ;
+q_and_expr     = q_cmp_expr ( "&&" q_cmp_expr )* ;
+q_cmp_expr     = q_add_expr ( cmp_op q_add_expr )? ;
+q_add_expr     = q_mul_expr ( ( "+" | "-" ) q_mul_expr )* ;
+q_mul_expr     = q_unary_expr ( ( "*" | "/" | "%" ) q_unary_expr )* ;
+q_unary_expr   = ( "!" | "-" ) q_unary_expr
+               | q_postfix_expr ;
+
+q_postfix_expr = q_primary_expr q_postfix_op* ;
+q_postfix_op   = "." IDENT                     /* record or captured-struct field access */
+               | "." INT_LIT                   /* captured-tuple element access */
+               | record_update ;               /* excluded in qexpr_no_brace */
+
+q_primary_expr = literal
+               | q_call
+               | IDENT
+               | record_lit
+               | "(" qexpr ")" ;
+
+q_call         = IDENT "(" ( qexpr ( "," qexpr )* ","? )? ")" ;
+```
+
+`q_call` invokes a built-in query-available scalar function (such as `is_unknown`), a built-in aggregate function (only valid in an aggregate context inside `group_by` or `aggregate`), or a host-engine scalar function. Script `fn` calls are not permitted inside `qexpr`.
+
+### 7.6 Record Literals and Record Updates
+
+```ebnf
+record_lit     = "{" ( record_lit_item ( "," record_lit_item )* ","? )? "}" ;
+record_lit_item = IDENT ":" qexpr              /* explicit field */
+                | IDENT "." IDENT ;            /* shorthand projection: rec.field */
+
+record_update  = "{" ( record_update_clause ( "," record_update_clause )* ","? )? "}" ;
+record_update_clause
+               = IDENT ":" qexpr               /* add or overwrite field */
+               | IDENT "." IDENT               /* shorthand add/overwrite from other.field */
+               | "-" IDENT                     /* remove field */
+               | IDENT "=>" IDENT ;            /* rename field */
+```
+
+Examples:
+
+```rust
+// Literal record
+{foo: r.field1, bar: r.field2 + 1}
+
+// Shorthand projection (produces {field1, field2})
+{old_rec.field1, old_rec.field2}
+
+// Record update mixing add/overwrite, shorthand, remove, and rename
+old_rec {
+    new_field: r.x * 2,
+    other.extra,
+    -field_to_remove,
+    old_name => new_name,
+}
+```
+
+---
+
+## 8. Grammar Disambiguation Notes
+
+1. **Empty `{}` (block vs. record literal)**:
+   Because `expr` (script) and `qexpr` (query) are syntactically separate, `{}` is always an empty block (evaluating to `()`) in `expr`, and always an empty record literal in `qexpr`.
+2. **`struct_lit` vs. `block` and `record_update` vs. `block`**:
+   Inside `if`, `match`, `while`, and `for` headers (`expr_no_brace` / `qexpr_no_brace`), `type_path { ... }` is never parsed as a struct/enum-variant literal or record update; `{` starts the body block. Parenthesize the literal or record update when needed.
+3. **`-field` inside `record_update`**:
+   A clause starting with `-` is always a field removal (never a unary negation expression), because standalone expressions cannot appear without a `field:` label in `record_update`.
+4. **1-tuples vs. parenthesized expressions/types**:
+   `(x)` is grouping; `(x,)` is a 1-tuple. `()` is the unit type/value.
+5. **Generic calls vs. `<` comparison**:
+   In v1, calls do not take explicit turbofish type arguments; generic function type parameters are inferred at call sites. `<` in expression position is therefore always the less-than operator. (Type arguments `<...>` appear only in `type_expr`.)
+6. **Script lambda `->` disambiguation**:
+   `script_lambda` has exactly two forms:
+   ```ebnf
+   script_lambda = "fn" "(" lambda_param_list? ")" "->" expr
+                 | "fn" "(" lambda_param_list? ")" ( "->" type_expr )? block ;
+   ```
+   After `)`, if the next token is `{`, it is a block body with an inferred return type. If the next token is `->`, the parser distinguishes `-> type_expr block` from `-> expr` (a single-expression lambda body with inferred return type; note `-> { ... }` is parsed as a block expression with inferred return type).
+7. **Float literal vs. tuple access**:
+   `t.0.1` tokenizes as `IDENT(".") INT_LIT(".") INT_LIT`, not `IDENT(".") FLOAT_LIT`, whenever `.` immediately precedes a digit in `postfix_op`.
+8. **Enum unit variants vs. bindings in `match_pattern`**:
+   Because enum variants are always qualified as `Enum::Variant`, a bare `IDENT` in a pattern is unambiguously a variable binding (never a unit variant).

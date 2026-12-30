@@ -1,0 +1,589 @@
+# rpcql Semantics Specification (v1)
+
+This document defines the execution model, type system, nullability model, and operation semantics of **rpcql** (v1). For the grammar, see [SYNTAX.md](./SYNTAX.md). For the high-level vision, see [README.md](./README.md).
+
+---
+
+## 1. Execution Model & Staging
+
+rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type checking**:
+
+1. **Static Checking (Compile Time)**
+   The compiler parses the module, resolves `import` declarations against the host database catalog, checks all types, staging boundaries, and aggregate contexts, and rejects ill-typed programs before executing any code.
+2. **Script Phase**
+   The caller invokes a `query` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (an abstract query plan/IR). No database tables are read or mutated during this phase.
+3. **Query Phase**
+   The host engine compiles (e.g. lowers to SQL) and executes the returned relation expression against the live database, returning the resulting multiset of records.
+
+### 1.1 Staging Boundary & Cross-Stage Capture
+
+A relation callback `\p -> qexpr` constructs a fragment of a query expression. When `qexpr` references a variable or field path bound in an enclosing **script** scope (for example, `v` or `opts.min_age`):
+
+- **Capture by value (snapshotting)**: The captured expression is evaluated **immediately** when the callback expression is evaluated in the script phase, and its value is attached to the query expression as a **bound query parameter** (never interpolated as text). Subsequent reassignment of a `var` binding in the script phase does **not** affect previously constructed relation expressions.
+- **Capturable types**: Only values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`) may be captured across the stage boundary. (Capturing a field `opts.min_age` of a script `struct` is valid as long as the field's type is capturable; the scalar field value itself is captured, not the whole `struct`.)
+- **No script functions in queries**: Calling a user-defined script `fn` (or a script lambda) inside `qexpr` is a compile-time error. Only built-in operators, built-in scalar functions available in both phases (`is_unknown`), built-in aggregate functions (in aggregate contexts), and host-engine scalar functions may appear in `qexpr`. To reuse query predicates or transformations, write a script `fn` that accepts/returns a `rel R` or returns a relation callback `\R -> T`.
+
+### 1.2 Value Semantics
+
+All script values (scalars, `Maybe<T>`, tuples, `struct`s, `enum`s, `List<T>`, and `rel R`) have **value semantics**:
+- Assigning or passing a value copies it logically (no observable aliasing between bindings).
+- `let` vs. `var` controls only whether a binding (or a field path rooted at that binding, e.g. `opts.limit = 10;`) can be reassigned. There is no borrow checker or reference type.
+- `List<T>` operations (such as `append`) return new lists rather than mutating in place.
+
+### 1.3 Purity, Termination, and Runtime Errors
+
+- **Purity**: The script phase has no side effects (no I/O, no network calls, no database access, no global mutable state).
+- **Termination**: Because scripts support `while` loops and recursive `fn`s, termination is not guaranteed statically. Embedders should enforce an execution-step / recursion-depth budget and abort the script phase with a runtime error if exceeded.
+- **Script-phase runtime errors** abort query execution before touching the database. Standard causes include:
+  - Negative argument to `limit(n)` or `offset(n)`.
+  - Division or remainder by zero in script arithmetic (or integer overflow, per host scalar rules).
+  - Step/recursion budget exhaustion.
+- **Query-phase runtime errors** (e.g. database division by zero, overflow, serialization failure, or query timeout) are reported by the host database engine.
+
+---
+
+## 2. Scoping, Modules & Imports
+
+### 2.1 Lexical Scoping
+
+- Top-level `type`, `struct`, `enum`, `fn`, and `query` declarations are visible throughout the module (mutually recursive declarations are allowed).
+- Top-level names within the same namespace (types vs. values) must be unique.
+- Inside blocks, `let` and `var` introduce lexically scoped bindings visible from the statement after their declaration to the end of the enclosing block.
+- Inner bindings may shadow outer bindings (including `let` re-binding the same name in the same block).
+
+### 2.2 Table Imports
+
+Database tables are **not** implicitly in scope; they must be imported via:
+
+- `import table name;` — binds the value `name` in the current scope (module-level or block-level) to the base table `name` from the host catalog, with type `rel R_name` where `R_name` is the table's schema. It is a compile-time error if `name` does not exist in the catalog.
+- `import schema::*;` — brings all tables in the host catalog into the current scope as ambient bindings.
+
+**Precedence and shadowing**:
+- Explicit bindings (`let`, `var`, parameters, and explicit `import table name;`) shadow tables imported via `import schema::*;` without error.
+- Two explicit `import table name;` declarations for the same name in the same scope are a compile-time error.
+- A table imported inside a block is scoped to that block and follows normal shadowing rules.
+- Imported table bindings are immutable (they cannot be assigned to, though they may be shadowed).
+
+### 2.3 Entry Points (`query`)
+
+A module may declare zero or more `query` items. A `query` obeys the same typing and scoping rules as a `fn`, except:
+- Its parameter types must be serializable/accepted by the embedding RPC host (scalars, `Maybe<T>`, `List<T>`, tuples, `struct`s, and `enum`s composed thereof — not `rel`, `fn`, or `\`).
+- Its return type annotation is optional (inferred from the body when omitted) and must resolve to `rel R` for some concrete record type `R` (no unresolved generic type parameters in the return type when invoked). If any field type remains ambiguous (e.g. an unconstrained `unknown`), it is a compile-time error. Because every `query` entry point's signature is fully resolved statically, compilers can export the resolved interface (parameter types, referenced `struct`s/`enum`s, and return record types) for downstream code generators.
+
+---
+
+## 3. Data Model & Type System
+
+### 3.1 Type Universe
+
+| Category | Syntax | Notes |
+| --- | --- | --- |
+| Engine scalar types | `int`, `float64`, `string`, `timestamp`, ... | Pluggable, supplied by host engine (lowercase) |
+| Boolean | `bool` | Required core scalar type (`true`, `false`) |
+| Integer | `int` | Required core scalar type (used for `limit`, `offset`, `count`) |
+| Nullable | `Maybe<T>` | Built-in; flattens nested `Maybe` (see §4) |
+| List | `List<T>` | Script-phase homogeneous sequence |
+| Unit | `()` | Single value `()` |
+| Tuple | `(T1, T2, ...)` | Fixed-length heterogeneous product |
+| Struct | `struct Name { ... }` | Nominal; **script phase only** |
+| Enum | `enum Name { ... }` | Nominal tagged union; **script phase only** |
+| Record | `{f1: T1, f2: T2, ...}` | Structural; **query/relation phase only** |
+| Relation | `rel R` | Multiset of records of record type `R` |
+| Script function | `fn(T) -> U` | First-class script function or lambda |
+| Query callback | `\T -> U` | First-class relation-expression callback |
+
+### 3.2 Records, Structs, and Enums
+
+- **Records** exist only as the row type `R` of a `rel R` and as values inside `qexpr`.
+  - Records are **structurally typed** and **field-order independent**: `{a: int, b: string}` and `{b: string, a: int}` are the same type.
+  - In v1, every field type `Ti` of a record must be a valid database column type: a host-engine scalar type `S` (including `bool`, `int`) or `Maybe<S>`. Nested records, `struct`s, `enum`s, tuples, `List<T>`, `rel`, `fn`, and `\` are not allowed as record field types in v1 (unless the host engine exposes a composite type such as `json` as an opaque scalar).
+- **Structs** exist only in the script phase.
+  - Structs are **nominally typed**: two distinct `struct` declarations with identical fields are distinct types.
+  - Struct fields may hold any script-phase type (scalars, `Maybe<T>`, `List<T>`, tuples, other `struct`s, `enum`s, `rel R`, etc.).
+- **Enums** exist only in the script phase.
+  - Enums are **nominally typed** tagged unions (Rust-style), supporting unit (`A`), tuple (`B(T1, T2)`), and struct (`C { f: T }`) variants, as well as generic type parameters (`enum Result<T, E> { ... }`).
+  - Variant names must be unique within an `enum`, and are always referenced qualified as `Enum::Variant`.
+  - Variant payloads may hold any script-phase type. A unit variant `Enum::A` is a value of type `Enum`; a tuple variant `Enum::B(T1, T2)` also acts as a single-parameter constructor function `fn((T1, T2)) -> Enum`; an empty `enum Never {}` is uninhabited.
+  - Enums are inspected via `match` (they cannot be captured directly across the stage boundary, though scalar values extracted inside a `match` arm may be captured normally).
+
+### 3.3 Type Equality and Aliases
+
+- `type Alias<...> = T;` is a **transparent** alias; `Alias` is interchangeable with its expansion `T`.
+- Tuples are equal iff they have the same arity and pairwise-equal element types.
+- `rel R1 == rel R2` iff `R1 == R2`.
+- `fn(A1) -> B1 == fn(A2) -> B2` iff `A1 == A2` and `B1 == B2`.
+- `\A1 -> B1 == \A2 -> B2` iff `A1 == A2` and `B1 == B2`.
+- `Maybe<T1> == Maybe<T2>` iff `flatten(T1) == flatten(T2)` (see §4.1).
+
+### 3.4 Polymorphism and Type Inference
+
+- v1 supports **plain parametric polymorphism** (Hindley-Milner style) via type parameters `<T, U, ...>` on `fn`, `type`, `struct`, `enum`, and (where instantiated by the caller) `query`.
+  - A generic function `fn paginate<R>(q: rel R, n: int, off: int) -> rel R` works for any record type `R` because `rel R` constrains `R` to be a record type without inspecting its fields.
+  - v1 does **not** include **row polymorphism** (generic helpers that require, add, or drop specific fields on an open record type). All record-type field accesses and record updates must operate on a known record type.
+- **Type inference**:
+  - `let`, `var`, `if let`, and `for` binding types are inferred when omitted.
+  - Lambda parameters (`fn(x) -> ...`) and callback parameters (`\r -> ...`) have their types inferred from context (e.g. `rel.filter(\r -> ...)` immediately binds `r: R`).
+  - Generic type arguments at function call sites are inferred from the argument types (and return context where needed).
+  - Top-level `fn` and `query` parameter types must be explicitly annotated.
+  - All return types (`fn`, `query`, `script_lambda`, and `query_callback`) are optional and inferred when omitted; every `return` statement and the trailing block expression must unify to a single type (a block with no trailing expression and no `return expr;` infers `()`). An explicit `-> type_expr` may be supplied to pin the contract, and is required when the return type is otherwise ambiguous or for polymorphically recursive `fn`s (monomorphically recursive and mutually recursive `fn`s are inferred normally).
+- **Branch unification**: All arms of an `if`/`else` or `match` expression must unify to a single type (including matching record schemas when returning `rel R`, and widening `T` to `Maybe<T>` when another arm has type `Maybe<T>`).
+
+### 3.5 Single-Parameter Functions & Tuple Desugaring
+
+Every script `fn` takes a single argument:
+- `fn f() -> R { ... }` has type `fn(()) -> R`; called as `f()`.
+- `fn f(x: T) -> R { ... }` has type `fn(T) -> R`; called as `f(e)`.
+- `fn f(x: A, y: B) -> R { ... }` has type `fn((A, B)) -> R`; called as `f(e1, e2)` or `f(pair)` where `pair: (A, B)`.
+- A function taking a 1-tuple is declared `fn f((x,): (A,)) -> R` and called as `f((e,))`.
+
+### 3.6 Record Updates (Value-Level and Type-Level)
+
+Given a base record expression `base` of record type $M$ (a finite map from field names to column types) and an update block `{ c_1, ..., c_k }`:
+
+First, partition the clauses into:
+- **Removals**: $D = \{ f \mid \text{clause } \texttt{-}f \}$
+- **Renames**: $N = \{ (f, g) \mid \text{clause } f \texttt{ => } g \}$
+- **Assignments**: $A = \{ (g, e) \mid \text{clause } g\texttt{: }e \text{ or shorthand } r\texttt{.}g \}$
+
+**Simultaneous semantics**: Every expression $e$ in $A$ is evaluated against the enclosing scope where `base` is unchanged (clauses do not see each other's additions, removals, or renames).
+
+**Static validity rules** (all violations are compile-time errors):
+1. **Valid sources**: For every $f \in D$ and every $(f, g) \in N$, $f \in \mathrm{dom}(M)$.
+2. **Unique sources**: No field $f$ may be removed twice, renamed twice, or both removed and renamed.
+3. **Unique targets**: All target names across $N$ (the $g$'s) and $A$ (the $g$'s) must be pairwise distinct. (For example, `{a => c, b => c}`, `{c: 1, c: 2}`, and `{a => c, c: 1}` are all errors.)
+4. **No accidental rename clobber**: For every rename $(f, g) \in N$, if $g \in \mathrm{dom}(M)$, then $g$ must itself be vacated — i.e., $g \in D$ or $g = f$ or there exists $(g, h) \in N$. (Thus `{a => b, b => a}` is valid and swaps `a` and `b`, whereas `{a => b}` when `b` is still present and untouched is an error.)
+5. **Valid column types**: Every expression $e$ in $(g, e) \in A$ must have a valid database column type.
+
+**Resulting record type $M'$**:
+Let $S_{\text{moved}} = D \cup \{ f \mid (f, g) \in N \}$ and $T_{\text{assigned}} = \{ g \mid (g, e) \in A \}$.
+- Start with all $(f, M[f])$ where $f \in \mathrm{dom}(M) \setminus (S_{\text{moved}} \cup T_{\text{assigned}})$.
+- Add $(g, M[f])$ for every $(f, g) \in N$.
+- Add $(g, \mathrm{type}(e))$ for every $(g, e) \in A$ (**overwrites** $M[g]$ if $g \in \mathrm{dom}(M)$).
+
+**Type-level record updates** `BaseType { ... }` follow the exact same rules, with types in place of expressions $e$.
+
+**Record literals** `{ i_1, ..., i_k }` follow the same rules as `{} { ... }` with only assignments $A$ (duplicate field names are a compile-time error; every field must have a valid column type).
+
+### 3.7 Relations & Ordering
+
+A relation of type `rel R` denotes a **finite multiset (bag)** of records of type `R` paired with an ordering state:
+- **Unordered**: Rows have no guaranteed order. (Base tables are always unordered.)
+- **Ordered**: Rows are arranged in a deterministic sequence established by `sort` (ties remain unspecified unless broken by subsequent sort keys).
+
+Ordering is a **semantic property**, not part of the static type `rel R` (so an `if` branch may return a sorted relation while `else` returns an unsorted relation of the same schema; the resulting relation is unordered unless both branches are ordered). Each operation in §6 specifies whether it establishes, preserves, or resets ordering.
+
+---
+
+## 4. Nullability & Three-Valued Logic
+
+SQL's `NULL` is named **`unknown`** in rpcql, and nullable types are written **`Maybe<T>`**.
+
+### 4.1 Flattening
+
+`Maybe` is **idempotent**:
+
+```text
+Maybe<Maybe<T>>  ≡  Maybe<T>
+```
+
+Writing or producing `Maybe<Maybe<T>>` (for example, via a `left_join` on an already-nullable column, or instantiating `Maybe<T>` with `T = Maybe<int>`) automatically flattens to `Maybe<T>`. This matches SQL's single `NULL` representation without requiring hidden presence-flag columns.
+
+*(Note: Because of flattening, a `left_join` on an already-nullable column `c` cannot distinguish "right row did not match" from "right row matched with `c = unknown`" using `c` alone. Check a non-null key column from the right table, e.g. `is_unknown(r.right_id)`, to detect an unmatched row.)*
+
+For any record type $R = \{ f_1: T_1, \dots, f_n: T_n \}$, define:
+
+```text
+Nullable(R) = { f_1: Maybe<T_1>, ..., f_n: Maybe<T_n> }
+```
+
+### 4.2 Widening and Narrowing
+
+- **Implicit widening**: Any value of type `T` implicitly widens to `Maybe<T>`. For example, `let x: Maybe<int> = 5;` and `r.age == 20` (where `r.age: Maybe<int>`) are valid.
+- **No implicit narrowing**: A `Maybe<T>` never implicitly converts to `T`. Narrow explicitly using:
+  - `a ?? b` (coalesce): if `a` is not `unknown`, evaluates to `a`'s inner value; otherwise evaluates to `b`.
+    - `Maybe<T> ?? T -> T`
+    - `Maybe<T> ?? Maybe<T> -> Maybe<T>`
+    - `T ?? T -> T` (always evaluates to `a`)
+  - `is_unknown<T>(e: Maybe<T>) -> bool` (built-in function, available in both script and query phases): returns plain `bool` (`true` if `e` is `unknown`, `false` otherwise; never `unknown`). Negate with `!is_unknown(e)`. (By implicit widening, passing a non-`Maybe` `T` is also accepted and evaluates to `false`.)
+  - `if let pat = e { then_block } else { else_block }` (script phase only): if `e: Maybe<T>` is not `unknown`, matches the inner value of type `T` against `pat` and executes `then_block`; otherwise executes `else_block` (or evaluates to `()` if omitted).
+
+The literal `unknown` has type `Maybe<T>` for an inferred `T`. If `T` cannot be inferred from context, it is a compile-time error.
+
+### 4.3 Operator Lifting & Kleene 3VL
+
+- **Arithmetic & unary `-`**: If either operand is `Maybe<T>`, the operator returns `Maybe<R>` and yields `unknown` whenever any operand is `unknown`.
+- **Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`)**:
+  - `(T, T) -> bool`
+  - `(Maybe<T>, T)`, `(T, Maybe<T>)`, `(Maybe<T>, Maybe<T>)` -> `Maybe<bool>`
+  - Yields `unknown` whenever either operand is `unknown`. In particular, `unknown == unknown` is `unknown`, **not** `true`. Use `is_unknown` to test for `unknown`.
+- **Logical operators (`&&`, `||`, `!`)**:
+  - If all operands are plain `bool`, the result is plain `bool`.
+  - If any operand is `Maybe<bool>`, the result is `Maybe<bool>` following SQL / Kleene strong three-valued logic:
+
+| `a` | `b` | `a && b` | `a \|\| b` | `!a` |
+| --- | --- | --- | --- | --- |
+| `true` | `true` | `true` | `true` | `false` |
+| `true` | `false` | `false` | `true` | `false` |
+| `true` | `unknown` | `unknown` | `true` | `false` |
+| `false` | `true` | `false` | `true` | `true` |
+| `false` | `false` | `false` | `false` | `true` |
+| `false` | `unknown` | `false` | `unknown` | `true` |
+| `unknown` | `true` | `unknown` | `true` | `unknown` |
+| `unknown` | `false` | `false` | `unknown` | `unknown` |
+| `unknown` | `unknown` | `unknown` | `unknown` | `unknown` |
+
+### 4.4 Equivalence vs. Equality
+
+Consistent with SQL, `unknown` is treated as **equivalent to `unknown`** (distinctness / grouping semantics, i.e. SQL `IS NOT DISTINCT FROM`) in:
+- `group_by` (all rows with `unknown` in a grouping key fall into the same group)
+- `distinct` (multiple `unknown` values collapse to one)
+- `union`, `intersect`, `except` (duplicate/matching `unknown` values match)
+
+In contrast, `==` and `!=` in `filter`, `join` predicates, and `if` use 3VL equality (§4.3).
+
+### 4.5 Conditionals with `Maybe<bool>`
+
+- **Script phase**: The condition of `if` and `while` **must** have plain type `bool`. Passing `Maybe<bool>` is a compile-time error; convert explicitly (e.g. `cond ?? false`).
+- **Query phase**: The condition of `if cond { a } else { b }` may have type `bool` or `Maybe<bool>`. It evaluates to `a` when `cond` is `true`, and to `b` when `cond` is `false` or `unknown` (matching SQL `CASE WHEN cond THEN a ELSE b END`). Both `a` and `b` must unify to the same type `T` (widening `U` to `Maybe<U>` if the other branch is `Maybe<U>`).
+
+---
+
+## 5. Script-Phase Semantics
+
+### 5.1 Evaluation Order
+
+- Expressions, function arguments, tuple/list elements, and struct literal fields evaluate strictly **left-to-right**.
+- **Short-circuiting** (script phase):
+  - `a && b`: if `a` is `false`, returns `false` without evaluating `b`.
+  - `a || b`: if `a` is `true`, returns `true` without evaluating `b`.
+  - `a ?? b`: if `a` is not `unknown`, returns `a`'s value without evaluating `b`.
+  - *(In the query phase, the host SQL engine's evaluation order applies; queries should not rely on short-circuiting to prevent runtime errors like division by zero.)*
+
+### 5.2 Control Flow
+
+- `for pat in list_expr { body }`: evaluates `list_expr` (must have type `List<T>`) once, then iterates its elements in order, binding `pat` for each element. Evaluates to `()`.
+- `while cond { body }`: repeatedly evaluates `cond: bool` and executes `body` while `true`. Evaluates to `()`.
+- `break` exits the innermost enclosing `while` or `for` loop. `continue` advances to the next iteration of the innermost loop. Using either outside a loop is a compile-time error.
+- `return expr` exits the enclosing `fn` or `query` (or `script_lambda`) immediately with `expr`. Bare `return;` returns `()`.
+- `match scrutinee { arm1, arm2, ... }` (script phase only):
+  - Evaluates `scrutinee` once, then tests arms strictly **top-to-bottom**. The first matching arm evaluates its body, which becomes the value of the `match` expression.
+  - **Exhaustiveness**: Every `match` must be statically exhaustive (compile-time error if any possible value of the scrutinee's type is uncovered): all variants of an `enum`, both `true` and `false` for `bool`, `unknown` plus exhaustive coverage of `T` for `Maybe<T>`, component-wise for tuples/structs, and a catch-all (`_` or `IDENT`) for open scalar types (`int`, `float`, `string`, etc.). A `match` on an empty `enum` is exhaustive with zero arms. Guarded arms do **not** count toward exhaustiveness.
+  - **Match guards**: An arm may include an optional `if guard_expr` between the pattern and `=>` (in an or-pattern `p1 | p2 if cond`, the guard applies to the entire `match_pattern`). `guard_expr` must have plain type `bool` (not `Maybe<bool>`). When the pattern matches, `guard_expr` is evaluated with the pattern's immutable bindings in scope; if `true`, the arm body executes, and if `false`, matching falls through to the next arm.
+  - **Pattern bindings**: Variables bound by a pattern are immutable (`let`-like) and scoped to that arm's body. Duplicate binding names within a single pattern (e.g. `(x, x)`) are a compile-time error. In an or-pattern `p1 | p2`, both sides must bind the exact same set of variable names with identical types.
+  - **Struct / struct-variant patterns**: Field names must exist on the struct or variant; all omitted fields are a compile-time error unless `..` is present. Shorthand `f` is equivalent to `f: f`.
+  - **Tuple-variant patterns**: `type_path` must be qualified (`Enum::Variant`) and match the variant's arity.
+  - **Literal matching**: Uses value equivalence rather than 3VL `==` (a pattern either matches or does not; it never produces `unknown`).
+  - **Matching `Maybe<T>`**: `unknown` matches only `unknown`; value patterns (literals, tuples, structs, enum variants) match only non-`unknown` inner values of type `T`; `_` and `IDENT` match any remaining value. If the top-level scrutinee has type `Maybe<T>` and an earlier **unguarded** arm already contains a top-level `unknown` pattern (including inside an or-pattern), a subsequent top-level `IDENT` binds the narrowed type `T`; otherwise it binds `Maybe<T>`.
+
+  ```rust
+  enum SortBy { Name, CreatedAt, Custom { ascending: bool } }
+
+  let sorted = match opts.sort_by {
+      SortBy::Name => q.sort(:name asc),
+      SortBy::CreatedAt => q.sort(:created_at desc),
+      SortBy::Custom { ascending: true } => q.sort(:id asc),
+      SortBy::Custom { ascending: false } => q.sort(:id desc),
+  };
+
+  // Matching Maybe<T>: `n` narrows to `int` after `unknown` is handled.
+  match opts.limit {
+      unknown => sorted,
+      0 => sorted.limit(0),
+      n => sorted.limit(n),
+  }
+  ```
+
+### 5.3 Relation Variable Reuse
+
+A `rel R` value represents a query expression, not a materialized result. If a script binds `let q = ...;` and references `q` more than once (e.g. in a self-join or `union`), it has the semantics of **logical duplication** of the query expression. A compiler backend may either inline `q` or emit a shared SQL `WITH` (CTE) clause, since queries are read-only and execute against a single database snapshot.
+
+### 5.4 Built-In Functions
+
+Because scripts do not have method syntax, core operations are provided as free functions:
+
+| Signature | Phases | Behavior |
+| --- | --- | --- |
+| `is_unknown<T>(x: Maybe<T>) -> bool` | script, query | `true` iff `x` is `unknown` (lowers to SQL `IS NULL` in queries) |
+| `len<T>(xs: List<T>) -> int` | script | Number of elements in `xs` |
+| `is_empty<T>(xs: List<T>) -> bool` | script | `true` iff `len(xs) == 0` |
+| `append<T>(xs: List<T>, x: T) -> List<T>` | script | Returns a new list with `x` appended at the end |
+| `concat<T>(xs: List<T>, ys: List<T>) -> List<T>` | script | Returns a new list with elements of `xs` followed by `ys` |
+
+---
+
+## 6. Query-Phase Operations
+
+Throughout this section, `r` denotes a record, `R`, `R1`, `R2`, `S` denote record types, and `Bool3` stands for either `bool` or `Maybe<bool>`.
+
+### 6.1 `filter`
+
+```text
+q.filter(pred)
+```
+- **Type**: `q: rel R`, `pred: \R -> Bool3` $\implies$ `rel R`.
+- **Semantics**: Keeps every record `r` in `q` for which `pred(r)` evaluates to `true` (preserving multiplicity). Records yielding `false` or `unknown` are dropped.
+- **Order**: Preserved.
+
+### 6.2 `map`
+
+```text
+q.map(proj)
+```
+- **Type**: `q: rel R`, `proj: \R -> S` $\implies$ `rel S`.
+- **Semantics**: Replaces each record `r` in `q` with `proj(r)` (preserving multiplicity; duplicates are not removed).
+- **Order**: Preserved.
+
+### 6.3 Joins (`inner_join`, `left_join`, `right_join`, `outer_join`)
+
+All four join operations share the same two forms (default flat merge, or explicit projection):
+
+```text
+q1.<join>(q2, pred)
+q1.<join>(q2, pred, proj)
+```
+
+Let `q1: rel R1`, `q2: rel R2`, and `pred: \(R1, R2) -> Bool3`. (Note that `pred` always receives the un-lifted input types `R1` and `R2`, because it evaluates candidate pairs of actual rows. A pair matches iff `pred(r1, r2)` evaluates to `true`.)
+
+| Operation | Matched pair `(r1, r2)` | Unmatched `r1` | Unmatched `r2` | Projected callback param type |
+| --- | --- | --- | --- | --- |
+| `inner_join` | emitted | dropped | dropped | `(R1, R2)` |
+| `left_join` | emitted | emitted with `r2 = all unknown` | dropped | `(R1, Nullable(R2))` |
+| `right_join` | emitted | dropped | emitted with `r1 = all unknown` | `(Nullable(R1), R2)` |
+| `outer_join` | emitted | emitted with `r2 = all unknown` | emitted with `r1 = all unknown` | `(Nullable(R1), Nullable(R2))` |
+
+- **2-argument form (default flat merge)**:
+  - **Auto-merged equi-join keys ($C$)**: When `pred` is an inline callback of the form `\(p1, p2) -> body` (where `p1` and `p2` are distinct identifiers, with or without an explicit type annotation), define the **merged key set** $C$ as the set of field names $f \in \mathrm{dom}(R_1) \cap \mathrm{dom}(R_2)$ such that:
+    1. `body` contains a top-level `&&`-conjunct (ignoring enclosing parentheses) of the exact syntactic form `p1.f == p2.f` or `p2.f == p1.f`, and
+    2. `R1[f]` and `R2[f]` share the same underlying non-`Maybe` scalar type `T` (i.e. each is either `T` or `Maybe<T>`).
+    
+    Predicates inside `||`, `!`, or `if`, non-equality predicates (`!=`, `<`, ...), and non-inline predicate variables do not contribute to $C$ (since they do not statically guarantee `r1.f == r2.f` for every matched row). If `pred` is not an inline `\(p1, p2) -> body` literal, $C = \emptyset$.
+  - **Static requirement**: $(\mathrm{dom}(R_1) \cap \mathrm{dom}(R_2)) \subseteq C$. Every shared field name must be auto-merged via $C$; any other colliding field name (for instance, `created_at` present on both sides when joining only on `user_id`) is a compile-time error — rename it with `map` first, or supply the 3rd `proj` argument.
+  - **Merged field value and type**: Each $f \in C$ appears **once** in the output record (equivalent to SQL `JOIN ... USING (f)`), with value `COALESCE(r1.f, r2.f)` and tight result type (where `T` is the shared underlying non-`Maybe` type):
+
+    | Operation | Merged value for $f \in C$ | Merged type for $f \in C$ |
+    | --- | --- | --- |
+    | `inner_join` | `r1.f` (equals `r2.f`) | `T` (both sides are guaranteed non-`unknown` for `==` to hold) |
+    | `left_join` | `r1.f` | `R1[f]` |
+    | `right_join` | `r2.f` | `R2[f]` |
+    | `outer_join` | `r1.f ?? r2.f` (coalescing `L[f]` and `U[f]`) | `T` if both `R1[f]` and `R2[f]` are `T`, else `Maybe<T>` |
+
+  - **Result type**: `rel ((L \ C) ∪ (U \ C) ∪ M_C)`, where `(L, U)` is the pair in the table above and `M_C` maps each $f \in C$ to its merged type.
+
+  ```rust
+  // Valid without a projection callback: `user_id` is merged automatically.
+  // Assuming `users: rel {user_id: int, name: string}` and
+  // `orders: rel {user_id: int, amount: int}`, the result is:
+  // `rel {user_id: int, name: string, amount: Maybe<int>}`.
+  users.left_join(orders, \(u, o) -> u.user_id == o.user_id)
+
+  // Also works with compound keys and extra filters:
+  a.inner_join(b, \(x, y) -> x.tenant_id == y.tenant_id && x.id == y.id && y.active)
+  ```
+- **3-argument form (explicit projection)**:
+  - `proj: \(L, U) -> S`. Auto-merging is not applied; `r1` and `r2` remain separate so `proj` can inspect both sides independently. Field name collisions between `R1` and `R2` are permitted.
+  - **Result type**: `rel S`.
+- **Multiplicity**: Standard SQL bag-join multiplicity (if a row `r1` matches `m` copies of `r2`, the pair is emitted `m` times).
+- **Order**: Reset to **unordered**.
+
+### 6.4 `cross_join`
+
+```text
+q1.cross_join(q2)
+q1.cross_join(q2, proj)
+```
+- **Type**: Equivalent to `q1.inner_join(q2, \(r1, r2) -> true)` (or with `proj`). Default form requires $\mathrm{dom}(R_1) \cap \mathrm{dom}(R_2) = \emptyset$ and produces `rel (R1 ∪ R2)`; projected form takes `proj: \(R1, R2) -> S` and produces `rel S`.
+- **Semantics**: Cartesian product of the multisets `q1` and `q2`.
+- **Order**: Reset to **unordered**.
+
+### 6.5 `group_by`
+
+```text
+q.group_by(:k, \r -> proj)
+q.group_by((:k1, :k2, ...), \r -> proj)
+```
+- **Type**: `q: rel R`. Every `ki` must be a distinct field in `R` (missing or duplicate key fields are compile-time errors). `proj` is checked in an **aggregate context** with grouping key set $K = \{k_1, \dots, k_m\}$ and row type `R`, and must produce a record type `S` $\implies$ `rel S`.
+- **Aggregate context typing rules** (for a callback parameter `r: R` and key set $K$):
+  - At the **group level** (outside any aggregate function call):
+    - `r.k` is valid only if $k \in K$, and has type `R[k]`. Referencing `r.f` for $f \notin K$ directly is a compile-time error.
+    - Calling an aggregate function `agg(e)` is valid; its argument `e` is checked at the **row level**.
+    - Operators, literals, `if`/`else`, record literals/updates, captured script variables, and host scalar functions remain valid and combine group-level values.
+  - At the **row level** (inside an aggregate function argument):
+    - `r.f` is valid for **any** field $f \in \mathrm{dom}(R)$, with type `R[f]`.
+    - Calling another aggregate function (nested aggregation, e.g. `sum(max(r.x))`) is a compile-time error.
+  - Using `r` as the base of a record update `r { ... }` at the group level is valid only if all retained fields belong to $K$.
+- **Semantics**: Partitions `q` into maximal non-empty groups whose records have pairwise-equivalent values on all fields in $K$ (with `unknown` equivalent to `unknown`). Emits one record `proj(group)` per group.
+  - **Empty input**: If `q` is empty, produces **0 rows**.
+- **Order**: Reset to **unordered**.
+
+#### Standard Aggregate Functions
+
+| Function | Argument | Return Type | Semantics (over a group of records) |
+| --- | --- | --- | --- |
+| `count()` | none | `int` | Total number of records in the group (`0` if empty) |
+| `count(e)` | `T` or `Maybe<T>` | `int` | Number of records where `e` is not `unknown` (`0` if none) |
+| `count_distinct(e)` | `T` or `Maybe<T>` | `int` | Number of distinct non-`unknown` values of `e` (`0` if none) |
+| `sum(e)` | numeric `N` / `Maybe<N>` | `Maybe<N>` | Sum of non-`unknown` values (`unknown` if none) |
+| `avg(e)` | numeric `N` / `Maybe<N>` | `Maybe<F>` | Arithmetic mean of non-`unknown` values (`unknown` if none; `F` is host engine's float/decimal avg type) |
+| `min(e)` | orderable `T` / `Maybe<T>` | `Maybe<T>` | Minimum non-`unknown` value (`unknown` if none) |
+| `max(e)` | orderable `T` / `Maybe<T>` | `Maybe<T>` | Maximum non-`unknown` value (`unknown` if none) |
+
+Host engines may expose additional aggregate functions.
+
+### 6.6 `aggregate`
+
+```text
+q.aggregate(\r -> proj)
+```
+- **Type**: `q: rel R`. `proj` is checked in the same aggregate context as `group_by` with empty key set $K = \emptyset$ (so no `r.f` may appear outside an aggregate function), and must produce a record type `S` $\implies$ `rel S`.
+- **Semantics**: Aggregates the entire relation `q` as a single group and emits **exactly 1 row**.
+  - **Empty input**: If `q` is empty, produces **1 row** (e.g. `count()` yields `0`; `sum`/`avg`/`min`/`max` yield `unknown`), matching SQL `SELECT agg(...) FROM empty`.
+- **Order**: Reset to **unordered** (trivially 1 row).
+
+### 6.7 `sort`
+
+```text
+q.sort(key1, key2, ...)
+```
+Each `keyi` has the form `:field [asc | desc] [unknowns_first | unknowns_last]`.
+
+- **Type**: `q: rel R`. Every `field` must exist in `R` and have an orderable column type (defined by the host engine) $\implies$ `rel R`.
+- **Defaults**:
+  - Direction defaults to `asc`.
+  - Unknown placement defaults to `unknowns_last` for `asc`, and `unknowns_first` for `desc` (matching SQL/PostgreSQL conventions). Specify explicitly for full cross-engine clarity.
+- **Semantics**: Orders records lexicographically by `key1`, then `key2`, etc. Records that tie on all keys have unspecified relative order (sorting is not guaranteed to be stable).
+- **Order**: Establishes **ordered** (replacing any prior order).
+
+### 6.8 `limit` and `offset`
+
+```text
+q.limit(n)
+q.offset(n)
+```
+- **Type**: `q: rel R`, `n: int` (script expression) $\implies$ `rel R`.
+- **Runtime check**: If `n < 0`, raises a script-phase runtime error.
+- **Semantics**:
+  - `limit(n)` retains at most the first `n` records (`n == 0` yields an empty relation).
+  - `offset(n)` discards the first `n` records (if `n >= |q|`, yields an empty relation).
+  - When `q` is **unordered**, which `n` records are retained or discarded is unspecified (matching SQL `LIMIT`/`OFFSET` without `ORDER BY`).
+- **Order**: Preserved.
+
+### 6.9 `distinct`
+
+```text
+q.distinct()
+```
+- **Type**: `q: rel R` $\implies$ `rel R`.
+- **Semantics**: Eliminates duplicate records so that every distinct record appears with multiplicity `1`. Two records are duplicates iff all corresponding field values are equivalent (with `unknown` equivalent to `unknown`).
+- **Order**: Preserved (if ordered, retains the relative order of first occurrences).
+
+### 6.10 Set Operations (`union`, `union_all`, `intersect`, `except`)
+
+```text
+q1.union(q2)
+q1.union_all(q2)
+q1.intersect(q2)
+q1.except(q2)
+```
+- **Type**: `q1: rel R`, `q2: rel R` $\implies$ `rel R`. Both relations must have the **exact same record type `R`** (matching field names and types; field order does not matter).
+- **Semantics** (with `unknown` equivalent to `unknown`):
+  - `union_all`: Multiset union (sum of multiplicities; preserves duplicates).
+  - `union`: Set union (each record present in `q1` or `q2`, multiplicity `1`).
+  - `intersect`: Set intersection (each record present in both `q1` and `q2`, multiplicity `1`).
+  - `except`: Set difference (each record present in `q1` and not in `q2`, multiplicity `1`).
+- **Order**: Reset to **unordered**.
+
+---
+
+## 7. Host Database Engine Contract
+
+An embedding supplies the following to the rpcql compiler and runtime:
+
+1. **Scalar types**: Names (lowercase), literal compatibility, equality/ordering support, and arithmetic/numeric signatures (including mappings for required `bool` and `int`, and the result type of `avg`).
+2. **Table catalog**: Mapping from table names to record types `R` (with nullable columns represented as `Maybe<T>`).
+3. **Scalar functions**: Signatures of host-provided functions callable inside `qexpr` (e.g. `lower`, `like`, `abs`, `now`).
+4. **Aggregate functions**: Implementations of the standard aggregates in §6.5, plus any engine-specific aggregates.
+5. **Query compilation & parameterization**: Every cross-stage captured value must be bound as a parameterized query value (or equivalent injection-safe encoding), never spliced into raw SQL text.
+
+---
+
+## 8. Deferred / Future Extensions
+
+The following are intentionally out of scope for v1, and v1 is designed not to preclude adding them later:
+
+- **Row polymorphism** (e.g. `fn only_active<r>(q: rel {active: bool, ..r}) -> rel {active: bool, ..r}`) for field-level generic helpers.
+- **Subqueries** (`exists`, `in`, scalar subqueries).
+- **Window functions** (`over`, `partition_by`, ranking/lag/lead).
+- **Recursive queries** (`WITH RECURSIVE`).
+- **Nested record / tuple / relation fields** inside record types.
+- **First-class field accessors** (`Field<R, T>`).
+- **Data modification** (`insert`, `update`, `delete`).
+- **Explicit table aliases** in imports (e.g. `import table users as u;`) and multi-schema namespaces.
+
+---
+
+## 9. Worked Example
+
+```rust
+import table users;
+import table orders;
+
+struct OrderSummaryFilter {
+    min_total: Maybe<int>,
+    only_active_users: bool,
+    limit: Maybe<int>,
+    offset: int,
+}
+
+type OrderSummary = {
+    user_id: int,
+    name: string,
+    order_count: int,
+    total_spent: Maybe<int>,
+};
+
+fn paginate<R>(q: rel R, limit: Maybe<int>, offset: int) -> rel R {
+    var out = q.offset(offset);
+    if let n = limit {
+        out = out.limit(n);
+    }
+    out
+}
+
+query summarize_orders(opts: OrderSummaryFilter) -> rel OrderSummary {
+    var u = users;
+    if opts.only_active_users {
+        u = u.filter(\row -> row.active);
+    }
+
+    var o = orders;
+    if !is_unknown(opts.min_total) {
+        o = o.filter(\row -> row.amount >= opts.min_total);
+    }
+
+    let joined = u.left_join(
+        o,
+        \(user, order) -> user.id == order.user_id,
+        \(user, order) -> {
+            user_id: user.id,
+            name: user.name,
+            amount: order.amount,
+        },
+    );
+
+    let grouped = joined.group_by(
+        (:user_id, :name),
+        \row -> {
+            user_id: row.user_id,
+            name: row.name,
+            order_count: count(row.amount),
+            total_spent: sum(row.amount),
+        },
+    );
+
+    paginate(
+        grouped.sort(:total_spent desc unknowns_last, :user_id asc),
+        opts.limit,
+        opts.offset,
+    )
+}
+```
