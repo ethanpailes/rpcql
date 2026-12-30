@@ -20,7 +20,7 @@ rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type c
 A relation callback `\p -> qexpr` constructs a fragment of a query expression. When `qexpr` references a variable or field path bound in an enclosing **script** scope (for example, `v` or `opts.min_age`):
 
 - **Capture by value (snapshotting)**: The captured expression is evaluated **immediately** when the callback expression is evaluated in the script phase, and its value is attached to the query expression as a **bound query parameter** (never interpolated as text). Subsequent reassignment of a `var` binding in the script phase does **not** affect previously constructed relation expressions.
-- **Capturable types**: Only values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`) may be captured across the stage boundary. (Capturing a field `opts.min_age` of a script `struct` is valid as long as the field's type is capturable; the scalar field value itself is captured, not the whole `struct`.)
+- **Capturable types**: Values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`), as well as `List<S>` and `List<Maybe<S>>` (used solely as the right-hand side of `in` inside `qexpr`), may be captured across the stage boundary. (Capturing a field `opts.min_age` or `opts.ids` of a script `struct` is valid as long as the field's type is capturable; the field value itself is captured, not the whole `struct`.)
 - **No script functions in queries**: Calling a user-defined script `fn` (or a script lambda) inside `qexpr` is a compile-time error. Only built-in operators, built-in scalar functions available in both phases (`is_unknown`), built-in aggregate functions (in aggregate contexts), and host-engine scalar functions may appear in `qexpr`. To reuse query predicates or transformations, write a script `fn` that accepts/returns a `rel R` or returns a relation callback `\R -> T`.
 
 ### 1.2 Value Semantics
@@ -69,6 +69,7 @@ Database tables are **not** implicitly in scope; they must be imported via:
 A module may declare zero or more `query` items. A `query` obeys the same typing and scoping rules as a `fn`, except:
 - Its parameter types must be serializable/accepted by the embedding RPC host (scalars, `Maybe<T>`, `List<T>`, tuples, `struct`s, and `enum`s composed thereof — not `rel`, `fn`, or `\`).
 - Its return type annotation is optional (inferred from the body when omitted) and must resolve to `rel R` for some concrete record type `R` (no unresolved generic type parameters in the return type when invoked). If any field type remains ambiguous (e.g. an unconstrained `unknown`), it is a compile-time error. Because every `query` entry point's signature is fully resolved statically, compilers can export the resolved interface (parameter types, referenced `struct`s/`enum`s, and return record types) for downstream code generators.
+- **Doc comments**: `///` doc comments attached to `query`, `fn`, `type`, `struct`, `enum`, struct fields, and enum variants have no effect on typing or runtime execution, and are preserved in the exported JSON interface metadata for downstream code generators.
 
 ---
 
@@ -109,6 +110,7 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
 ### 3.3 Type Equality and Aliases
 
 - `type Alias<...> = T;` is a **transparent** alias; `Alias` is interchangeable with its expansion `T`.
+- `typeof(e)` resolves statically at compile time to the type of the script expression `e` without evaluating `e` (for an imported table `users`, `typeof(users)` is `rel R_users`). `e` must be well-typed and unambiguous in the enclosing scope where `typeof(e)` appears (e.g. a `fn` parameter typed `typeof(users)` references a module-level `import table users;`, not another parameter of the same `fn`).
 - Tuples are equal iff they have the same arity and pairwise-equal element types.
 - `rel R1 == rel R2` iff `R1 == R2`.
 - `fn(A1) -> B1 == fn(A2) -> B2` iff `A1 == A2` and `B1 == B2`.
@@ -124,6 +126,7 @@ A module may declare zero or more `query` items. A `query` obeys the same typing
   - `let`, `var`, `if let`, and `for` binding types are inferred when omitted.
   - Lambda parameters (`fn(x) -> ...`) and callback parameters (`\r -> ...`) have their types inferred from context (e.g. `rel.filter(\r -> ...)` immediately binds `r: R`).
   - Generic type arguments at function call sites are inferred from the argument types (and return context where needed).
+  - Inline type ascription `(e : T)` (available in both script and query phases) is a pure compile-time check/hint with no runtime cast or conversion; `e` must unify with `T` (including implicit widening `U -> Maybe<U>`). It disambiguates unconstrained expressions such as `(unknown : Maybe<string>)` or `([] : List<int>)` without annotating an enclosing `let` or `query`.
   - Top-level `fn` and `query` parameter types must be explicitly annotated.
   - All return types (`fn`, `query`, `script_lambda`, and `query_callback`) are optional and inferred when omitted; every `return` statement and the trailing block expression must unify to a single type (a block with no trailing expression and no `return expr;` infers `()`). An explicit `-> type_expr` may be supplied to pin the contract, and is required when the return type is otherwise ambiguous or for polymorphically recursive `fn`s (monomorphically recursive and mutually recursive `fn`s are inferred normally).
 - **Branch unification**: All arms of an `if`/`else` or `match` expression must unify to a single type (including matching record schemas when returning `rel R`, and widening `T` to `Maybe<T>` when another arm has type `Maybe<T>`).
@@ -205,7 +208,7 @@ Nullable(R) = { f_1: Maybe<T_1>, ..., f_n: Maybe<T_n> }
     - `Maybe<T> ?? Maybe<T> -> Maybe<T>`
     - `T ?? T -> T` (always evaluates to `a`)
   - `is_unknown<T>(e: Maybe<T>) -> bool` (built-in function, available in both script and query phases): returns plain `bool` (`true` if `e` is `unknown`, `false` otherwise; never `unknown`). Negate with `!is_unknown(e)`. (By implicit widening, passing a non-`Maybe` `T` is also accepted and evaluates to `false`.)
-  - `if let pat = e { then_block } else { else_block }` (script phase only): if `e: Maybe<T>` is not `unknown`, matches the inner value of type `T` against `pat` and executes `then_block`; otherwise executes `else_block` (or evaluates to `()` if omitted).
+  - `if let` and `let ... else` (script phase only): accept any `match_pattern` (see §5.2). When the scrutinee has type `Maybe<T>` and the pattern does not match `unknown` (i.e. is not `unknown`, `_`, or an or-pattern containing `unknown`), they match the non-`unknown` inner value of type `T`.
 
 The literal `unknown` has type `Maybe<T>` for an inferred `T`. If `T` cannot be inferred from context, it is a compile-time error.
 
@@ -216,6 +219,13 @@ The literal `unknown` has type `Maybe<T>` for an inferred `T`. If `T` cannot be 
   - `(T, T) -> bool`
   - `(Maybe<T>, T)`, `(T, Maybe<T>)`, `(Maybe<T>, Maybe<T>)` -> `Maybe<bool>`
   - Yields `unknown` whenever either operand is `unknown`. In particular, `unknown == unknown` is `unknown`, **not** `true`. Use `is_unknown` to test for `unknown`.
+- **List membership (`x in xs`)** (available in both script and query phases):
+  - `x` has type `T` or `Maybe<T>` (where `T` is a scalar type supporting `==`), and `xs` has type `List<T>` or `List<Maybe<T>>` (in `qexpr`, `xs` may be a captured script list or an inline scalar list literal `[e1, e2, ...]`; captured lists are bound as query parameters, e.g. SQL `IN ($1, ...)` or `= ANY($1)`).
+  - Returns `bool` if neither `x` nor `xs`'s element type is `Maybe<...>`, and `Maybe<bool>` otherwise.
+  - Semantics match SQL `IN` (the Kleene 3VL disjunction `x == e_1 || ... || x == e_n`):
+    - **Empty list**: always `false` (even when `x` is `unknown`, lowering cleanly to SQL `FALSE`).
+    - Otherwise: `true` if `x` is not `unknown` and equals at least one non-`unknown` element; `unknown` if no element equals `x` and either `x` is `unknown` or `xs` contains `unknown`; `false` otherwise.
+    - Negate with `!(x in xs)` (following Kleene 3VL `!`).
 - **Logical operators (`&&`, `||`, `!`)**:
   - If all operands are plain `bool`, the result is plain `bool`.
   - If any operand is `Maybe<bool>`, the result is `Maybe<bool>` following SQL / Kleene strong three-valued logic:
@@ -261,6 +271,8 @@ In contrast, `==` and `!=` in `filter`, `join` predicates, and `if` use 3VL equa
 
 ### 5.2 Control Flow
 
+- `if let pat = e { then_block } else { else_block }` (script phase only): accepts any `match_pattern` (with optional `else`, defaulting to `{}`). If `e` has type `Maybe<T>` and `pat` is not `unknown`, `_`, or an or-pattern containing `unknown`, it desugars to `match e { unknown => else_block, pat => then_block, _ => else_block }`; otherwise it desugars to `match e { pat => then_block, _ => else_block }`.
+- `let pat = e else { diverge_block };` (script phase only): accepts any `match_pattern` (with the same `Maybe<T>` non-`unknown` handling as `if let`). If `e` matches `pat`, its bindings are introduced as immutable (`let`) variables in the enclosing block for all subsequent statements. Otherwise, `diverge_block` executes. `diverge_block` **must diverge** on every control-flow path (ending in `return`, `break`, `continue`, an exhaustive `match` on an empty `enum`, or a conditional/match whose every branch diverges); a `diverge_block` that can fall through is a compile-time error.
 - `for pat in list_expr { body }`: evaluates `list_expr` (must have type `List<T>`) once, then iterates its elements in order, binding `pat` for each element. Evaluates to `()`.
 - `while cond { body }`: repeatedly evaluates `cond: bool` and executes `body` while `true`. Evaluates to `()`.
 - `break` exits the innermost enclosing `while` or `for` loop. `continue` advances to the next iteration of the innermost loop. Using either outside a loop is a compile-time error.

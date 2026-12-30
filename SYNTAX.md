@@ -31,7 +31,8 @@ Source files are encoded as UTF-8.
 
 Whitespace (` `, `\t`, `\r`, `\n`) separates tokens and is otherwise insignificant.
 
-- **Line comments** begin with `//` and run to the next `\n` or end of file.
+- **Line comments** begin with `//` (excluding `///` unless starting with `////`) and run to the next `\n` or end of file.
+- **Doc comments** (`DOC_COMMENT`) begin with `///` (not followed by `/`) and run to the next `\n` or end of file. Consecutive `///` lines attach as a single doc string (stripping at most one leading space per line, joined by `\n`) to the immediately following `type`, `struct`, `enum`, `fn`, `query`, `struct_field`, or `enum_variant`. A `///` comment anywhere else is a compile-time error.
 - **Block comments** begin with `/*` and end at the first `*/` (non-nested).
 
 ### 2.2 Identifiers
@@ -55,7 +56,7 @@ IDENT_CONT  = IDENT_START | "0".."9" ;
 break    continue  else      enum      false     fn
 for      if        import    in        let       match
 query    rel       return    schema    struct    table
-true     type      unknown   var       while
+true     type      typeof    unknown   var       while
 ```
 
 **Contextual keywords** (valid as `IDENT` elsewhere; carry special meaning only in `sort_key`):
@@ -113,11 +114,11 @@ An rpcql file (module) consists of zero or more top-level items.
 program        = item* EOF ;
 
 item           = import_decl
-               | type_alias_decl
-               | struct_decl
-               | enum_decl
-               | fn_decl
-               | query_decl ;
+               | DOC_COMMENT* type_alias_decl
+               | DOC_COMMENT* struct_decl
+               | DOC_COMMENT* enum_decl
+               | DOC_COMMENT* fn_decl
+               | DOC_COMMENT* query_decl ;
 ```
 
 ### 3.1 Table Imports
@@ -142,12 +143,12 @@ import table users;
 type_alias_decl = "type" IDENT type_params? "=" type_expr ";" ;
 
 struct_decl     = "struct" IDENT type_params? "{" ( struct_field ( "," struct_field )* ","? )? "}" ;
-struct_field    = IDENT ":" type_expr ;
+struct_field    = DOC_COMMENT* IDENT ":" type_expr ;
 
 enum_decl       = "enum" IDENT type_params? "{" ( enum_variant ( "," enum_variant )* ","? )? "}" ;
-enum_variant    = IDENT                                                        /* unit variant */
-                | IDENT "(" ( type_expr ( "," type_expr )* ","? )? ")"         /* tuple variant */
-                | IDENT "{" ( struct_field ( "," struct_field )* ","? )? "}" ; /* struct variant */
+enum_variant    = DOC_COMMENT* IDENT                                                        /* unit variant */
+                | DOC_COMMENT* IDENT "(" ( type_expr ( "," type_expr )* ","? )? ")"         /* tuple variant */
+                | DOC_COMMENT* IDENT "{" ( struct_field ( "," struct_field )* ","? )? "}" ; /* struct variant */
 
 type_params     = "<" IDENT ( "," IDENT )* ","? ">" ;
 ```
@@ -188,8 +189,11 @@ rel_type           = "rel" postfix_type ;
 postfix_type       = primary_type record_type_update* ;
 
 primary_type       = named_type
+                   | typeof_type
                    | record_type
                    | tuple_or_paren_type ;
+
+typeof_type        = "typeof" "(" expr ")" ;
 
 named_type         = IDENT type_args? ;
 type_args          = "<" type_expr ( "," type_expr )* ","? ">" ;
@@ -221,7 +225,7 @@ type_list          = type_expr ( "," type_expr )* ","? ;
 
 ## 5. Patterns
 
-**Irrefutable patterns** (`pattern`) are used in `let`, `var`, `if let`, `for`, `fn`/`query` parameters, and `\` callbacks (struct destructuring applies only to script `struct`s, not records inside `\r -> ...`).
+**Irrefutable patterns** (`pattern`) are used in `let` (without `else`), `var`, `for`, `fn`/`query` parameters, and `\` callbacks (struct destructuring applies only to script `struct`s, not records inside `\r -> ...`).
 
 ```ebnf
 pattern        = "_"
@@ -239,7 +243,7 @@ struct_pattern_field
                = IDENT ( ":" pattern )? ;
 ```
 
-**Match patterns** (`match_pattern`) may be refutable and are used in `match` arms (script phase only).
+**Match patterns** (`match_pattern`) may be refutable and are used in `match` arms, `if let`, and `let ... else` (script phase only).
 
 ```ebnf
 match_pattern  = single_pattern ( "|" single_pattern )* ;
@@ -283,7 +287,8 @@ stmt           = ";"
                | block_expr_stmt
                | expr_stmt ;
 
-let_stmt       = "let" pattern ( ":" type_expr )? "=" expr ";" ;
+let_stmt       = "let" pattern ( ":" type_expr )? "=" expr ";"
+               | "let" match_pattern ( ":" type_expr )? "=" expr "else" block ";" ;
 var_stmt       = "var" pattern ( ":" type_expr )? "=" expr ";" ;
 
 assign_stmt    = lvalue "=" expr ";" ;
@@ -320,7 +325,7 @@ Listed from **lowest** to **highest** precedence:
 | 2 | `??` | Right | Unknown-coalescing |
 | 3 | `\|\|` | Left | Logical OR (Kleene 3VL) |
 | 4 | `&&` | Left | Logical AND (Kleene 3VL) |
-| 5 | `==`, `!=`, `<`, `<=`, `>`, `>=` | Non-associative | Comparison |
+| 5 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | Non-associative | Comparison, list membership |
 | 6 | `+`, `-` | Left | Addition, subtraction |
 | 7 | `*`, `/`, `%` | Left | Multiplication, division, remainder |
 | 8 | `!`, `-` | Right (prefix) | Logical NOT, unary negation |
@@ -346,7 +351,7 @@ expr           = if_expr
                | query_callback
                | coalesce_expr ;
 
-if_expr        = "if" "let" pattern "=" expr_no_brace block else_clause?
+if_expr        = "if" "let" match_pattern "=" expr_no_brace block else_clause?
                | "if" expr_no_brace block else_clause? ;
 else_clause    = "else" ( if_expr | block ) ;
 
@@ -368,7 +373,7 @@ coalesce_expr  = or_expr ( "??" coalesce_expr )? ;
 or_expr        = and_expr ( "||" and_expr )* ;
 and_expr       = cmp_expr ( "&&" cmp_expr )* ;
 cmp_expr       = add_expr ( cmp_op add_expr )? ;
-cmp_op         = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+cmp_op         = "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" ;
 add_expr       = mul_expr ( ( "+" | "-" ) mul_expr )* ;
 mul_expr       = unary_expr ( ( "*" | "/" | "%" ) unary_expr )* ;
 unary_expr     = ( "!" | "-" ) unary_expr
@@ -387,11 +392,12 @@ primary_expr   = literal
                | tuple_or_paren_expr ;
 
 struct_lit     = type_path "{" ( struct_lit_field ( "," struct_lit_field )* ","? )? "}" ;
-struct_lit_field = IDENT ":" expr ;
+struct_lit_field = IDENT ( ":" expr )? ;       /* shorthand `a` desugars to `a: a` */
 
 list_lit       = "[" ( expr ( "," expr )* ","? )? "]" ;
 
 tuple_or_paren_expr = "(" ")"
+                    | "(" expr ":" type_expr ")"                          /* type ascription */
                     | "(" expr "," ")"
                     | "(" expr ( "," expr )+ ","? ")"
                     | "(" expr ")" ;
@@ -452,7 +458,10 @@ q_if_expr      = "if" qexpr_no_brace "{" qexpr "}" "else" ( q_if_expr | "{" qexp
 q_coalesce_expr = q_or_expr ( "??" q_coalesce_expr )? ;
 q_or_expr      = q_and_expr ( "||" q_and_expr )* ;
 q_and_expr     = q_cmp_expr ( "&&" q_cmp_expr )* ;
-q_cmp_expr     = q_add_expr ( cmp_op q_add_expr )? ;
+q_cmp_expr     = q_add_expr ( q_cmp_op q_add_expr | "in" q_in_rhs )? ;
+q_cmp_op       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+q_in_rhs       = "[" ( qexpr ( "," qexpr )* ","? )? "]"
+               | IDENT ( "." IDENT | "." INT_LIT )* ;
 q_add_expr     = q_mul_expr ( ( "+" | "-" ) q_mul_expr )* ;
 q_mul_expr     = q_unary_expr ( ( "*" | "/" | "%" ) q_unary_expr )* ;
 q_unary_expr   = ( "!" | "-" ) q_unary_expr
@@ -467,6 +476,7 @@ q_primary_expr = literal
                | q_call
                | IDENT
                | record_lit
+               | "(" qexpr ":" type_expr ")"           /* type ascription */
                | "(" qexpr ")" ;
 
 q_call         = IDENT "(" ( qexpr ( "," qexpr )* ","? )? ")" ;
@@ -532,3 +542,5 @@ old_rec {
    `t.0.1` tokenizes as `IDENT(".") INT_LIT(".") INT_LIT`, not `IDENT(".") FLOAT_LIT`, whenever `.` immediately precedes a digit in `postfix_op`.
 8. **Enum unit variants vs. bindings in `match_pattern`**:
    Because enum variants are always qualified as `Enum::Variant`, a bare `IDENT` in a pattern is unambiguously a variable binding (never a unit variant).
+9. **`let ... else` initializer restriction**:
+   To avoid `else` attaching to an `if` inside the initializer, the `expr` in `let pat = expr else block;` must not be an unparenthesized block-ending expression (`if`, `match`, `while`, `for`, or `block`); wrap it in parentheses if needed.
