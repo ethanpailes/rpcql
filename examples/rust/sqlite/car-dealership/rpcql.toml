@@ -1,0 +1,8 @@
+dialect = "sqlite"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "rust"
+# driver = "rusqlite" # default for sqlite
+# out = "src/rpcql"   # default for rust

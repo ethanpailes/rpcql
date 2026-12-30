@@ -336,7 +336,7 @@ fn encode_ref_expr(
                 "match {ref_expr} {{ Some(__b) => {inner_code}, None => rpcql_interp::Value::Unknown }}"
             ))
         }
-        other => encode_expr(other, &format!("{ref_expr}.as_ref()"), module_expr, tp_map),
+        other => encode_expr(other, &format!("({ref_expr}).as_ref()"), module_expr, tp_map),
     }
 }
 
@@ -356,7 +356,7 @@ fn encode_expr(
         InterfaceType::List { inner } => {
             let inner_code = encode_expr(inner, "__it", module_expr, tp_map)?;
             Ok(format!(
-                "rpcql_interp::Value::List({ref_expr}.iter().map(|__it| Ok({inner_code})).collect::<Result<Vec<_>, Error>>()?)"
+                "rpcql_interp::Value::List(({ref_expr}).iter().map(|__it| Ok({inner_code})).collect::<Result<Vec<_>, Error>>()?)"
             ))
         }
         InterfaceType::Unit => Ok("rpcql_interp::Value::Unit".to_string()),

@@ -22,6 +22,7 @@ default-members = [
 ]
 exclude = [
     "examples/rust/postgres/car-dealership",
+    "examples/rust/sqlite/car-dealership",
     "fuzz",
     "rpcql-pg-ext",
 ]
