@@ -1,0 +1,17 @@
+dialect = "postgres"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[postgres]
+sql_out = "rpcql/sql"
+versioned = true
+
+[codegen]
+lang = "rust"
+# driver = "tokio-postgres" # default for postgres
+# out = "src/rpcql"         # default for rust
+
+# Keep dependencies lightweight by mapping timestamps to RFC/Postgres strings.
+# Swap these for `chrono::DateTime<chrono::Utc>` (the default) when using `chrono`.
+[codegen.rust.postgres.types]
+timestamptz = "String"

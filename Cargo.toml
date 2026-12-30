@@ -21,6 +21,7 @@ default-members = [
     "rpcql-gen",
 ]
 exclude = [
+    "examples/rust/postgres/car-dealership",
     "fuzz",
     "rpcql-pg-ext",
 ]
