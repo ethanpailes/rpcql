@@ -1,0 +1,466 @@
+use rpcql_core::{BinOp, Literal, SortDir, Span, Spanned, UnOp, UnknownsOrder};
+
+pub type Ident = Spanned<String>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypePath {
+    pub base: Ident,
+    pub member: Option<Ident>,
+}
+
+impl TypePath {
+    pub fn span(&self) -> Span {
+        match &self.member {
+            Some(m) => self.base.span.merge(m.span),
+            None => self.base.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Import(ImportDecl),
+    TypeAlias(TypeAliasDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Fn(FnDecl),
+    Query(QueryDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportDecl {
+    Table { name: Ident, span: Span },
+    SchemaWildcard { span: Span },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeAliasDecl {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructField {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnumVariantKind {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Struct(Vec<StructField>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub kind: EnumVariantKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub pattern: Pattern,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryDecl {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExprKind {
+    Named {
+        name: Ident,
+        args: Vec<TypeExpr>,
+    },
+    Typeof(Box<Expr>),
+    Record(Vec<(Ident, TypeExpr)>),
+    RecordUpdate {
+        base: Box<TypeExpr>,
+        clauses: Vec<RecordTypeClause>,
+    },
+    Tuple(Vec<TypeExpr>),
+    Unit,
+    Rel(Box<TypeExpr>),
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+    },
+    Callback {
+        param: Box<TypeExpr>,
+        ret: Box<TypeExpr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordTypeClause {
+    Assign { name: Ident, ty: TypeExpr },
+    Remove(Ident),
+    Rename { from: Ident, to: Ident },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructPatternField {
+    pub name: Ident,
+    pub pattern: Option<Pattern>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    Binding(Ident),
+    Literal(Literal),
+    Tuple(Vec<Pattern>),
+    StructOrVariant {
+        path: TypePath,
+        fields: Vec<StructPatternField>,
+        rest: bool,
+    },
+    TupleVariant {
+        path: TypePath,
+        elems: Vec<Pattern>,
+    },
+    UnitVariant(TypePath),
+    Or(Vec<Pattern>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Empty(Span),
+    Import(ImportDecl),
+    Let {
+        pattern: Pattern,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        mutable: bool,
+        span: Span,
+    },
+    LetElse {
+        pattern: Pattern,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        else_block: Block,
+        span: Span,
+    },
+    Assign {
+        base: Ident,
+        fields: Vec<Ident>,
+        value: Expr,
+        span: Span,
+    },
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
+    Expr {
+        expr: Expr,
+        has_semi: bool,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LambdaParam {
+    pub pattern: Pattern,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructLitField {
+    pub name: Ident,
+    pub value: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl Expr {
+    pub fn is_block_like(&self) -> bool {
+        matches!(
+            self.kind,
+            ExprKind::Block(_)
+                | ExprKind::If { .. }
+                | ExprKind::IfLet { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::While { .. }
+                | ExprKind::For { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Literal(Literal),
+    Path(TypePath),
+    StructLit {
+        path: TypePath,
+        fields: Vec<StructLitField>,
+    },
+    ListLit(Vec<Expr>),
+    TupleLit(Vec<Expr>),
+    Ascribe {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    FieldAccess {
+        base: Box<Expr>,
+        field: Ident,
+    },
+    TupleAccess {
+        base: Box<Expr>,
+        index: usize,
+        index_span: Span,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    RelOp {
+        base: Box<Expr>,
+        op: RelOpCall,
+    },
+    Unary {
+        op: UnOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    ScriptLambda {
+        params: Vec<LambdaParam>,
+        ret_type: Option<TypeExpr>,
+        body: Box<Expr>,
+    },
+    QueryCallback(QueryCallback),
+    Block(Block),
+    If {
+        cond: Box<Expr>,
+        then_block: Block,
+        else_expr: Option<Box<Expr>>,
+    },
+    IfLet {
+        pattern: Pattern,
+        value: Box<Expr>,
+        then_block: Block,
+        else_expr: Option<Box<Expr>>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    While {
+        cond: Box<Expr>,
+        body: Block,
+    },
+    For {
+        pattern: Pattern,
+        iter: Box<Expr>,
+        body: Block,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortKey {
+    pub field: Ident,
+    pub dir: SortDir,
+    pub unknowns: UnknownsOrder,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RelOpCall {
+    GroupBy {
+        keys: Vec<Ident>,
+        proj: QueryCallback,
+        span: Span,
+    },
+    Aggregate {
+        proj: QueryCallback,
+        span: Span,
+    },
+    Sort {
+        keys: Vec<SortKey>,
+        span: Span,
+    },
+    Named {
+        name: Ident,
+        args: Vec<Expr>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryCallback {
+    pub pattern: Pattern,
+    pub ty: Option<TypeExpr>,
+    pub body: Box<QExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QExpr {
+    pub kind: QExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QInRhs {
+    List(Vec<QExpr>),
+    Path {
+        base: Ident,
+        steps: Vec<QPathStep>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QPathStep {
+    Field(Ident),
+    TupleIndex(usize, Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QExprKind {
+    Literal(Literal),
+    Ident(Ident),
+    Call {
+        name: Ident,
+        args: Vec<QExpr>,
+    },
+    RecordLit(Vec<RecordLitItem>),
+    RecordUpdate {
+        base: Box<QExpr>,
+        clauses: Vec<RecordUpdateClause>,
+    },
+    FieldAccess {
+        base: Box<QExpr>,
+        field: Ident,
+    },
+    TupleAccess {
+        base: Box<QExpr>,
+        index: usize,
+        index_span: Span,
+    },
+    Ascribe {
+        expr: Box<QExpr>,
+        ty: TypeExpr,
+    },
+    Unary {
+        op: UnOp,
+        expr: Box<QExpr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<QExpr>,
+        right: Box<QExpr>,
+    },
+    In {
+        expr: Box<QExpr>,
+        rhs: QInRhs,
+    },
+    If {
+        cond: Box<QExpr>,
+        then_expr: Box<QExpr>,
+        else_expr: Box<QExpr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordLitItem {
+    Assign { name: Ident, value: QExpr },
+    Shorthand { base: Ident, field: Ident },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordUpdateClause {
+    Assign { name: Ident, value: QExpr },
+    Shorthand { base: Ident, field: Ident },
+    Remove(Ident),
+    Rename { from: Ident, to: Ident },
+}

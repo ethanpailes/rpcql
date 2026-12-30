@@ -1,0 +1,17 @@
+[package]
+name = "rpcql-compiler"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+arbitrary = ["dep:arbitrary"]
+
+[dependencies]
+rpcql-core = { path = "../rpcql-core" }
+serde.workspace = true
+serde_json.workspace = true
+arbitrary = { version = "1", optional = true }
+
+[dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }

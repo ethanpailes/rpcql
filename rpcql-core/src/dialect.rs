@@ -1,0 +1,178 @@
+use crate::catalog::Catalog;
+use crate::ir::RelGraph;
+use crate::ops::{BinOp, Literal, UnOp};
+use crate::types::{ScalarType, Type};
+use std::cmp::Ordering;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnSig {
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialectError(pub String);
+
+impl fmt::Display for DialectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DialectError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlQuery {
+    pub sql: String,
+    pub param_count: usize,
+}
+
+/// Compile-time, pure database dialect contract (no live DB connection required).
+pub trait Dialect {
+    fn name(&self) -> &str;
+
+    /// Returns true if `name` is a recognized scalar type for this engine.
+    fn is_scalar(&self, name: &str) -> bool;
+
+    fn is_numeric(&self, ty: &ScalarType) -> bool;
+    fn is_orderable(&self, ty: &ScalarType) -> bool;
+    fn is_equatable(&self, ty: &ScalarType) -> bool;
+
+    fn int_literal_type(&self) -> ScalarType {
+        ScalarType::int()
+    }
+
+    fn float_literal_type(&self) -> ScalarType {
+        ScalarType::new("float64")
+    }
+
+    fn string_literal_type(&self) -> ScalarType {
+        ScalarType::new("string")
+    }
+
+    /// Return type of `avg(e)` when `e` has numeric scalar type `ty` (before `Maybe` wrapping).
+    fn avg_return_type(&self, ty: &ScalarType) -> Option<ScalarType>;
+
+    /// Return type of a unary arithmetic/negation op on a non-`Maybe` scalar.
+    fn unop_type(&self, op: UnOp, ty: &ScalarType) -> Option<ScalarType> {
+        match op {
+            UnOp::Neg if self.is_numeric(ty) => Some(ty.clone()),
+            _ => None,
+        }
+    }
+
+    /// Return type of a binary arithmetic op on non-`Maybe` scalars.
+    fn binop_type(&self, op: BinOp, left: &ScalarType, right: &ScalarType) -> Option<ScalarType> {
+        if op.is_arithmetic() && left == right && self.is_numeric(left) {
+            Some(left.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Look up a host-engine scalar function callable inside `qexpr`.
+    fn scalar_fn_sig(&self, name: &str) -> Option<FnSig>;
+
+    /// Look up a custom host-engine aggregate function callable in aggregate contexts.
+    fn agg_fn_sig(&self, _name: &str) -> Option<FnSig> {
+        None
+    }
+
+    /// Parse backend DDL scripts into a `Catalog` offline.
+    fn load_schema_ddl(&self, ddl: &str) -> Result<Catalog, DialectError>;
+
+    /// Lower a callback-free `RelGraph` into parameterized SQL for this dialect.
+    fn lower_to_sql(&self, graph: &RelGraph) -> Result<SqlQuery, DialectError>;
+}
+
+/// Script-phase execution contract supplying host scalar values and operations.
+pub trait HostRuntime {
+    type Scalar: Clone + PartialEq + fmt::Debug;
+
+    fn from_literal(&self, lit: &Literal) -> Result<Self::Scalar, String>;
+    fn as_bool(&self, val: &Self::Scalar) -> Option<bool>;
+    fn as_int(&self, val: &Self::Scalar) -> Option<i64>;
+    fn eval_unop(&self, op: UnOp, val: &Self::Scalar) -> Result<Self::Scalar, String>;
+    fn eval_binop(
+        &self,
+        op: BinOp,
+        left: &Self::Scalar,
+        right: &Self::Scalar,
+    ) -> Result<Self::Scalar, String>;
+    fn cmp_scalar(&self, left: &Self::Scalar, right: &Self::Scalar) -> Result<Ordering, String>;
+}
+
+/// Minimal in-memory dialect used for compiler unit tests and examples.
+#[derive(Debug, Default, Clone)]
+pub struct MockDialect;
+
+impl Dialect for MockDialect {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn is_scalar(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "bool" | "int" | "int64" | "float64" | "string" | "timestamp" | "uuid" | "json"
+        )
+    }
+
+    fn is_numeric(&self, ty: &ScalarType) -> bool {
+        matches!(ty.as_str(), "int" | "int64" | "float64")
+    }
+
+    fn is_orderable(&self, ty: &ScalarType) -> bool {
+        matches!(
+            ty.as_str(),
+            "bool" | "int" | "int64" | "float64" | "string" | "timestamp"
+        )
+    }
+
+    fn is_equatable(&self, ty: &ScalarType) -> bool {
+        self.is_scalar(ty.as_str()) && ty.as_str() != "json"
+    }
+
+    fn avg_return_type(&self, ty: &ScalarType) -> Option<ScalarType> {
+        if self.is_numeric(ty) {
+            Some(ScalarType::new("float64"))
+        } else {
+            None
+        }
+    }
+
+    fn scalar_fn_sig(&self, name: &str) -> Option<FnSig> {
+        match name {
+            "lower" | "upper" | "trim" => Some(FnSig {
+                params: vec![Type::scalar("string")],
+                ret: Type::scalar("string"),
+            }),
+            "like" => Some(FnSig {
+                params: vec![Type::scalar("string"), Type::scalar("string")],
+                ret: Type::bool(),
+            }),
+            "abs" => Some(FnSig {
+                params: vec![Type::int()],
+                ret: Type::int(),
+            }),
+            "now" => Some(FnSig {
+                params: vec![],
+                ret: Type::scalar("timestamp"),
+            }),
+            _ => None,
+        }
+    }
+
+    fn load_schema_ddl(&self, _ddl: &str) -> Result<Catalog, DialectError> {
+        Err(DialectError(
+            "MockDialect does not support DDL loading; pass a Catalog directly".to_string(),
+        ))
+    }
+
+    fn lower_to_sql(&self, _graph: &RelGraph) -> Result<SqlQuery, DialectError> {
+        Err(DialectError(
+            "MockDialect does not support SQL lowering".to_string(),
+        ))
+    }
+}

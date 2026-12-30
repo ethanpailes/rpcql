@@ -51,21 +51,21 @@ rpcql separates **offline compilation** (no database connection required) from *
 
 ```text
 rpcql/
-├── Cargo.toml                  # workspace root
+├── Cargo.toml                  # workspace root (excludes `fuzz`)
 ├── README.md
 ├── SYNTAX.md
 ├── SEMANTICS.md
 ├── ARCHITECTURE.md
-└── crates/
-    ├── rpcql-core/             # Shared types, Catalog, Dialect & HostRuntime traits,
-    │                           #   RelIr, ScriptIr / CompiledModule, InterfaceSchema (serde)
-    ├── rpcql-compiler/         # Lexer, parser, AST, HM typechecker, diagnostics,
-    │                           #   lowering to CompiledModule, interface.json emitter
-    ├── rpcql-interp/           # Generic script-phase interpreter: Interpreter<R: HostRuntime>
-    ├── rpcql-sqlite/           # SQLite Dialect + SQL emitter + rusqlite runtime wrapper
-    ├── rpcql-pg/               # Pure-Rust Postgres Dialect + DDL loader + SQL emitter
-    ├── rpcql-pg-ext/           # pgrx Postgres extension (thin shell over rpcql-pg + rpcql-interp)
-    └── rpcql-cli/              # `rpcqlc` offline compiler binary
+├── rpcql-core/                 # Shared types, Catalog, Dialect & HostRuntime traits,
+│                               #   RelIr, ScriptIr / CompiledModule, InterfaceSchema (serde)
+├── rpcql-compiler/             # Lexer, parser, AST, pretty-printer, HM typechecker,
+│                               #   diagnostics, lowering to CompiledModule, interface.json emitter
+├── rpcql-interp/               # Generic script-phase interpreter: Interpreter<R: HostRuntime>
+├── rpcql-sqlite/               # SQLite Dialect + SQL emitter + rusqlite runtime wrapper
+├── rpcql-pg/                   # Pure-Rust Postgres Dialect + DDL loader + SQL emitter
+├── rpcql-pg-ext/               # pgrx Postgres extension (thin shell over rpcql-pg + rpcql-interp)
+├── rpcql-cli/                  # `rpcqlc` offline compiler binary
+└── fuzz/                       # Standalone `cargo-fuzz` package (AST round-trip fuzzing)
 ```
 
 ### Crate Dependency Graph

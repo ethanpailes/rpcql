@@ -1,0 +1,187 @@
+use rpcql_core::Span;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    // Literals & identifiers
+    Ident(String),
+    IntLit(i64),
+    FloatLit(f64),
+    StringLit(String),
+    DocComment(String),
+
+    // Reserved keywords
+    Break,
+    Continue,
+    Else,
+    Enum,
+    False,
+    Fn,
+    For,
+    If,
+    Import,
+    In,
+    Let,
+    Match,
+    Query,
+    Rel,
+    Return,
+    Schema,
+    Struct,
+    Table,
+    True,
+    Type,
+    Typeof,
+    Unknown,
+    Var,
+    While,
+
+    // Punctuation & delimiters
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    Colon,
+    ColonColon,
+    Dot,
+    DotDot,
+    Backslash,
+    Pipe,
+    Arrow,
+    FatArrow,
+    Eq,
+
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    AndAnd,
+    OrOr,
+    QuestionQuestion,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+
+    Eof,
+}
+
+impl TokenKind {
+    pub fn keyword(s: &str) -> Option<Self> {
+        Some(match s {
+            "break" => Self::Break,
+            "continue" => Self::Continue,
+            "else" => Self::Else,
+            "enum" => Self::Enum,
+            "false" => Self::False,
+            "fn" => Self::Fn,
+            "for" => Self::For,
+            "if" => Self::If,
+            "import" => Self::Import,
+            "in" => Self::In,
+            "let" => Self::Let,
+            "match" => Self::Match,
+            "query" => Self::Query,
+            "rel" => Self::Rel,
+            "return" => Self::Return,
+            "schema" => Self::Schema,
+            "struct" => Self::Struct,
+            "table" => Self::Table,
+            "true" => Self::True,
+            "type" => Self::Type,
+            "typeof" => Self::Typeof,
+            "unknown" => Self::Unknown,
+            "var" => Self::Var,
+            "while" => Self::While,
+            _ => return None,
+        })
+    }
+
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Ident(_) => "identifier",
+            Self::IntLit(_) => "integer literal",
+            Self::FloatLit(_) => "float literal",
+            Self::StringLit(_) => "string literal",
+            Self::DocComment(_) => "doc comment",
+            Self::Break => "`break`",
+            Self::Continue => "`continue`",
+            Self::Else => "`else`",
+            Self::Enum => "`enum`",
+            Self::False => "`false`",
+            Self::Fn => "`fn`",
+            Self::For => "`for`",
+            Self::If => "`if`",
+            Self::Import => "`import`",
+            Self::In => "`in`",
+            Self::Let => "`let`",
+            Self::Match => "`match`",
+            Self::Query => "`query`",
+            Self::Rel => "`rel`",
+            Self::Return => "`return`",
+            Self::Schema => "`schema`",
+            Self::Struct => "`struct`",
+            Self::Table => "`table`",
+            Self::True => "`true`",
+            Self::Type => "`type`",
+            Self::Typeof => "`typeof`",
+            Self::Unknown => "`unknown`",
+            Self::Var => "`var`",
+            Self::While => "`while`",
+            Self::LParen => "`(`",
+            Self::RParen => "`)`",
+            Self::LBrace => "`{`",
+            Self::RBrace => "`}`",
+            Self::LBracket => "`[`",
+            Self::RBracket => "`]`",
+            Self::Comma => "`,`",
+            Self::Semi => "`;`",
+            Self::Colon => "`:`",
+            Self::ColonColon => "`::`",
+            Self::Dot => "`.`",
+            Self::DotDot => "`..`",
+            Self::Backslash => "`\\`",
+            Self::Pipe => "`|`",
+            Self::Arrow => "`->`",
+            Self::FatArrow => "`=>`",
+            Self::Eq => "`=`",
+            Self::Plus => "`+`",
+            Self::Minus => "`-`",
+            Self::Star => "`*`",
+            Self::Slash => "`/`",
+            Self::Percent => "`%`",
+            Self::Bang => "`!`",
+            Self::AndAnd => "`&&`",
+            Self::OrOr => "`||`",
+            Self::QuestionQuestion => "`??`",
+            Self::EqEq => "`==`",
+            Self::BangEq => "`!=`",
+            Self::Lt => "`<`",
+            Self::LtEq => "`<=`",
+            Self::Gt => "`>`",
+            Self::GtEq => "`>=`",
+            Self::Eof => "end of file",
+        }
+    }
+}
+
+impl fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.describe())
+    }
+}

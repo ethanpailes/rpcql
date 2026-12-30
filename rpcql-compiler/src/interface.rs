@@ -1,0 +1,219 @@
+use rpcql_core::{
+    CompiledModule, EnumId, EnumVariantKind, InterfaceEnum, InterfaceField, InterfaceQuery,
+    InterfaceRecordType, InterfaceSchema, InterfaceStruct, InterfaceType, InterfaceVariant,
+    InterfaceVariantKind, StructId, Type, FORMAT_VERSION,
+};
+use std::collections::BTreeSet;
+
+/// Builds the exported `InterfaceSchema` (with `format_version: 0`) containing all
+/// `query` entry points and the transitively referenced `struct` and `enum` definitions.
+pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
+    let mut reachable_structs = BTreeSet::new();
+    let mut reachable_enums = BTreeSet::new();
+
+    for q in &module.queries {
+        for (_, ty) in &q.named_params {
+            collect_reachable(ty, module, &mut reachable_structs, &mut reachable_enums);
+        }
+        collect_reachable(
+            &q.return_type,
+            module,
+            &mut reachable_structs,
+            &mut reachable_enums,
+        );
+    }
+
+    let structs = module
+        .structs
+        .iter()
+        .filter(|s| reachable_structs.contains(&s.id))
+        .map(|s| InterfaceStruct {
+            name: s.name.clone(),
+            type_params: s.type_params.clone(),
+            doc: s.doc.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|f| InterfaceField {
+                    name: f.name.clone(),
+                    ty: to_interface_type(&f.ty),
+                    doc: f.doc.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let enums = module
+        .enums
+        .iter()
+        .filter(|e| reachable_enums.contains(&e.id))
+        .map(|e| InterfaceEnum {
+            name: e.name.clone(),
+            type_params: e.type_params.clone(),
+            doc: e.doc.clone(),
+            variants: e
+                .variants
+                .iter()
+                .map(|v| InterfaceVariant {
+                    name: v.name.clone(),
+                    doc: v.doc.clone(),
+                    kind: match &v.kind {
+                        EnumVariantKind::Unit => InterfaceVariantKind::Unit,
+                        EnumVariantKind::Tuple(ts) => InterfaceVariantKind::Tuple {
+                            fields: ts.iter().map(to_interface_type).collect(),
+                        },
+                        EnumVariantKind::Struct(fs) => InterfaceVariantKind::Struct {
+                            fields: fs
+                                .iter()
+                                .map(|f| InterfaceField {
+                                    name: f.name.clone(),
+                                    ty: to_interface_type(&f.ty),
+                                    doc: f.doc.clone(),
+                                })
+                                .collect(),
+                        },
+                    },
+                })
+                .collect(),
+        })
+        .collect();
+
+    let queries = module
+        .queries
+        .iter()
+        .map(|q| {
+            let returns = match &q.return_type {
+                Type::Rel(inner) => match inner.as_ref() {
+                    Type::Record(r) => InterfaceRecordType {
+                        fields: r
+                            .fields
+                            .iter()
+                            .map(|(k, v)| (k.clone(), to_interface_type(v)))
+                            .collect(),
+                    },
+                    _ => InterfaceRecordType {
+                        fields: Default::default(),
+                    },
+                },
+                _ => InterfaceRecordType {
+                    fields: Default::default(),
+                },
+            };
+            InterfaceQuery {
+                name: q.name.clone(),
+                doc: q.doc.clone(),
+                params: q
+                    .named_params
+                    .iter()
+                    .map(|(name, ty)| InterfaceField {
+                        name: name.clone(),
+                        ty: to_interface_type(ty),
+                        doc: None,
+                    })
+                    .collect(),
+                returns,
+            }
+        })
+        .collect();
+
+    InterfaceSchema {
+        format_version: FORMAT_VERSION,
+        dialect: module.dialect.clone(),
+        structs,
+        enums,
+        queries,
+    }
+}
+
+fn collect_reachable(
+    ty: &Type,
+    module: &CompiledModule,
+    structs: &mut BTreeSet<StructId>,
+    enums: &mut BTreeSet<EnumId>,
+) {
+    match ty {
+        Type::Scalar(_) | Type::Unit | Type::TypeParam { .. } => {}
+        Type::Maybe(t) | Type::List(t) | Type::Rel(t) => {
+            collect_reachable(t, module, structs, enums);
+        }
+        Type::Tuple(ts) => {
+            for t in ts {
+                collect_reachable(t, module, structs, enums);
+            }
+        }
+        Type::Struct { id, args, .. } => {
+            for a in args {
+                collect_reachable(a, module, structs, enums);
+            }
+            if structs.insert(*id) {
+                if let Some(def) = module.structs.iter().find(|s| s.id == *id) {
+                    for f in &def.fields {
+                        collect_reachable(&f.ty, module, structs, enums);
+                    }
+                }
+            }
+        }
+        Type::Enum { id, args, .. } => {
+            for a in args {
+                collect_reachable(a, module, structs, enums);
+            }
+            if enums.insert(*id) {
+                if let Some(def) = module.enums.iter().find(|e| e.id == *id) {
+                    for v in &def.variants {
+                        match &v.kind {
+                            EnumVariantKind::Unit => {}
+                            EnumVariantKind::Tuple(ts) => {
+                                for t in ts {
+                                    collect_reachable(t, module, structs, enums);
+                                }
+                            }
+                            EnumVariantKind::Struct(fs) => {
+                                for f in fs {
+                                    collect_reachable(&f.ty, module, structs, enums);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Type::Record(r) => {
+            for v in r.fields.values() {
+                collect_reachable(v, module, structs, enums);
+            }
+        }
+        Type::Fn { param, ret } | Type::Callback { param, ret } => {
+            collect_reachable(param, module, structs, enums);
+            collect_reachable(ret, module, structs, enums);
+        }
+    }
+}
+
+fn to_interface_type(ty: &Type) -> InterfaceType {
+    match ty {
+        Type::Scalar(s) => InterfaceType::Scalar { name: s.0.clone() },
+        Type::Maybe(t) => InterfaceType::Maybe {
+            inner: Box::new(to_interface_type(t)),
+        },
+        Type::List(t) => InterfaceType::List {
+            inner: Box::new(to_interface_type(t)),
+        },
+        Type::Unit => InterfaceType::Unit,
+        Type::Tuple(ts) => InterfaceType::Tuple {
+            items: ts.iter().map(to_interface_type).collect(),
+        },
+        Type::Struct { name, args, .. } => InterfaceType::Struct {
+            name: name.clone(),
+            args: args.iter().map(to_interface_type).collect(),
+        },
+        Type::Enum { name, args, .. } => InterfaceType::Enum {
+            name: name.clone(),
+            args: args.iter().map(to_interface_type).collect(),
+        },
+        Type::TypeParam { name, .. } => InterfaceType::TypeParam { name: name.clone() },
+        // Records, rels, fns, and callbacks do not appear inside RPC params/fields.
+        other => InterfaceType::Scalar {
+            name: other.to_string(),
+        },
+    }
+}

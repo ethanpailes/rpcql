@@ -1,0 +1,453 @@
+use crate::ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
+use crate::types::{EnumDef, EnumId, FnId, LocalId, QueryId, RelId, RowId, StructDef, StructId, Type};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledModule {
+    pub format_version: u32,
+    pub dialect: String,
+    pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
+    pub functions: Vec<ScriptFn>,
+    pub queries: Vec<ScriptQuery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalDef {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: Type,
+    pub mutable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptFn {
+    pub id: FnId,
+    pub name: String,
+    pub doc: Option<String>,
+    pub type_params: Vec<String>,
+    pub param: PatternIr,
+    pub param_type: Type,
+    pub return_type: Type,
+    pub body: BlockIr,
+    pub locals: Vec<LocalDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptQuery {
+    pub id: QueryId,
+    pub name: String,
+    pub doc: Option<String>,
+    pub type_params: Vec<String>,
+    /// Original named parameters (before single-parameter tuple desugaring) for RPC/codegen.
+    pub named_params: Vec<(String, Type)>,
+    pub param: PatternIr,
+    pub param_type: Type,
+    pub return_type: Type,
+    pub body: BlockIr,
+    pub locals: Vec<LocalDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockIr {
+    pub stmts: Vec<StmtIr>,
+    pub tail: Option<Box<ExprIr>>,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StmtIr {
+    Let {
+        pattern: PatternIr,
+        value: ExprIr,
+    },
+    LetElse {
+        pattern: PatternIr,
+        value: ExprIr,
+        /// True when `value` is `Maybe<T>` and non-`unknown` patterns match inner `T`.
+        unwrap_maybe: bool,
+        else_block: BlockIr,
+    },
+    Assign {
+        target: LValueIr,
+        value: ExprIr,
+    },
+    Return(Option<ExprIr>),
+    Break,
+    Continue,
+    Expr(ExprIr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LValueIr {
+    pub base: LocalId,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExprIr {
+    pub kind: ExprIrKind,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum BuiltinFn {
+    IsUnknown,
+    Len,
+    IsEmpty,
+    Append,
+    Concat,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ExprIrKind {
+    Literal(Literal),
+    Local(LocalId),
+    Table(String),
+    FnRef(FnId),
+    Builtin(BuiltinFn),
+    EnumVariant {
+        enum_id: EnumId,
+        variant: String,
+        fields: EnumVariantInitIr,
+    },
+    /// First-class tuple-variant constructor `Enum::Variant` used without immediate call.
+    EnumTupleCtor {
+        enum_id: EnumId,
+        variant: String,
+    },
+    StructLit {
+        struct_id: StructId,
+        fields: Vec<(String, ExprIr)>,
+    },
+    ListLit(Vec<ExprIr>),
+    TupleLit(Vec<ExprIr>),
+    FieldAccess {
+        base: Box<ExprIr>,
+        field: String,
+    },
+    TupleAccess {
+        base: Box<ExprIr>,
+        index: usize,
+    },
+    Unary {
+        op: UnOp,
+        expr: Box<ExprIr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<ExprIr>,
+        right: Box<ExprIr>,
+    },
+    Call {
+        callee: Box<ExprIr>,
+        arg: Box<ExprIr>,
+    },
+    Lambda {
+        param: PatternIr,
+        param_type: Type,
+        body: Box<ExprIr>,
+        captures: Vec<LocalId>,
+    },
+    QueryCallback(QueryCallbackIr),
+    Block(BlockIr),
+    If {
+        cond: Box<ExprIr>,
+        then_block: BlockIr,
+        else_expr: Option<Box<ExprIr>>,
+    },
+    IfLet {
+        pattern: PatternIr,
+        value: Box<ExprIr>,
+        unwrap_maybe: bool,
+        then_block: BlockIr,
+        else_expr: Option<Box<ExprIr>>,
+    },
+    Match {
+        scrutinee: Box<ExprIr>,
+        arms: Vec<MatchArmIr>,
+    },
+    While {
+        cond: Box<ExprIr>,
+        body: BlockIr,
+    },
+    For {
+        pattern: PatternIr,
+        iter: Box<ExprIr>,
+        body: BlockIr,
+    },
+    RelOp {
+        base: Box<ExprIr>,
+        op: RelOpIr,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EnumVariantInitIr {
+    Unit,
+    Tuple(Vec<ExprIr>),
+    Struct(Vec<(String, ExprIr)>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchArmIr {
+    pub pattern: PatternIr,
+    pub guard: Option<ExprIr>,
+    pub body: ExprIr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PatternIr {
+    Wildcard,
+    Binding(LocalId),
+    Literal(Literal),
+    Tuple(Vec<PatternIr>),
+    Struct {
+        struct_id: StructId,
+        fields: Vec<(String, PatternIr)>,
+    },
+    EnumVariant {
+        enum_id: EnumId,
+        variant: String,
+        kind: EnumVariantPatternIr,
+    },
+    Or(Vec<PatternIr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EnumVariantPatternIr {
+    Unit,
+    Tuple(Vec<PatternIr>),
+    Struct(Vec<(String, PatternIr)>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortKeyIr {
+    pub field: String,
+    pub dir: SortDir,
+    pub unknowns: UnknownsOrder,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RelOpIr {
+    Filter {
+        pred: Box<ExprIr>,
+    },
+    Map {
+        proj: Box<ExprIr>,
+    },
+    Join {
+        kind: JoinKind,
+        right: Box<ExprIr>,
+        pred: Option<Box<ExprIr>>,
+        proj: Option<Box<ExprIr>>,
+        /// Same-name equi-join keys auto-merged in 2-argument default flat join.
+        merged_keys: Vec<(String, Type)>,
+    },
+    GroupBy {
+        keys: Vec<String>,
+        proj: QueryCallbackIr,
+    },
+    Aggregate {
+        proj: QueryCallbackIr,
+    },
+    Sort {
+        keys: Vec<SortKeyIr>,
+    },
+    Limit {
+        count: Box<ExprIr>,
+    },
+    Offset {
+        count: Box<ExprIr>,
+    },
+    Distinct,
+    SetOp {
+        kind: SetOpKind,
+        right: Box<ExprIr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathStep {
+    Field(String),
+    TupleIndex(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureKind {
+    Scalar,
+    List,
+    Callback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureIr {
+    pub index: u32,
+    pub local: LocalId,
+    pub path: Vec<PathStep>,
+    pub kind: CaptureKind,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueryParamIr {
+    Row(RowId),
+    Tuple(Vec<RowId>),
+    Wildcard,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryCallbackIr {
+    pub param: QueryParamIr,
+    pub param_type: Type,
+    pub body: ScalarIr,
+    pub captures: Vec<CaptureIr>,
+}
+
+/// Expression AST inside a query callback (`qexpr`) or lowered `RelGraph`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScalarIr {
+    pub kind: ScalarIrKind,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ScalarIrKind {
+    Literal(Literal),
+    Col {
+        row: RowId,
+        field: String,
+    },
+    Row(RowId),
+    /// Reference to an un-evaluated script capture inside `QueryCallbackIr`.
+    Capture(u32),
+    /// Reference to a concrete bound parameter inside `RelGraph`.
+    Param(usize),
+    Unary {
+        op: UnOp,
+        expr: Box<ScalarIr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<ScalarIr>,
+        right: Box<ScalarIr>,
+    },
+    InList {
+        expr: Box<ScalarIr>,
+        items: Vec<ScalarIr>,
+    },
+    InCapture {
+        expr: Box<ScalarIr>,
+        capture: u32,
+    },
+    InParam {
+        expr: Box<ScalarIr>,
+        param: usize,
+    },
+    IsUnknown(Box<ScalarIr>),
+    If {
+        cond: Box<ScalarIr>,
+        then_expr: Box<ScalarIr>,
+        else_expr: Box<ScalarIr>,
+    },
+    HostCall {
+        name: String,
+        args: Vec<ScalarIr>,
+    },
+    Agg {
+        kind: AggKind,
+        arg: Option<Box<ScalarIr>>,
+    },
+    /// Invocation of a captured `\T -> U` callback (beta-reduced in script phase).
+    CallbackCall {
+        capture: u32,
+        args: Vec<ScalarIr>,
+    },
+    RecordLit(Vec<(String, ScalarIr)>),
+    RecordUpdate {
+        base: Box<ScalarIr>,
+        assigns: Vec<(String, ScalarIr)>,
+        removes: Vec<String>,
+        renames: Vec<(String, String)>,
+    },
+}
+
+/// Final callback-free relational algebra DAG produced by `rpcql-interp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelGraph {
+    pub nodes: Vec<RelNode>,
+    pub root: RelId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelNode {
+    pub id: RelId,
+    pub kind: RelNodeKind,
+    pub row_type: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RelNodeKind {
+    Scan {
+        table: String,
+    },
+    Filter {
+        input: RelId,
+        row: RowId,
+        pred: ScalarIr,
+    },
+    Map {
+        input: RelId,
+        row: RowId,
+        proj: ScalarIr,
+    },
+    Join {
+        kind: JoinKind,
+        left: RelId,
+        right: RelId,
+        left_row: RowId,
+        right_row: RowId,
+        pred: Option<ScalarIr>,
+        proj: Option<ScalarIr>,
+        merged_keys: Vec<(String, Type)>,
+    },
+    GroupBy {
+        input: RelId,
+        row: RowId,
+        keys: Vec<String>,
+        proj: ScalarIr,
+    },
+    Aggregate {
+        input: RelId,
+        row: RowId,
+        proj: ScalarIr,
+    },
+    Sort {
+        input: RelId,
+        keys: Vec<SortKeyIr>,
+    },
+    Limit {
+        input: RelId,
+        count: u64,
+    },
+    Offset {
+        input: RelId,
+        count: u64,
+    },
+    Distinct {
+        input: RelId,
+    },
+    SetOp {
+        kind: SetOpKind,
+        left: RelId,
+        right: RelId,
+    },
+}
+
+/// Concrete bound parameter passed alongside `RelGraph` to the DB driver/SPI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParamValue<S> {
+    Scalar(S),
+    Unknown,
+    List(Vec<Option<S>>),
+}

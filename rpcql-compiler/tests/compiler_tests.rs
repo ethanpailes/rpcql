@@ -1,0 +1,885 @@
+use rpcql_compiler::{compile, lexer, CompileOutput, Diagnostic};
+use rpcql_core::{
+    Catalog, CompiledModule, InterfaceSchema, InterfaceType, MockDialect, TableSchema, Type,
+    FORMAT_VERSION,
+};
+use std::collections::BTreeMap;
+
+fn test_catalog() -> Catalog {
+    let mut cat = Catalog::new();
+    cat.add_table(TableSchema::new(
+        "users",
+        BTreeMap::from([
+            ("id".to_string(), Type::int()),
+            ("user_id".to_string(), Type::int()),
+            ("name".to_string(), Type::scalar("string")),
+            ("active".to_string(), Type::bool()),
+            ("age".to_string(), Type::maybe(Type::int())),
+            ("meta".to_string(), Type::scalar("json")),
+        ]),
+    ));
+    cat.add_table(TableSchema::new(
+        "orders",
+        BTreeMap::from([
+            ("order_id".to_string(), Type::int()),
+            ("user_id".to_string(), Type::int()),
+            ("amount".to_string(), Type::int()),
+            ("note".to_string(), Type::maybe(Type::scalar("string"))),
+            ("status".to_string(), Type::scalar("string")),
+        ]),
+    ));
+    cat.add_table(TableSchema::new(
+        "nullable_keys",
+        BTreeMap::from([
+            ("k".to_string(), Type::maybe(Type::int())),
+            ("v".to_string(), Type::scalar("string")),
+        ]),
+    ));
+    cat.add_table(TableSchema::new(
+        "nullable_keys_b",
+        BTreeMap::from([
+            ("k".to_string(), Type::maybe(Type::int())),
+            ("w".to_string(), Type::scalar("string")),
+        ]),
+    ));
+    cat.add_table(TableSchema::new(
+        "nonnull_keys_a",
+        BTreeMap::from([
+            ("k".to_string(), Type::int()),
+            ("a".to_string(), Type::int()),
+        ]),
+    ));
+    cat.add_table(TableSchema::new(
+        "nonnull_keys_b",
+        BTreeMap::from([
+            ("k".to_string(), Type::int()),
+            ("b".to_string(), Type::int()),
+        ]),
+    ));
+    cat
+}
+
+fn ok(src: &str) -> CompileOutput {
+    let cat = test_catalog();
+    match compile(src, &cat, &MockDialect) {
+        Ok(out) => out,
+        Err(errs) => {
+            let formatted: Vec<String> = errs.iter().map(|e| e.format(src)).collect();
+            panic!("expected compile success, got errors:\n{}", formatted.join("\n"));
+        }
+    }
+}
+
+fn err(src: &str) -> Vec<Diagnostic> {
+    let cat = test_catalog();
+    match compile(src, &cat, &MockDialect) {
+        Ok(out) => panic!("expected compile error, but succeeded with {:#?}", out.interface),
+        Err(errs) => errs,
+    }
+}
+
+fn assert_err_contains(src: &str, needle: &str) {
+    let errs = err(src);
+    let joined = errs
+        .iter()
+        .map(|e| e.format(src))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains(needle),
+        "expected error containing `{needle}`, got:\n{joined}"
+    );
+}
+
+#[test]
+fn worked_example_and_interface_json_roundtrip() {
+    let src = r#"
+import table users;
+import table orders;
+
+//// Plain four-slash comment is ignored.
+
+/// Sorting choice for order summaries.
+enum SortBy {
+    /// Sort alphabetically by user name.
+    Name,
+    /// Sort by total spent descending.
+    TotalDesc,
+}
+
+/// Filter options for summarizing orders.
+struct OrderSummaryFilter {
+    /// Optional minimum order amount.
+    min_total: Maybe<int>,
+    only_active_users: bool,
+    sort_by: SortBy,
+    limit: Maybe<int>,
+    offset: int,
+}
+
+struct UnusedHelper {
+    x: int,
+}
+
+fn paginate<R>(q: rel R, limit: Maybe<int>, offset: int) -> rel R {
+    var out = q.offset(offset);
+    if let n = limit {
+        out = out.limit(n);
+    }
+    out
+}
+
+/// Summarizes orders per user.
+query summarize_orders(opts: OrderSummaryFilter) {
+    var u = users;
+    if opts.only_active_users {
+        u = u.filter(\row -> row.active);
+    }
+
+    var o = orders;
+    if !is_unknown(opts.min_total) {
+        o = o.filter(\row -> row.amount >= opts.min_total);
+    }
+
+    let joined = u.left_join(
+        o,
+        \(user, order) -> user.id == order.user_id,
+        \(user, order) -> {
+            user_id: user.id,
+            name: user.name,
+            amount: order.amount,
+        },
+    );
+
+    let grouped = joined.group_by(
+        (:user_id, :name),
+        \row -> {
+            user_id: row.user_id,
+            name: row.name,
+            order_count: count(row.amount),
+            total_spent: sum(row.amount),
+        },
+    );
+
+    let sorted = match opts.sort_by {
+        SortBy::Name => grouped.sort(:name asc),
+        SortBy::TotalDesc => grouped.sort(:total_spent desc unknowns_last, :user_id asc),
+    };
+
+    paginate(sorted, opts.limit, opts.offset)
+}
+"#;
+    let out = ok(src);
+    assert_eq!(out.module.format_version, FORMAT_VERSION);
+    assert_eq!(out.interface.format_version, FORMAT_VERSION);
+    assert_eq!(out.interface.dialect, "mock");
+
+    // Only reachable struct (`OrderSummaryFilter`) and enum (`SortBy`) are exported.
+    assert_eq!(out.interface.structs.len(), 1);
+    assert_eq!(out.interface.structs[0].name, "OrderSummaryFilter");
+    assert_eq!(
+        out.interface.structs[0].doc.as_deref(),
+        Some("Filter options for summarizing orders.")
+    );
+    assert_eq!(
+        out.interface.structs[0].fields[0].doc.as_deref(),
+        Some("Optional minimum order amount.")
+    );
+    assert_eq!(out.interface.enums.len(), 1);
+    assert_eq!(out.interface.enums[0].name, "SortBy");
+    assert_eq!(
+        out.interface.enums[0].doc.as_deref(),
+        Some("Sorting choice for order summaries.")
+    );
+
+    // Query return type was inferred!
+    let q = &out.interface.queries[0];
+    assert_eq!(q.name, "summarize_orders");
+    assert_eq!(q.doc.as_deref(), Some("Summarizes orders per user."));
+    assert_eq!(
+        q.returns.fields.get("order_count"),
+        Some(&InterfaceType::Scalar {
+            name: "int".to_string()
+        })
+    );
+    assert_eq!(
+        q.returns.fields.get("total_spent"),
+        Some(&InterfaceType::Maybe {
+            inner: Box::new(InterfaceType::Scalar {
+                name: "int".to_string()
+            })
+        })
+    );
+
+    // JSON serialization round-trip for both artifacts.
+    let mod_json = serde_json::to_string(&out.module).unwrap();
+    let mod_back: CompiledModule = serde_json::from_str(&mod_json).unwrap();
+    assert_eq!(out.module, mod_back);
+
+    let iface_json = serde_json::to_string_pretty(&out.interface).unwrap();
+    let iface_back: InterfaceSchema = serde_json::from_str(&iface_json).unwrap();
+    assert_eq!(out.interface, iface_back);
+}
+
+#[test]
+fn inferred_return_types_and_mutual_recursion() {
+    ok(r#"
+import table users;
+
+fn is_even(n: int) {
+    if n == 0 { true } else { is_odd(n - 1) }
+}
+
+fn is_odd(n: int) {
+    if n == 0 { false } else { is_even(n - 1) }
+}
+
+fn noop() {
+    let x = 1;
+}
+
+query q(n: int) {
+    noop();
+    if is_even(n) { users } else { users.filter(\u -> u.active) }
+}
+"#);
+}
+
+#[test]
+fn query_must_return_rel() {
+    assert_err_contains(
+        r#"
+query bad() { 42 }
+"#,
+        "must return a relation type",
+    );
+}
+
+#[test]
+fn maybe_flattening_widening_and_3vl() {
+    ok(r#"
+import table users;
+
+type Flat = Maybe<Maybe<int>>;
+
+query q(opt: Maybe<int>) -> rel { id: int, label: Maybe<string> } {
+    let x: Flat = 5;
+    let y: Maybe<int> = x;
+    let z: int = y ?? 0;
+    let b: Maybe<bool> = (opt == 3) && true || !unknown;
+    let _c: bool = b ?? false;
+    let _d: bool = is_unknown(opt) || is_unknown(z);
+    users
+        .filter(\u -> u.age >= opt && !is_unknown(u.name))
+        .map(\u -> {
+            id: u.id,
+            label: if u.age > 18 { "adult" } else { (unknown : Maybe<string>) },
+        })
+}
+"#);
+
+    // No implicit narrowing.
+    assert_err_contains(
+        r#"
+fn bad(x: Maybe<int>) -> int { x }
+"#,
+        "type mismatch",
+    );
+
+    // Script `if` rejects `Maybe<bool>`.
+    assert_err_contains(
+        r#"
+fn bad(x: Maybe<bool>) -> int { if x { 1 } else { 2 } }
+"#,
+        "plain type `bool`",
+    );
+
+    // Ambiguous bare `unknown` in map without annotation or ascription.
+    assert_err_contains(
+        r#"
+import table users;
+query bad() { users.map(\u -> { id: u.id, x: unknown }) }
+"#,
+        "cannot infer type",
+    );
+}
+
+#[test]
+fn list_membership_in_script_and_query() {
+    ok(r#"
+struct Filter {
+    ids: List<int>,
+    maybe_ages: List<Maybe<int>>,
+}
+
+query q(f: Filter) {
+    import table users;
+    let _s1: bool = 1 in f.ids;
+    let _s2: Maybe<bool> = 1 in f.maybe_ages;
+    let _s3: bool = 1 in [];
+    let _s4: bool = !(2 in f.ids);
+    users.filter(\u ->
+        u.id in f.ids
+        && u.name in ["alice", "bob"]
+        && u.age in f.maybe_ages
+        && u.id in []
+    )
+}
+"#);
+
+    // Capturing a List<int> directly as a value (not RHS of `in`) is rejected.
+    assert_err_contains(
+        r#"
+query bad(ids: List<int>) {
+    import table users;
+    users.filter(\u -> is_unknown(ids))
+}
+"#,
+        "cannot capture value",
+    );
+}
+
+#[test]
+fn enums_match_guards_and_exhaustiveness() {
+    ok(r#"
+enum Never {}
+enum Mode {
+    All,
+    Min(int),
+    Range { lo: int, hi: int },
+}
+
+fn absurd(n: Never) -> int {
+    match n {}
+}
+
+fn describe(m: Mode, opt: Maybe<int>) -> int {
+    let a = match m {
+        Mode::All => 0,
+        Mode::Min(x) if x > 10 => x,
+        Mode::Min(x) | Mode::Range { lo: x, .. } => x,
+    };
+    let b = match opt {
+        unknown => 0,
+        0 => 1,
+        n => n + 1,
+    };
+    a + b
+}
+"#);
+
+    // Non-exhaustive enum match.
+    assert_err_contains(
+        r#"
+enum E { A, B }
+fn bad(e: E) -> int {
+    match e { E::A => 1 }
+}
+"#,
+        "non-exhaustive",
+    );
+
+    // Guarded arm does not satisfy exhaustiveness.
+    assert_err_contains(
+        r#"
+enum E { A, B }
+fn bad(e: E, flag: bool) -> int {
+    match e {
+        E::A => 1,
+        E::B if flag => 2,
+    }
+}
+"#,
+        "non-exhaustive",
+    );
+
+    // Guarded `unknown` does not narrow subsequent `Maybe<int>` binding.
+    assert_err_contains(
+        r#"
+fn bad(x: Maybe<int>, flag: bool) -> int {
+    match x {
+        unknown if flag => 0,
+        n => n + 1,
+    }
+}
+"#,
+        "type mismatch",
+    );
+
+    // Guard must be plain `bool`.
+    assert_err_contains(
+        r#"
+fn bad(x: int, g: Maybe<bool>) -> int {
+    match x {
+        n if g => n,
+        n => n,
+    }
+}
+"#,
+        "match guard must have plain type `bool`",
+    );
+
+    // Or-pattern binding mismatch.
+    assert_err_contains(
+        r#"
+enum E { A(int), B }
+fn bad(e: E) -> int {
+    match e {
+        E::A(x) | E::B => x,
+    }
+}
+"#,
+        "same variables",
+    );
+
+    // Duplicate binding in pattern.
+    assert_err_contains(
+        r#"
+fn bad(p: (int, int)) -> int {
+    let (x, x) = p;
+    x
+}
+"#,
+        "duplicate binding",
+    );
+}
+
+#[test]
+fn if_let_and_let_else() {
+    ok(r#"
+import table users;
+enum Filter { Any, MinAge(int) }
+
+query q(f: Filter, lim: Maybe<int>) {
+    var out = users;
+    if let Filter::MinAge(a) = f {
+        out = out.filter(\u -> u.age >= a);
+    }
+    let n = lim else {
+        return out;
+    };
+    out.limit(n)
+}
+"#);
+
+    // Non-diverging `let ... else`.
+    assert_err_contains(
+        r#"
+fn bad(x: Maybe<int>) -> int {
+    let n = x else {
+        let _y = 1;
+    };
+    n
+}
+"#,
+        "must diverge",
+    );
+
+    // Unparenthesized block expression in `let ... else` initializer.
+    assert_err_contains(
+        r#"
+fn bad(x: Maybe<int>) -> int {
+    let n = { x } else { return 0; };
+    n
+}
+"#,
+        "unparenthesized block expression",
+    );
+
+    // Parenthesized block expression works.
+    ok(r#"
+fn good(x: Maybe<int>) -> int {
+    let n = ({ x }) else { return 0; };
+    n
+}
+"#);
+}
+
+#[test]
+fn typeof_and_imports() {
+    ok(r#"
+import table users;
+
+fn only_active(q: typeof(users)) {
+    q.filter(\u -> u.active)
+}
+
+query q() {
+    import schema::*;
+    // Explicit local shadows wildcard table `orders`.
+    let orders = 5;
+    only_active(users).limit(orders)
+}
+"#);
+
+    assert_err_contains(
+        r#"
+import table does_not_exist;
+"#,
+        "unknown table",
+    );
+
+    assert_err_contains(
+        r#"
+import table users;
+import table users;
+"#,
+        "duplicate import",
+    );
+
+    assert_err_contains(
+        r#"
+import table users;
+query bad() {
+    users = users.filter(\u -> u.active);
+    users
+}
+"#,
+        "cannot assign to imported table",
+    );
+}
+
+#[test]
+fn struct_shorthand_destructuring_and_lexer_edge_cases() {
+    // `is` and `not` are normal identifiers, `let a:int = 1;`, `t.0.1`, 1-tuple, struct shorthand.
+    ok(r#"
+struct Pair { a: int, b: string }
+
+fn f(t: ((int, string),)) -> int {
+    let a:int = t.0.0;
+    let is = "ok";
+    let not = 1;
+    let p = Pair { a, b: is };
+    let Pair { a: x, .. } = p;
+    let add = fn(v) -> v + 1;
+    let add2 = fn(v: int) -> int { v + 2 };
+    add(x) + add2(not)
+}
+"#);
+
+    // Stray doc comment rejected.
+    assert_err_contains(
+        r#"
+/// stray
+"#,
+        "stray doc comment",
+    );
+
+    // Doc comment inside block rejected.
+    assert_err_contains(
+        r#"
+fn bad() {
+    /// not allowed here
+    let _x = 1;
+}
+"#,
+        "doc comment is only allowed",
+    );
+
+    // Whitespace between `:` and field selector rejected.
+    assert_err_contains(
+        r#"
+import table users;
+query bad() { users.sort(: id) }
+"#,
+        "whitespace is not allowed",
+    );
+
+    // `t.0.1` lexes as Ident, Dot, IntLit(0), Dot, IntLit(1).
+    let toks = lexer::lex("t.0.1").unwrap();
+    assert_eq!(toks.len(), 6); // includes Eof
+}
+
+#[test]
+fn record_updates_value_and_type() {
+    ok(r#"
+import table users;
+
+type Base = { a: int, b: string, c: bool };
+type Swapped = Base { a => b, b => a, -c, d: int };
+
+query q() -> rel Swapped {
+    users.map(\u -> { a: u.id, b: u.name, c: u.active })
+         .map(\r -> r { a => b, b => a, -c, d: 1 })
+         .map(\r -> r { d: 2 }) // overwrite allowed
+}
+"#);
+
+    // Rename clobbering existing untouched field.
+    assert_err_contains(
+        r#"
+type Base = { a: int, b: int };
+type Bad = Base { a => b };
+"#,
+        "would overwrite existing field",
+    );
+
+    // Duplicate target.
+    assert_err_contains(
+        r#"
+type Base = { a: int, b: int };
+type Bad = Base { a => c, b => c };
+"#,
+        "duplicate target field",
+    );
+
+    // Missing source field.
+    assert_err_contains(
+        r#"
+type Base = { a: int };
+type Bad = Base { -missing };
+"#,
+        "unknown field `missing`",
+    );
+
+    // Cyclic type alias.
+    assert_err_contains(
+        r#"
+type A = B;
+type B = A;
+"#,
+        "cyclic type alias",
+    );
+}
+
+#[test]
+fn joins_and_same_name_equi_join_merging() {
+    // Inner join on Maybe<int> == Maybe<int> narrows merged `k` to `int`!
+    let out = ok(r#"
+import table nullable_keys;
+import table nullable_keys_b;
+query q() -> rel { k: int, v: string, w: string } {
+    nullable_keys.inner_join(nullable_keys_b, \(a, b) -> a.k == b.k)
+}
+"#);
+    assert_eq!(out.interface.queries[0].returns.fields.len(), 3);
+
+    // Left join preserves R1[f] (`int`), outer join on non-null + non-null stays `int`.
+    ok(r#"
+import table users;
+import table orders;
+import table nonnull_keys_a;
+import table nonnull_keys_b;
+
+query q_left() -> rel { user_id: int, id: int, name: string, active: bool, age: Maybe<int>, meta: json, order_id: Maybe<int>, amount: Maybe<int>, note: Maybe<string>, status: Maybe<string> } {
+    users.left_join(orders, \(u, o) -> o.user_id == u.user_id && o.amount > 0)
+}
+
+query q_outer() -> rel { k: int, a: Maybe<int>, b: Maybe<int> } {
+    nonnull_keys_a.outer_join(nonnull_keys_b, \(x, y) -> x.k == y.k)
+}
+"#);
+
+    // Outer join with Maybe + non-null yields Maybe<int>.
+    ok(r#"
+import table nonnull_keys_a;
+import table nullable_keys;
+query q() -> rel { k: Maybe<int>, a: Maybe<int>, v: Maybe<string> } {
+    nonnull_keys_a.outer_join(nullable_keys, \(x, y) -> x.k == y.k)
+}
+"#);
+
+    // Non-`==` / `||` predicate does NOT auto-merge -> collision error.
+    assert_err_contains(
+        r#"
+import table users;
+import table orders;
+query bad() {
+    users.inner_join(orders, \(u, o) -> u.user_id == o.user_id || u.active)
+}
+"#,
+        "duplicate field `user_id`",
+    );
+
+    // Cross join with overlapping field fails without projection.
+    assert_err_contains(
+        r#"
+import table users;
+import table orders;
+query bad() {
+    users.cross_join(orders)
+}
+"#,
+        "duplicate field `user_id`",
+    );
+}
+
+#[test]
+fn group_by_and_aggregate_rules() {
+    ok(r#"
+import table orders;
+
+query q() {
+    let is_big = \o -> o.amount > 100;
+    let by_user = orders.group_by(:user_id, \o -> {
+        user_id: o.user_id,
+        n: count(),
+        big_n: count(if is_big(o) { 1 } else { (unknown : Maybe<int>) }),
+        avg_amt: avg(o.amount),
+    });
+    by_user.aggregate(\r -> {
+        users: count(),
+        max_n: max(r.n),
+    })
+}
+"#);
+
+    // Non-grouping field directly referenced at group level.
+    assert_err_contains(
+        r#"
+import table orders;
+query bad() {
+    orders.group_by(:user_id, \o -> { user_id: o.user_id, amt: o.amount })
+}
+"#,
+        "non-grouping field `amount`",
+    );
+
+    // Nested aggregate.
+    assert_err_contains(
+        r#"
+import table orders;
+query bad() {
+    orders.aggregate(\o -> { x: sum(max(o.amount)) })
+}
+"#,
+        "nested aggregate",
+    );
+
+    // Aggregate outside group_by/aggregate.
+    assert_err_contains(
+        r#"
+import table orders;
+query bad() {
+    orders.filter(\o -> count() > 1)
+}
+"#,
+        "only allowed inside `group_by` or `aggregate`",
+    );
+}
+
+#[test]
+fn captured_callback_inlining_and_staging() {
+    ok(r#"
+import table users;
+import table orders;
+
+query q(names: List<string>) {
+    var pred = \u -> false;
+    for name in names {
+        let prev = pred;
+        pred = \u -> prev(u) || u.name == name;
+    }
+    let join_pred = \(u, o) -> u.id == o.user_id;
+    users
+        .filter(pred)
+        .inner_join(orders, \(u, o) -> join_pred(u, o), \(u, o) -> { name: u.name, amount: o.amount })
+}
+"#);
+
+    // Calling script `fn` inside `qexpr` is forbidden.
+    assert_err_contains(
+        r#"
+import table users;
+fn helper(x: int) -> int { x + 1 }
+query bad() {
+    users.filter(\u -> helper(u.id) > 0)
+}
+"#,
+        "cannot call script function `helper` inside a query expression",
+    );
+
+    // Method syntax on `List` is forbidden.
+    assert_err_contains(
+        r#"
+fn bad(xs: List<int>) -> int { xs.len() }
+"#,
+        "scripts do not support method syntax",
+    );
+}
+
+#[test]
+fn set_ops_sort_and_control_flow_errors() {
+    // Field-order independent set op.
+    ok(r#"
+import table users;
+query q() {
+    let a = users.map(\u -> { x: u.id, y: u.name });
+    let b = users.map(\u -> { y: u.name, x: u.id });
+    a.union(b).distinct()
+}
+"#);
+
+    // Non-orderable sort column (`json`).
+    assert_err_contains(
+        r#"
+import table users;
+query bad() { users.sort(:meta) }
+"#,
+        "non-orderable field",
+    );
+
+    // `limit` rejects `Maybe<int>`.
+    assert_err_contains(
+        r#"
+import table users;
+query bad(n: Maybe<int>) { users.limit(n) }
+"#,
+        "`limit` expects plain `int`",
+    );
+
+    // `break` outside loop.
+    assert_err_contains(
+        r#"
+fn bad() { break; }
+"#,
+        "`break` is only allowed inside a loop",
+    );
+
+    // Assigning to immutable `let`.
+    assert_err_contains(
+        r#"
+fn bad() {
+    let x = 1;
+    x = 2;
+}
+"#,
+        "immutable binding",
+    );
+
+    // Return type followed by `{ -x }` is parsed as block body, not record type update.
+    ok(r#"
+fn neg(x: int) -> int { -x }
+"#);
+
+    // Return type with record type update followed by block body.
+    ok(r#"
+import table users;
+type Base = { a: int, b: string };
+query q() -> rel Base {-b} {
+    users.map(\u -> { a: u.id })
+}
+"#);
+
+    // Standalone callback whose record type is never constrained reports an error.
+    assert_err_contains(
+        r#"
+fn bad() {
+    let _f = \r -> r.foo > 1;
+}
+"#,
+        "cannot infer record type",
+    );
+
+    // Wrong callback parameter type passed to `filter`.
+    assert_err_contains(
+        r#"
+import table users;
+query bad() {
+    let f = \r: { nope: int } -> r.nope > 1;
+    users.filter(f)
+}
+"#,
+        "callback parameter mismatch",
+    );
+}

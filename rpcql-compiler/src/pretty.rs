@@ -1,0 +1,1592 @@
+use crate::ast::*;
+use rpcql_core::{BinOp, Literal, SortDir, Span, UnOp, UnknownsOrder};
+use std::fmt::Write;
+
+/// Pretty-prints a parsed or constructed AST `Program` into canonical rpcql source text.
+pub fn pretty_program(program: &Program) -> String {
+    let mut p = Printer {
+        out: String::new(),
+        indent: 0,
+    };
+    p.print_program(program);
+    p.out
+}
+
+/// Returns a clone of `program` with all `Span`s zeroed and `-0.0` normalized to `0.0`
+/// for structural AST comparison (e.g. round-trip tests).
+pub fn strip_spans(program: &Program) -> Program {
+    let mut p = program.clone();
+    zero_program(&mut p);
+    p
+}
+
+struct Printer {
+    out: String,
+    indent: usize,
+}
+
+impl Printer {
+    fn write_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+    }
+
+    fn write_doc(&mut self, doc: &Option<String>) {
+        if let Some(d) = doc {
+            for line in d.split('\n') {
+                self.write_indent();
+                if line.is_empty() {
+                    self.out.push_str("///\n");
+                } else {
+                    self.out.push_str("/// ");
+                    self.out.push_str(line);
+                    self.out.push('\n');
+                }
+            }
+        }
+    }
+
+    fn print_program(&mut self, program: &Program) {
+        for (i, item) in program.items.iter().enumerate() {
+            if i > 0 {
+                self.out.push('\n');
+            }
+            self.print_item(item);
+        }
+    }
+
+    fn print_item(&mut self, item: &Item) {
+        match item {
+            Item::Import(imp) => {
+                self.print_import(imp);
+                self.out.push('\n');
+            }
+            Item::TypeAlias(ta) => {
+                self.write_doc(&ta.doc);
+                self.out.push_str("type ");
+                self.out.push_str(&ta.name.node);
+                self.print_type_params(&ta.type_params);
+                self.out.push_str(" = ");
+                self.print_type_expr(&ta.ty);
+                self.out.push_str(";\n");
+            }
+            Item::Struct(sd) => {
+                self.write_doc(&sd.doc);
+                self.out.push_str("struct ");
+                self.out.push_str(&sd.name.node);
+                self.print_type_params(&sd.type_params);
+                self.out.push(' ');
+                self.print_struct_fields(&sd.fields);
+                self.out.push('\n');
+            }
+            Item::Enum(ed) => {
+                self.write_doc(&ed.doc);
+                self.out.push_str("enum ");
+                self.out.push_str(&ed.name.node);
+                self.print_type_params(&ed.type_params);
+                self.out.push_str(" {\n");
+                self.indent += 1;
+                for v in &ed.variants {
+                    self.write_doc(&v.doc);
+                    self.write_indent();
+                    self.out.push_str(&v.name.node);
+                    match &v.kind {
+                        EnumVariantKind::Unit => {}
+                        EnumVariantKind::Tuple(tys) => {
+                            self.out.push('(');
+                            for (i, t) in tys.iter().enumerate() {
+                                if i > 0 {
+                                    self.out.push_str(", ");
+                                }
+                                self.print_type_expr(t);
+                            }
+                            self.out.push(')');
+                        }
+                        EnumVariantKind::Struct(fields) => {
+                            self.out.push(' ');
+                            self.print_struct_fields(fields);
+                        }
+                    }
+                    self.out.push_str(",\n");
+                }
+                self.indent -= 1;
+                self.out.push_str("}\n");
+            }
+            Item::Fn(fd) => {
+                self.write_doc(&fd.doc);
+                self.out.push_str("fn ");
+                self.out.push_str(&fd.name.node);
+                self.print_type_params(&fd.type_params);
+                self.print_params(&fd.params);
+                if let Some(rt) = &fd.ret_type {
+                    self.out.push_str(" -> ");
+                    self.print_type_expr(rt);
+                }
+                self.out.push(' ');
+                self.print_block(&fd.body);
+                self.out.push('\n');
+            }
+            Item::Query(qd) => {
+                self.write_doc(&qd.doc);
+                self.out.push_str("query ");
+                self.out.push_str(&qd.name.node);
+                self.print_type_params(&qd.type_params);
+                self.print_params(&qd.params);
+                if let Some(rt) = &qd.ret_type {
+                    self.out.push_str(" -> ");
+                    self.print_type_expr(rt);
+                }
+                self.out.push(' ');
+                self.print_block(&qd.body);
+                self.out.push('\n');
+            }
+        }
+    }
+
+    fn print_import(&mut self, imp: &ImportDecl) {
+        match imp {
+            ImportDecl::Table { name, .. } => {
+                self.out.push_str("import table ");
+                self.out.push_str(&name.node);
+                self.out.push(';');
+            }
+            ImportDecl::SchemaWildcard { .. } => {
+                self.out.push_str("import schema::*;");
+            }
+        }
+    }
+
+    fn print_type_params(&mut self, params: &[Ident]) {
+        if !params.is_empty() {
+            self.out.push('<');
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(&p.node);
+            }
+            self.out.push('>');
+        }
+    }
+
+    fn print_struct_fields(&mut self, fields: &[StructField]) {
+        if fields.is_empty() {
+            self.out.push_str("{}");
+            return;
+        }
+        self.out.push_str("{\n");
+        self.indent += 1;
+        for f in fields {
+            self.write_doc(&f.doc);
+            self.write_indent();
+            self.out.push_str(&f.name.node);
+            self.out.push_str(": ");
+            self.print_type_expr(&f.ty);
+            self.out.push_str(",\n");
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push('}');
+    }
+
+    fn print_params(&mut self, params: &[Param]) {
+        self.out.push('(');
+        for (i, p) in params.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.print_pattern(&p.pattern);
+            self.out.push_str(": ");
+            self.print_type_expr(&p.ty);
+        }
+        self.out.push(')');
+    }
+
+    fn print_type_path(&mut self, path: &TypePath) {
+        self.out.push_str(&path.base.node);
+        if let Some(m) = &path.member {
+            self.out.push_str("::");
+            self.out.push_str(&m.node);
+        }
+    }
+
+    fn print_type_expr(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeExprKind::Named { name, args } => {
+                self.out.push_str(&name.node);
+                if !args.is_empty() {
+                    self.out.push('<');
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.print_type_expr(a);
+                    }
+                    self.out.push('>');
+                }
+            }
+            TypeExprKind::Typeof(e) => {
+                self.out.push_str("typeof(");
+                self.print_expr(e, false);
+                self.out.push(')');
+            }
+            TypeExprKind::Record(fields) => {
+                self.out.push('{');
+                for (i, (name, fty)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&name.node);
+                    self.out.push_str(": ");
+                    self.print_type_expr(fty);
+                }
+                self.out.push('}');
+            }
+            TypeExprKind::RecordUpdate { base, clauses } => {
+                let need_paren = matches!(
+                    base.kind,
+                    TypeExprKind::Fn { .. } | TypeExprKind::Callback { .. } | TypeExprKind::Rel(_)
+                );
+                if need_paren {
+                    self.out.push('(');
+                }
+                self.print_type_expr(base);
+                if need_paren {
+                    self.out.push(')');
+                }
+                self.out.push_str(" {");
+                for (i, c) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    match c {
+                        RecordTypeClause::Assign { name, ty } => {
+                            self.out.push_str(&name.node);
+                            self.out.push_str(": ");
+                            self.print_type_expr(ty);
+                        }
+                        RecordTypeClause::Remove(name) => {
+                            self.out.push('-');
+                            self.out.push_str(&name.node);
+                        }
+                        RecordTypeClause::Rename { from, to } => {
+                            self.out.push_str(&from.node);
+                            self.out.push_str(" => ");
+                            self.out.push_str(&to.node);
+                        }
+                    }
+                }
+                self.out.push('}');
+            }
+            TypeExprKind::Tuple(items) => {
+                self.out.push('(');
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_type_expr(it);
+                }
+                if items.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            TypeExprKind::Unit => self.out.push_str("()"),
+            TypeExprKind::Rel(inner) => {
+                self.out.push_str("rel ");
+                let need_paren = matches!(
+                    inner.kind,
+                    TypeExprKind::Fn { .. } | TypeExprKind::Callback { .. } | TypeExprKind::Rel(_)
+                );
+                if need_paren {
+                    self.out.push('(');
+                }
+                self.print_type_expr(inner);
+                if need_paren {
+                    self.out.push(')');
+                }
+            }
+            TypeExprKind::Fn { params, ret } => {
+                self.out.push_str("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_type_expr(p);
+                }
+                self.out.push_str(") -> ");
+                self.print_type_expr(ret);
+            }
+            TypeExprKind::Callback { param, ret } => {
+                self.out.push('\\');
+                self.print_type_expr(param);
+                self.out.push_str(" -> ");
+                self.print_type_expr(ret);
+            }
+        }
+    }
+
+    fn print_pattern(&mut self, pat: &Pattern) {
+        match &pat.kind {
+            PatternKind::Wildcard => self.out.push('_'),
+            PatternKind::Binding(ident) => self.out.push_str(&ident.node),
+            PatternKind::Literal(lit) => self.print_literal(lit),
+            PatternKind::Tuple(elems) => {
+                self.out.push('(');
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_pattern(e);
+                }
+                if elems.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            PatternKind::StructOrVariant { path, fields, rest } => {
+                self.print_type_path(path);
+                self.out.push_str(" {");
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&f.name.node);
+                    if let Some(sub) = &f.pattern {
+                        self.out.push_str(": ");
+                        self.print_pattern(sub);
+                    }
+                }
+                if *rest {
+                    if !fields.is_empty() {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str("..");
+                }
+                self.out.push('}');
+            }
+            PatternKind::TupleVariant { path, elems } => {
+                self.print_type_path(path);
+                self.out.push('(');
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_pattern(e);
+                }
+                self.out.push(')');
+            }
+            PatternKind::UnitVariant(path) => self.print_type_path(path),
+            PatternKind::Or(alts) => {
+                for (i, a) in alts.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(" | ");
+                    }
+                    let need_paren = matches!(a.kind, PatternKind::Or(_));
+                    if need_paren {
+                        self.out.push('(');
+                    }
+                    self.print_pattern(a);
+                    if need_paren {
+                        self.out.push(')');
+                    }
+                }
+            }
+        }
+    }
+
+    fn print_block(&mut self, block: &Block) {
+        if block.stmts.is_empty() && block.tail.is_none() {
+            self.out.push_str("{}");
+            return;
+        }
+        self.out.push_str("{\n");
+        self.indent += 1;
+        for stmt in &block.stmts {
+            self.write_indent();
+            self.print_stmt(stmt);
+            self.out.push('\n');
+        }
+        if let Some(tail) = &block.tail {
+            self.write_indent();
+            self.print_expr(tail, false);
+            self.out.push('\n');
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push('}');
+    }
+
+    fn print_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Empty(_) => self.out.push(';'),
+            Stmt::Import(imp) => self.print_import(imp),
+            Stmt::Let {
+                pattern,
+                ty,
+                value,
+                mutable,
+                ..
+            } => {
+                self.out.push_str(if *mutable { "var " } else { "let " });
+                self.print_pattern(pattern);
+                if let Some(t) = ty {
+                    self.out.push_str(": ");
+                    self.print_type_expr(t);
+                }
+                self.out.push_str(" = ");
+                self.print_expr(value, false);
+                self.out.push(';');
+            }
+            Stmt::LetElse {
+                pattern,
+                ty,
+                value,
+                else_block,
+                ..
+            } => {
+                self.out.push_str("let ");
+                self.print_pattern(pattern);
+                if let Some(t) = ty {
+                    self.out.push_str(": ");
+                    self.print_type_expr(t);
+                }
+                self.out.push_str(" = ");
+                if value.is_block_like() {
+                    self.out.push('(');
+                    self.print_expr(value, false);
+                    self.out.push(')');
+                } else {
+                    self.print_expr(value, false);
+                }
+                self.out.push_str(" else ");
+                self.print_block(else_block);
+                self.out.push(';');
+            }
+            Stmt::Assign {
+                base,
+                fields,
+                value,
+                ..
+            } => {
+                self.out.push_str(&base.node);
+                for f in fields {
+                    self.out.push('.');
+                    self.out.push_str(&f.node);
+                }
+                self.out.push_str(" = ");
+                self.print_expr(value, false);
+                self.out.push(';');
+            }
+            Stmt::Return { value, .. } => {
+                self.out.push_str("return");
+                if let Some(v) = value {
+                    self.out.push(' ');
+                    self.print_expr(v, false);
+                }
+                self.out.push(';');
+            }
+            Stmt::Break(_) => self.out.push_str("break;"),
+            Stmt::Continue(_) => self.out.push_str("continue;"),
+            Stmt::Expr { expr, has_semi, .. } => {
+                self.print_expr(expr, false);
+                if *has_semi {
+                    self.out.push(';');
+                }
+            }
+        }
+    }
+
+    fn print_literal(&mut self, lit: &Literal) {
+        match lit {
+            Literal::Int(v) => {
+                let _ = write!(self.out, "{v}");
+            }
+            Literal::Float(v) => {
+                let v = if *v == 0.0 { 0.0 } else { *v };
+                let _ = write!(self.out, "{v:?}");
+            }
+            Literal::String(s) => {
+                self.out.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => self.out.push_str("\\\""),
+                        '\\' => self.out.push_str("\\\\"),
+                        '\n' => self.out.push_str("\\n"),
+                        '\r' => self.out.push_str("\\r"),
+                        '\t' => self.out.push_str("\\t"),
+                        '\0' => self.out.push_str("\\0"),
+                        c if c.is_control() => {
+                            let _ = write!(self.out, "\\u{{{:x}}}", c as u32);
+                        }
+                        c => self.out.push(c),
+                    }
+                }
+                self.out.push('"');
+            }
+            Literal::Bool(true) => self.out.push_str("true"),
+            Literal::Bool(false) => self.out.push_str("false"),
+            Literal::Unknown => self.out.push_str("unknown"),
+            Literal::Unit => self.out.push_str("()"),
+        }
+    }
+
+    fn print_expr(&mut self, expr: &Expr, no_brace: bool) {
+        match &expr.kind {
+            ExprKind::Literal(lit) => self.print_literal(lit),
+            ExprKind::Path(path) => self.print_type_path(path),
+            ExprKind::StructLit { path, fields } => {
+                if no_brace {
+                    self.out.push('(');
+                }
+                self.print_type_path(path);
+                self.out.push_str(" {");
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&f.name.node);
+                    if let Some(v) = &f.value {
+                        self.out.push_str(": ");
+                        self.print_expr(v, false);
+                    }
+                }
+                self.out.push('}');
+                if no_brace {
+                    self.out.push(')');
+                }
+            }
+            ExprKind::ListLit(items) => {
+                self.out.push('[');
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_expr(it, false);
+                }
+                self.out.push(']');
+            }
+            ExprKind::TupleLit(items) => {
+                self.out.push('(');
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_expr(it, false);
+                }
+                if items.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            ExprKind::Ascribe { expr, ty } => {
+                self.out.push('(');
+                self.print_expr(expr, false);
+                self.out.push_str(" : ");
+                self.print_type_expr(ty);
+                self.out.push(')');
+            }
+            ExprKind::FieldAccess { base, field } => {
+                self.print_postfix_base(base, no_brace, true);
+                self.out.push('.');
+                self.out.push_str(&field.node);
+            }
+            ExprKind::TupleAccess { base, index, .. } => {
+                self.print_postfix_base(base, no_brace, true);
+                let _ = write!(self.out, ".{index}");
+            }
+            ExprKind::Call { callee, args } => {
+                // Calling a struct field `s.f` must be printed `(s.f)(...)` so it isn't parsed as a `RelOp`.
+                if matches!(callee.kind, ExprKind::FieldAccess { .. }) {
+                    self.out.push('(');
+                    self.print_expr(callee, false);
+                    self.out.push(')');
+                } else {
+                    self.print_postfix_base(callee, no_brace, false);
+                }
+                self.out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_expr(a, false);
+                }
+                self.out.push(')');
+            }
+            ExprKind::RelOp { base, op } => {
+                self.print_postfix_base(base, no_brace, false);
+                self.out.push('.');
+                match op {
+                    RelOpCall::GroupBy { keys, proj, .. } => {
+                        self.out.push_str("group_by(");
+                        if keys.len() == 1 {
+                            self.out.push(':');
+                            self.out.push_str(&keys[0].node);
+                        } else {
+                            self.out.push('(');
+                            for (i, k) in keys.iter().enumerate() {
+                                if i > 0 {
+                                    self.out.push_str(", ");
+                                }
+                                self.out.push(':');
+                                self.out.push_str(&k.node);
+                            }
+                            self.out.push(')');
+                        }
+                        self.out.push_str(", ");
+                        self.print_query_callback(proj);
+                        self.out.push(')');
+                    }
+                    RelOpCall::Aggregate { proj, .. } => {
+                        self.out.push_str("aggregate(");
+                        self.print_query_callback(proj);
+                        self.out.push(')');
+                    }
+                    RelOpCall::Sort { keys, .. } => {
+                        self.out.push_str("sort(");
+                        for (i, k) in keys.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.out.push(':');
+                            self.out.push_str(&k.node());
+                            self.out.push(' ');
+                            self.out.push_str(match k.dir {
+                                SortDir::Asc => "asc",
+                                SortDir::Desc => "desc",
+                            });
+                            self.out.push(' ');
+                            self.out.push_str(match k.unknowns {
+                                UnknownsOrder::First => "unknowns_first",
+                                UnknownsOrder::Last => "unknowns_last",
+                            });
+                        }
+                        self.out.push(')');
+                    }
+                    RelOpCall::Named { name, args, .. } => {
+                        self.out.push_str(&name.node);
+                        self.out.push('(');
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.print_expr(a, false);
+                        }
+                        self.out.push(')');
+                    }
+                }
+            }
+            ExprKind::Unary { op, expr } => {
+                let _ = write!(self.out, "{op}");
+                let need_paren = expr_prec(expr) < 8
+                    || (*op == UnOp::Neg && matches!(expr.kind, ExprKind::Unary { op: UnOp::Neg, .. }));
+                if need_paren {
+                    self.out.push('(');
+                    self.print_expr(expr, false);
+                    self.out.push(')');
+                } else {
+                    self.print_expr(expr, no_brace);
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let p = binop_prec(*op);
+                let l_need = expr_prec(left) < p
+                    || (expr_prec(left) == p && (is_right_assoc(*op) || is_non_assoc(*op)));
+                if l_need {
+                    self.out.push('(');
+                    self.print_expr(left, false);
+                    self.out.push(')');
+                } else {
+                    self.print_expr(left, no_brace);
+                }
+                let _ = write!(self.out, " {op} ");
+                let r_need = expr_prec(right) < p
+                    || (expr_prec(right) == p && (!is_right_assoc(*op) || is_non_assoc(*op)));
+                if r_need {
+                    self.out.push('(');
+                    self.print_expr(right, false);
+                    self.out.push(')');
+                } else {
+                    self.print_expr(right, no_brace);
+                }
+            }
+            ExprKind::ScriptLambda {
+                params,
+                ret_type,
+                body,
+            } => {
+                if no_brace {
+                    self.out.push('(');
+                }
+                self.out.push_str("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_pattern(&p.pattern);
+                    if let Some(t) = &p.ty {
+                        self.out.push_str(": ");
+                        self.print_type_expr(t);
+                    }
+                }
+                self.out.push(')');
+                if let Some(rt) = ret_type {
+                    self.out.push_str(" -> ");
+                    self.print_type_expr(rt);
+                    self.out.push(' ');
+                    if let ExprKind::Block(b) = &body.kind {
+                        self.print_block(b);
+                    } else {
+                        self.print_expr(body, false);
+                    }
+                } else if let ExprKind::Block(b) = &body.kind {
+                    self.out.push(' ');
+                    self.print_block(b);
+                } else {
+                    self.out.push_str(" -> ");
+                    // Parenthesize bodies that could otherwise be parsed as `-> type_expr { ... }`.
+                    let need_paren = matches!(
+                        body.kind,
+                        ExprKind::ScriptLambda { .. }
+                            | ExprKind::QueryCallback(_)
+                            | ExprKind::StructLit { .. }
+                    );
+                    if need_paren {
+                        self.out.push('(');
+                    }
+                    self.print_expr(body, false);
+                    if need_paren {
+                        self.out.push(')');
+                    }
+                }
+                if no_brace {
+                    self.out.push(')');
+                }
+            }
+            ExprKind::QueryCallback(cb) => {
+                if no_brace {
+                    self.out.push('(');
+                }
+                self.print_query_callback(cb);
+                if no_brace {
+                    self.out.push(')');
+                }
+            }
+            ExprKind::Block(block) => self.print_block(block),
+            ExprKind::If {
+                cond,
+                then_block,
+                else_expr,
+            } => {
+                self.out.push_str("if ");
+                self.print_expr(cond, true);
+                self.out.push(' ');
+                self.print_block(then_block);
+                self.print_else(else_expr);
+            }
+            ExprKind::IfLet {
+                pattern,
+                value,
+                then_block,
+                else_expr,
+            } => {
+                self.out.push_str("if let ");
+                self.print_pattern(pattern);
+                self.out.push_str(" = ");
+                self.print_expr(value, true);
+                self.out.push(' ');
+                self.print_block(then_block);
+                self.print_else(else_expr);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.out.push_str("match ");
+                self.print_expr(scrutinee, true);
+                self.out.push_str(" {\n");
+                self.indent += 1;
+                for arm in arms {
+                    self.write_indent();
+                    self.print_pattern(&arm.pattern);
+                    if let Some(g) = &arm.guard {
+                        self.out.push_str(" if ");
+                        self.print_expr(g, false);
+                    }
+                    self.out.push_str(" => ");
+                    self.print_expr(&arm.body, false);
+                    self.out.push_str(",\n");
+                }
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push('}');
+            }
+            ExprKind::While { cond, body } => {
+                self.out.push_str("while ");
+                self.print_expr(cond, true);
+                self.out.push(' ');
+                self.print_block(body);
+            }
+            ExprKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                self.out.push_str("for ");
+                self.print_pattern(pattern);
+                self.out.push_str(" in ");
+                self.print_expr(iter, true);
+                self.out.push(' ');
+                self.print_block(body);
+            }
+        }
+    }
+
+    fn print_else(&mut self, else_expr: &Option<Box<Expr>>) {
+        if let Some(e) = else_expr {
+            self.out.push_str(" else ");
+            self.print_expr(e, false);
+        }
+    }
+
+    fn print_postfix_base(&mut self, base: &Expr, no_brace: bool, is_dot: bool) {
+        let need_paren = expr_prec(base) < 9
+            || (is_dot && matches!(base.kind, ExprKind::Literal(Literal::Int(_))));
+        if need_paren {
+            self.out.push('(');
+            self.print_expr(base, false);
+            self.out.push(')');
+        } else {
+            self.print_expr(base, no_brace);
+        }
+    }
+
+    fn print_query_callback(&mut self, cb: &QueryCallback) {
+        self.out.push('\\');
+        self.print_pattern(&cb.pattern);
+        if let Some(ty) = &cb.ty {
+            self.out.push_str(": ");
+            self.print_type_expr(ty);
+        }
+        self.out.push_str(" -> ");
+        self.print_qexpr(&cb.body, false);
+    }
+
+    fn print_qexpr(&mut self, expr: &QExpr, no_brace: bool) {
+        match &expr.kind {
+            QExprKind::Literal(lit) => self.print_literal(lit),
+            QExprKind::Ident(ident) => self.out.push_str(&ident.node),
+            QExprKind::Call { name, args } => {
+                self.out.push_str(&name.node);
+                self.out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.print_qexpr(a, false);
+                }
+                self.out.push(')');
+            }
+            QExprKind::RecordLit(items) => {
+                self.out.push('{');
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    match it {
+                        RecordLitItem::Assign { name, value } => {
+                            self.out.push_str(&name.node);
+                            self.out.push_str(": ");
+                            self.print_qexpr(value, false);
+                        }
+                        RecordLitItem::Shorthand { base, field } => {
+                            self.out.push_str(&base.node);
+                            self.out.push('.');
+                            self.out.push_str(&field.node);
+                        }
+                    }
+                }
+                self.out.push('}');
+            }
+            QExprKind::RecordUpdate { base, clauses } => {
+                if no_brace {
+                    self.out.push('(');
+                }
+                self.print_q_postfix_base(base, no_brace, false);
+                self.out.push_str(" {");
+                for (i, c) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    match c {
+                        RecordUpdateClause::Assign { name, value } => {
+                            self.out.push_str(&name.node);
+                            self.out.push_str(": ");
+                            self.print_qexpr(value, false);
+                        }
+                        RecordUpdateClause::Shorthand { base, field } => {
+                            self.out.push_str(&base.node);
+                            self.out.push('.');
+                            self.out.push_str(&field.node);
+                        }
+                        RecordUpdateClause::Remove(name) => {
+                            self.out.push('-');
+                            self.out.push_str(&name.node);
+                        }
+                        RecordUpdateClause::Rename { from, to } => {
+                            self.out.push_str(&from.node);
+                            self.out.push_str(" => ");
+                            self.out.push_str(&to.node);
+                        }
+                    }
+                }
+                self.out.push('}');
+                if no_brace {
+                    self.out.push(')');
+                }
+            }
+            QExprKind::FieldAccess { base, field } => {
+                self.print_q_postfix_base(base, no_brace, true);
+                self.out.push('.');
+                self.out.push_str(&field.node);
+            }
+            QExprKind::TupleAccess { base, index, .. } => {
+                self.print_q_postfix_base(base, no_brace, true);
+                let _ = write!(self.out, ".{index}");
+            }
+            QExprKind::Ascribe { expr, ty } => {
+                self.out.push('(');
+                self.print_qexpr(expr, false);
+                self.out.push_str(" : ");
+                self.print_type_expr(ty);
+                self.out.push(')');
+            }
+            QExprKind::Unary { op, expr } => {
+                let _ = write!(self.out, "{op}");
+                let need_paren = qexpr_prec(expr) < 8
+                    || (*op == UnOp::Neg
+                        && matches!(expr.kind, QExprKind::Unary { op: UnOp::Neg, .. }));
+                if need_paren {
+                    self.out.push('(');
+                    self.print_qexpr(expr, false);
+                    self.out.push(')');
+                } else {
+                    self.print_qexpr(expr, no_brace);
+                }
+            }
+            QExprKind::Binary { op, left, right } => {
+                let p = binop_prec(*op);
+                let l_need = qexpr_prec(left) < p
+                    || (qexpr_prec(left) == p && (is_right_assoc(*op) || is_non_assoc(*op)));
+                if l_need {
+                    self.out.push('(');
+                    self.print_qexpr(left, false);
+                    self.out.push(')');
+                } else {
+                    self.print_qexpr(left, no_brace);
+                }
+                let _ = write!(self.out, " {op} ");
+                let r_need = qexpr_prec(right) < p
+                    || (qexpr_prec(right) == p && (!is_right_assoc(*op) || is_non_assoc(*op)));
+                if r_need {
+                    self.out.push('(');
+                    self.print_qexpr(right, false);
+                    self.out.push(')');
+                } else {
+                    self.print_qexpr(right, no_brace);
+                }
+            }
+            QExprKind::In { expr, rhs } => {
+                let need_paren = qexpr_prec(expr) <= 5;
+                if need_paren {
+                    self.out.push('(');
+                    self.print_qexpr(expr, false);
+                    self.out.push(')');
+                } else {
+                    self.print_qexpr(expr, no_brace);
+                }
+                self.out.push_str(" in ");
+                match rhs {
+                    QInRhs::List(items) => {
+                        self.out.push('[');
+                        for (i, it) in items.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.print_qexpr(it, false);
+                        }
+                        self.out.push(']');
+                    }
+                    QInRhs::Path { base, steps } => {
+                        self.out.push_str(&base.node);
+                        for s in steps {
+                            match s {
+                                QPathStep::Field(f) => {
+                                    self.out.push('.');
+                                    self.out.push_str(&f.node);
+                                }
+                                QPathStep::TupleIndex(idx, _) => {
+                                    let _ = write!(self.out, ".{idx}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            QExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.out.push_str("if ");
+                self.print_qexpr(cond, true);
+                self.out.push_str(" { ");
+                self.print_qexpr(then_expr, false);
+                self.out.push_str(" } else ");
+                if matches!(else_expr.kind, QExprKind::If { .. }) {
+                    self.print_qexpr(else_expr, false);
+                } else {
+                    self.out.push_str("{ ");
+                    self.print_qexpr(else_expr, false);
+                    self.out.push_str(" }");
+                }
+            }
+        }
+    }
+
+    fn print_q_postfix_base(&mut self, base: &QExpr, no_brace: bool, is_dot: bool) {
+        let need_paren = qexpr_prec(base) < 9
+            || (is_dot && matches!(base.kind, QExprKind::Literal(Literal::Int(_))));
+        if need_paren {
+            self.out.push('(');
+            self.print_qexpr(base, false);
+            self.out.push(')');
+        } else {
+            self.print_qexpr(base, no_brace);
+        }
+    }
+}
+
+trait SortKeyExt {
+    fn node(&self) -> &str;
+}
+
+impl SortKeyExt for SortKey {
+    fn node(&self) -> &str {
+        &self.field.node
+    }
+}
+
+fn binop_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Coalesce => 2,
+        BinOp::Or => 3,
+        BinOp::And => 4,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::In => 5,
+        BinOp::Add | BinOp::Sub => 6,
+        BinOp::Mul | BinOp::Div | BinOp::Mod => 7,
+    }
+}
+
+fn is_right_assoc(op: BinOp) -> bool {
+    matches!(op, BinOp::Coalesce)
+}
+
+fn is_non_assoc(op: BinOp) -> bool {
+    op.is_comparison() || op == BinOp::In
+}
+
+fn expr_prec(expr: &Expr) -> u8 {
+    match &expr.kind {
+        ExprKind::Block(_)
+        | ExprKind::If { .. }
+        | ExprKind::IfLet { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::While { .. }
+        | ExprKind::For { .. } => 0,
+        ExprKind::ScriptLambda { .. } | ExprKind::QueryCallback(_) => 1,
+        ExprKind::Binary { op, .. } => binop_prec(*op),
+        ExprKind::Unary { .. } => 8,
+        _ => 9,
+    }
+}
+
+fn qexpr_prec(expr: &QExpr) -> u8 {
+    match &expr.kind {
+        QExprKind::If { .. } => 0,
+        QExprKind::Binary { op, .. } => binop_prec(*op),
+        QExprKind::In { .. } => 5,
+        QExprKind::Unary { .. } => 8,
+        _ => 9,
+    }
+}
+
+// ---- Span stripping ----
+
+fn z() -> Span {
+    Span::default()
+}
+
+fn zero_ident(id: &mut Ident) {
+    id.span = z();
+}
+
+fn zero_path(p: &mut TypePath) {
+    zero_ident(&mut p.base);
+    if let Some(m) = &mut p.member {
+        zero_ident(m);
+    }
+}
+
+fn zero_lit(lit: &mut Literal) {
+    if let Literal::Float(v) = lit {
+        if *v == 0.0 {
+            *v = 0.0;
+        }
+    }
+}
+
+fn zero_program(p: &mut Program) {
+    for item in &mut p.items {
+        match item {
+            Item::Import(imp) => zero_import(imp),
+            Item::TypeAlias(ta) => {
+                zero_ident(&mut ta.name);
+                ta.type_params.iter_mut().for_each(zero_ident);
+                zero_type(&mut ta.ty);
+                ta.span = z();
+            }
+            Item::Struct(sd) => {
+                zero_ident(&mut sd.name);
+                sd.type_params.iter_mut().for_each(zero_ident);
+                for f in &mut sd.fields {
+                    zero_ident(&mut f.name);
+                    zero_type(&mut f.ty);
+                    f.span = z();
+                }
+                sd.span = z();
+            }
+            Item::Enum(ed) => {
+                zero_ident(&mut ed.name);
+                ed.type_params.iter_mut().for_each(zero_ident);
+                for v in &mut ed.variants {
+                    zero_ident(&mut v.name);
+                    match &mut v.kind {
+                        EnumVariantKind::Unit => {}
+                        EnumVariantKind::Tuple(ts) => ts.iter_mut().for_each(zero_type),
+                        EnumVariantKind::Struct(fs) => {
+                            for f in fs {
+                                zero_ident(&mut f.name);
+                                zero_type(&mut f.ty);
+                                f.span = z();
+                            }
+                        }
+                    }
+                    v.span = z();
+                }
+                ed.span = z();
+            }
+            Item::Fn(fd) => {
+                zero_ident(&mut fd.name);
+                fd.type_params.iter_mut().for_each(zero_ident);
+                for pm in &mut fd.params {
+                    zero_pat(&mut pm.pattern);
+                    zero_type(&mut pm.ty);
+                    pm.span = z();
+                }
+                if let Some(rt) = &mut fd.ret_type {
+                    zero_type(rt);
+                }
+                zero_block(&mut fd.body);
+                fd.span = z();
+            }
+            Item::Query(qd) => {
+                zero_ident(&mut qd.name);
+                qd.type_params.iter_mut().for_each(zero_ident);
+                for pm in &mut qd.params {
+                    zero_pat(&mut pm.pattern);
+                    zero_type(&mut pm.ty);
+                    pm.span = z();
+                }
+                if let Some(rt) = &mut qd.ret_type {
+                    zero_type(rt);
+                }
+                zero_block(&mut qd.body);
+                qd.span = z();
+            }
+        }
+    }
+}
+
+fn zero_import(imp: &mut ImportDecl) {
+    match imp {
+        ImportDecl::Table { name, span } => {
+            zero_ident(name);
+            *span = z();
+        }
+        ImportDecl::SchemaWildcard { span } => *span = z(),
+    }
+}
+
+fn zero_type(t: &mut TypeExpr) {
+    t.span = z();
+    match &mut t.kind {
+        TypeExprKind::Named { name, args } => {
+            zero_ident(name);
+            args.iter_mut().for_each(zero_type);
+        }
+        TypeExprKind::Typeof(e) => zero_expr(e),
+        TypeExprKind::Record(fs) => {
+            for (n, ft) in fs {
+                zero_ident(n);
+                zero_type(ft);
+            }
+        }
+        TypeExprKind::RecordUpdate { base, clauses } => {
+            zero_type(base);
+            for c in clauses {
+                match c {
+                    RecordTypeClause::Assign { name, ty } => {
+                        zero_ident(name);
+                        zero_type(ty);
+                    }
+                    RecordTypeClause::Remove(n) => zero_ident(n),
+                    RecordTypeClause::Rename { from, to } => {
+                        zero_ident(from);
+                        zero_ident(to);
+                    }
+                }
+            }
+        }
+        TypeExprKind::Tuple(ts) => ts.iter_mut().for_each(zero_type),
+        TypeExprKind::Unit => {}
+        TypeExprKind::Rel(i) => zero_type(i),
+        TypeExprKind::Fn { params, ret } => {
+            params.iter_mut().for_each(zero_type);
+            zero_type(ret);
+        }
+        TypeExprKind::Callback { param, ret } => {
+            zero_type(param);
+            zero_type(ret);
+        }
+    }
+}
+
+fn zero_pat(p: &mut Pattern) {
+    p.span = z();
+    match &mut p.kind {
+        PatternKind::Wildcard => {}
+        PatternKind::Binding(i) => zero_ident(i),
+        PatternKind::Literal(l) => zero_lit(l),
+        PatternKind::Tuple(es) | PatternKind::Or(es) => es.iter_mut().for_each(zero_pat),
+        PatternKind::StructOrVariant { path, fields, .. } => {
+            zero_path(path);
+            for f in fields {
+                zero_ident(&mut f.name);
+                if let Some(sub) = &mut f.pattern {
+                    zero_pat(sub);
+                }
+                f.span = z();
+            }
+        }
+        PatternKind::TupleVariant { path, elems } => {
+            zero_path(path);
+            elems.iter_mut().for_each(zero_pat);
+        }
+        PatternKind::UnitVariant(path) => zero_path(path),
+    }
+}
+
+fn zero_block(b: &mut Block) {
+    b.span = z();
+    for s in &mut b.stmts {
+        match s {
+            Stmt::Empty(sp) | Stmt::Break(sp) | Stmt::Continue(sp) => *sp = z(),
+            Stmt::Import(imp) => zero_import(imp),
+            Stmt::Let {
+                pattern,
+                ty,
+                value,
+                span,
+                ..
+            } => {
+                zero_pat(pattern);
+                if let Some(t) = ty {
+                    zero_type(t);
+                }
+                zero_expr(value);
+                *span = z();
+            }
+            Stmt::LetElse {
+                pattern,
+                ty,
+                value,
+                else_block,
+                span,
+            } => {
+                zero_pat(pattern);
+                if let Some(t) = ty {
+                    zero_type(t);
+                }
+                zero_expr(value);
+                zero_block(else_block);
+                *span = z();
+            }
+            Stmt::Assign {
+                base,
+                fields,
+                value,
+                span,
+            } => {
+                zero_ident(base);
+                fields.iter_mut().for_each(zero_ident);
+                zero_expr(value);
+                *span = z();
+            }
+            Stmt::Return { value, span } => {
+                if let Some(v) = value {
+                    zero_expr(v);
+                }
+                *span = z();
+            }
+            Stmt::Expr { expr, span, .. } => {
+                zero_expr(expr);
+                *span = z();
+            }
+        }
+    }
+    if let Some(t) = &mut b.tail {
+        zero_expr(t);
+    }
+}
+
+fn zero_expr(e: &mut Expr) {
+    e.span = z();
+    match &mut e.kind {
+        ExprKind::Literal(l) => zero_lit(l),
+        ExprKind::Path(p) => zero_path(p),
+        ExprKind::StructLit { path, fields } => {
+            zero_path(path);
+            for f in fields {
+                zero_ident(&mut f.name);
+                if let Some(v) = &mut f.value {
+                    zero_expr(v);
+                }
+                f.span = z();
+            }
+        }
+        ExprKind::ListLit(es) | ExprKind::TupleLit(es) => es.iter_mut().for_each(zero_expr),
+        ExprKind::Ascribe { expr, ty } => {
+            zero_expr(expr);
+            zero_type(ty);
+        }
+        ExprKind::FieldAccess { base, field } => {
+            zero_expr(base);
+            zero_ident(field);
+        }
+        ExprKind::TupleAccess {
+            base, index_span, ..
+        } => {
+            zero_expr(base);
+            *index_span = z();
+        }
+        ExprKind::Call { callee, args } => {
+            zero_expr(callee);
+            args.iter_mut().for_each(zero_expr);
+        }
+        ExprKind::RelOp { base, op } => {
+            zero_expr(base);
+            match op {
+                RelOpCall::GroupBy { keys, proj, span } => {
+                    keys.iter_mut().for_each(zero_ident);
+                    zero_cb(proj);
+                    *span = z();
+                }
+                RelOpCall::Aggregate { proj, span } => {
+                    zero_cb(proj);
+                    *span = z();
+                }
+                RelOpCall::Sort { keys, span } => {
+                    for k in keys {
+                        zero_ident(&mut k.field);
+                        k.span = z();
+                    }
+                    *span = z();
+                }
+                RelOpCall::Named { name, args, span } => {
+                    zero_ident(name);
+                    args.iter_mut().for_each(zero_expr);
+                    *span = z();
+                }
+            }
+        }
+        ExprKind::Unary { expr, .. } => zero_expr(expr),
+        ExprKind::Binary { left, right, .. } => {
+            zero_expr(left);
+            zero_expr(right);
+        }
+        ExprKind::ScriptLambda {
+            params,
+            ret_type,
+            body,
+        } => {
+            for p in params {
+                zero_pat(&mut p.pattern);
+                if let Some(t) = &mut p.ty {
+                    zero_type(t);
+                }
+                p.span = z();
+            }
+            if let Some(rt) = ret_type {
+                zero_type(rt);
+            }
+            zero_expr(body);
+        }
+        ExprKind::QueryCallback(cb) => zero_cb(cb),
+        ExprKind::Block(b) => zero_block(b),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            zero_expr(cond);
+            zero_block(then_block);
+            if let Some(el) = else_expr {
+                zero_expr(el);
+            }
+        }
+        ExprKind::IfLet {
+            pattern,
+            value,
+            then_block,
+            else_expr,
+        } => {
+            zero_pat(pattern);
+            zero_expr(value);
+            zero_block(then_block);
+            if let Some(el) = else_expr {
+                zero_expr(el);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            zero_expr(scrutinee);
+            for a in arms {
+                zero_pat(&mut a.pattern);
+                if let Some(g) = &mut a.guard {
+                    zero_expr(g);
+                }
+                zero_expr(&mut a.body);
+                a.span = z();
+            }
+        }
+        ExprKind::While { cond, body } => {
+            zero_expr(cond);
+            zero_block(body);
+        }
+        ExprKind::For {
+            pattern,
+            iter,
+            body,
+        } => {
+            zero_pat(pattern);
+            zero_expr(iter);
+            zero_block(body);
+        }
+    }
+}
+
+fn zero_cb(cb: &mut QueryCallback) {
+    zero_pat(&mut cb.pattern);
+    if let Some(t) = &mut cb.ty {
+        zero_type(t);
+    }
+    zero_qexpr(&mut cb.body);
+    cb.span = z();
+}
+
+fn zero_qexpr(e: &mut QExpr) {
+    e.span = z();
+    match &mut e.kind {
+        QExprKind::Literal(l) => zero_lit(l),
+        QExprKind::Ident(i) => zero_ident(i),
+        QExprKind::Call { name, args } => {
+            zero_ident(name);
+            args.iter_mut().for_each(zero_qexpr);
+        }
+        QExprKind::RecordLit(items) => {
+            for it in items {
+                match it {
+                    RecordLitItem::Assign { name, value } => {
+                        zero_ident(name);
+                        zero_qexpr(value);
+                    }
+                    RecordLitItem::Shorthand { base, field } => {
+                        zero_ident(base);
+                        zero_ident(field);
+                    }
+                }
+            }
+        }
+        QExprKind::RecordUpdate { base, clauses } => {
+            zero_qexpr(base);
+            for c in clauses {
+                match c {
+                    RecordUpdateClause::Assign { name, value } => {
+                        zero_ident(name);
+                        zero_qexpr(value);
+                    }
+                    RecordUpdateClause::Shorthand { base, field } => {
+                        zero_ident(base);
+                        zero_ident(field);
+                    }
+                    RecordUpdateClause::Remove(n) => zero_ident(n),
+                    RecordUpdateClause::Rename { from, to } => {
+                        zero_ident(from);
+                        zero_ident(to);
+                    }
+                }
+            }
+        }
+        QExprKind::FieldAccess { base, field } => {
+            zero_qexpr(base);
+            zero_ident(field);
+        }
+        QExprKind::TupleAccess {
+            base, index_span, ..
+        } => {
+            zero_qexpr(base);
+            *index_span = z();
+        }
+        QExprKind::Ascribe { expr, ty } => {
+            zero_qexpr(expr);
+            zero_type(ty);
+        }
+        QExprKind::Unary { expr, .. } => zero_qexpr(expr),
+        QExprKind::Binary { left, right, .. } => {
+            zero_qexpr(left);
+            zero_qexpr(right);
+        }
+        QExprKind::In { expr, rhs } => {
+            zero_qexpr(expr);
+            match rhs {
+                QInRhs::List(es) => es.iter_mut().for_each(zero_qexpr),
+                QInRhs::Path { base, steps } => {
+                    zero_ident(base);
+                    for s in steps {
+                        match s {
+                            QPathStep::Field(f) => zero_ident(f),
+                            QPathStep::TupleIndex(_, sp) => *sp = z(),
+                        }
+                    }
+                }
+            }
+        }
+        QExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            zero_qexpr(cond);
+            zero_qexpr(then_expr);
+            zero_qexpr(else_expr);
+        }
+    }
+}

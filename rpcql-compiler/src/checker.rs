@@ -1,0 +1,4412 @@
+use crate::ast::{self, Ident, Pattern, PatternKind, QExpr, QExprKind, QInRhs, QPathStep};
+use crate::diag::{CompileResult, Diagnostic};
+use crate::exhaust::is_exhaustive;
+use crate::infer::{InfType, TypeCtx};
+use rpcql_core::{
+    AggKind, BinOp, BlockIr, BuiltinFn, CaptureIr, CaptureKind, Catalog, CompiledModule, Dialect,
+    EnumDef, EnumId, EnumVariantDef, EnumVariantInitIr, EnumVariantKind, EnumVariantPatternIr,
+    ExprIr, ExprIrKind, FnId, JoinKind, LValueIr, Literal, LocalDef, LocalId, MatchArmIr,
+    PathStep, PatternIr, QueryCallbackIr, QueryId, QueryParamIr, RelOpIr, RowId, ScalarIr,
+    ScalarIrKind, ScalarType, ScriptFn, ScriptQuery, SetOpKind, SortKeyIr, Span, StmtIr, StructDef,
+    StructFieldDef, StructId, Type, UnOp, FORMAT_VERSION,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+const VAR_PREFIX: &str = "\0var:";
+
+pub fn check_and_lower<D: Dialect>(
+    program: &ast::Program,
+    catalog: &Catalog,
+    dialect: &D,
+) -> CompileResult<CompiledModule> {
+    let mut checker = Checker::new(catalog, dialect);
+    let module = checker.run(program);
+    if checker.errors.is_empty() {
+        Ok(module)
+    } else {
+        Err(checker.errors)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TypeEntry {
+    Struct(StructId),
+    Enum(EnumId),
+    Alias(usize), // index into program alias list
+}
+
+#[derive(Clone)]
+enum ValueEntry {
+    Local {
+        id: LocalId,
+        ty: InfType,
+        mutable: bool,
+    },
+    Table(String),
+}
+
+#[derive(Default)]
+struct Scope {
+    values: HashMap<String, ValueEntry>,
+    explicit_tables: HashSet<String>,
+    wildcard_schema: bool,
+    /// Marks the boundary of a `fn` / `query` / `script_lambda` for capture tracking.
+    is_fn_boundary: bool,
+}
+
+#[derive(Clone)]
+struct FnSigInfo {
+    id: FnId,
+    type_params: Vec<String>,
+    param_ty: InfType,
+    ret_ty: InfType,
+}
+
+#[derive(Clone)]
+struct QuerySigInfo {
+    id: QueryId,
+    type_params: Vec<String>,
+    named_params: Vec<(String, InfType)>,
+    param_ty: InfType,
+    ret_ty: InfType,
+}
+
+#[derive(Clone)]
+enum AggCtx {
+    /// Inside `group_by` / `aggregate` projection, outside any aggregate call.
+    GroupLevel { keys: BTreeSet<String> },
+    /// Inside an aggregate call argument (nested aggregates forbidden).
+    RowLevel,
+}
+
+struct QueryCtx {
+    rows: HashMap<String, (RowId, InfType)>,
+    captures: Vec<CaptureIr>,
+    agg_ctx: Option<AggCtx>,
+}
+
+struct Checker<'a, D: Dialect> {
+    catalog: &'a Catalog,
+    dialect: &'a D,
+    tctx: TypeCtx,
+    errors: Vec<Diagnostic>,
+
+    type_ns: HashMap<String, TypeEntry>,
+    type_aliases: Vec<ast::TypeAliasDecl>,
+    resolving_aliases: HashSet<String>,
+
+    structs: HashMap<StructId, StructDef>,
+    struct_order: Vec<StructId>,
+    enums: HashMap<EnumId, EnumDef>,
+    enum_order: Vec<EnumId>,
+
+    fns: HashMap<String, FnSigInfo>,
+    fn_decls: Vec<ast::FnDecl>,
+    queries: HashMap<String, QuerySigInfo>,
+    query_decls: Vec<ast::QueryDecl>,
+
+    scopes: Vec<Scope>,
+    current_type_params: HashMap<String, u32>,
+    current_locals: Vec<LocalDef>,
+    current_local_types: HashMap<LocalId, InfType>,
+    current_ret_ty: Option<InfType>,
+    loop_depth: usize,
+    next_row_id: u32,
+    var_spans: HashMap<u32, Span>,
+    fn_captures: Vec<Vec<LocalId>>,
+    /// Deferred record field accesses on still-unresolved `InfType::Var` row params.
+    pending_field_checks: Vec<(InfType, Ident, InfType)>,
+}
+
+impl<'a, D: Dialect> Checker<'a, D> {
+    fn new(catalog: &'a Catalog, dialect: &'a D) -> Self {
+        Self {
+            catalog,
+            dialect,
+            tctx: TypeCtx::default(),
+            errors: Vec::new(),
+            type_ns: HashMap::new(),
+            type_aliases: Vec::new(),
+            resolving_aliases: HashSet::new(),
+            structs: HashMap::new(),
+            struct_order: Vec::new(),
+            enums: HashMap::new(),
+            enum_order: Vec::new(),
+            fns: HashMap::new(),
+            fn_decls: Vec::new(),
+            queries: HashMap::new(),
+            query_decls: Vec::new(),
+            scopes: vec![Scope::default()],
+            current_type_params: HashMap::new(),
+            current_locals: Vec::new(),
+            current_local_types: HashMap::new(),
+            current_ret_ty: None,
+            loop_depth: 0,
+            next_row_id: 0,
+            var_spans: HashMap::new(),
+            fn_captures: Vec::new(),
+            pending_field_checks: Vec::new(),
+        }
+    }
+
+    fn error(&mut self, span: Span, msg: impl Into<String>) {
+        self.errors.push(Diagnostic::error(span, msg));
+    }
+
+    fn fresh_row_id(&mut self) -> RowId {
+        let id = RowId(self.next_row_id);
+        self.next_row_id += 1;
+        id
+    }
+
+    fn alloc_local(&mut self, name: String, ty: InfType, mutable: bool, span: Span) -> LocalId {
+        let id = LocalId(self.current_locals.len() as u32);
+        let placeholder = self.encode_type(&ty, span);
+        self.current_locals.push(LocalDef {
+            id,
+            name,
+            ty: placeholder,
+            mutable,
+        });
+        self.current_local_types.insert(id, ty);
+        id
+    }
+
+    fn push_scope(&mut self, is_fn_boundary: bool) {
+        self.scopes.push(Scope {
+            is_fn_boundary,
+            ..Scope::default()
+        });
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn encode_type(&mut self, ty: &InfType, span: Span) -> Type {
+        let r = self.tctx.deep_resolve(ty);
+        self.encode_resolved(&r, span)
+    }
+
+    fn encode_resolved(&mut self, ty: &InfType, span: Span) -> Type {
+        match ty {
+            InfType::Var(id) => {
+                self.var_spans.entry(*id).or_insert(span);
+                Type::Scalar(ScalarType(format!("{VAR_PREFIX}{id}")))
+            }
+            InfType::Error => Type::Unit,
+            InfType::Scalar(s) => Type::Scalar(s.clone()),
+            InfType::Maybe(t) => Type::maybe(self.encode_resolved(t, span)),
+            InfType::List(t) => Type::list(self.encode_resolved(t, span)),
+            InfType::Unit => Type::Unit,
+            InfType::Tuple(ts) => {
+                Type::Tuple(ts.iter().map(|t| self.encode_resolved(t, span)).collect())
+            }
+            InfType::Struct { id, name, args } => Type::Struct {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(|t| self.encode_resolved(t, span)).collect(),
+            },
+            InfType::Enum { id, name, args } => Type::Enum {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(|t| self.encode_resolved(t, span)).collect(),
+            },
+            InfType::Record(r) => Type::Record(rpcql_core::RecordType::new(
+                r.iter()
+                    .map(|(k, v)| (k.clone(), self.encode_resolved(v, span)))
+                    .collect(),
+            )),
+            InfType::Rel(r) => Type::rel(self.encode_resolved(r, span)),
+            InfType::Fn { param, ret } => Type::Fn {
+                param: Box::new(self.encode_resolved(param, span)),
+                ret: Box::new(self.encode_resolved(ret, span)),
+            },
+            InfType::Callback { param, ret } => Type::Callback {
+                param: Box::new(self.encode_resolved(param, span)),
+                ret: Box::new(self.encode_resolved(ret, span)),
+            },
+            InfType::TypeParam { index, name } => Type::TypeParam {
+                index: *index,
+                name: name.clone(),
+            },
+        }
+    }
+
+    fn finalize_type(&mut self, ty: &mut Type, fallback_span: Span) {
+        match ty {
+            Type::Scalar(s) => {
+                if let Some(rest) = s.0.strip_prefix(VAR_PREFIX) {
+                    if let Ok(id) = rest.parse::<u32>() {
+                        let span = self.var_spans.get(&id).copied().unwrap_or(fallback_span);
+                        match self.tctx.to_core(&InfType::Var(id)) {
+                            Ok(resolved) => *ty = resolved,
+                            Err(msg) => {
+                                if self.errors.is_empty() {
+                                    self.error(span, msg);
+                                }
+                                *ty = Type::Unit;
+                            }
+                        }
+                    }
+                }
+            }
+            Type::Maybe(inner) => {
+                self.finalize_type(inner, fallback_span);
+                if matches!(inner.as_ref(), Type::Maybe(_)) {
+                    let inner_owned = std::mem::replace(inner.as_mut(), Type::Unit);
+                    *ty = inner_owned;
+                }
+            }
+            Type::List(t) | Type::Rel(t) => self.finalize_type(t, fallback_span),
+            Type::Tuple(ts) => {
+                for t in ts {
+                    self.finalize_type(t, fallback_span);
+                }
+            }
+            Type::Struct { args, .. } | Type::Enum { args, .. } => {
+                for t in args {
+                    self.finalize_type(t, fallback_span);
+                }
+            }
+            Type::Record(r) => {
+                for v in r.fields.values_mut() {
+                    self.finalize_type(v, fallback_span);
+                }
+            }
+            Type::Fn { param, ret } | Type::Callback { param, ret } => {
+                self.finalize_type(param, fallback_span);
+                self.finalize_type(ret, fallback_span);
+            }
+            Type::Unit | Type::TypeParam { .. } => {}
+        }
+    }
+
+    fn finalize_block(&mut self, block: &mut BlockIr, span: Span) {
+        for stmt in &mut block.stmts {
+            self.finalize_stmt(stmt, span);
+        }
+        if let Some(tail) = &mut block.tail {
+            self.finalize_expr(tail, span);
+        }
+        self.finalize_type(&mut block.ty, span);
+    }
+
+    fn finalize_stmt(&mut self, stmt: &mut StmtIr, span: Span) {
+        match stmt {
+            StmtIr::Let { value, .. } => self.finalize_expr(value, span),
+            StmtIr::LetElse {
+                value, else_block, ..
+            } => {
+                self.finalize_expr(value, span);
+                self.finalize_block(else_block, span);
+            }
+            StmtIr::Assign { value, .. } => self.finalize_expr(value, span),
+            StmtIr::Return(Some(e)) => self.finalize_expr(e, span),
+            StmtIr::Return(None) | StmtIr::Break | StmtIr::Continue => {}
+            StmtIr::Expr(e) => self.finalize_expr(e, span),
+        }
+    }
+
+    fn finalize_expr(&mut self, expr: &mut ExprIr, span: Span) {
+        self.finalize_type(&mut expr.ty, span);
+        match &mut expr.kind {
+            ExprIrKind::Literal(_)
+            | ExprIrKind::Local(_)
+            | ExprIrKind::Table(_)
+            | ExprIrKind::FnRef(_)
+            | ExprIrKind::Builtin(_)
+            | ExprIrKind::EnumTupleCtor { .. } => {}
+            ExprIrKind::EnumVariant { fields, .. } => match fields {
+                EnumVariantInitIr::Unit => {}
+                EnumVariantInitIr::Tuple(es) => {
+                    for e in es {
+                        self.finalize_expr(e, span);
+                    }
+                }
+                EnumVariantInitIr::Struct(fs) => {
+                    for (_, e) in fs {
+                        self.finalize_expr(e, span);
+                    }
+                }
+            },
+            ExprIrKind::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    self.finalize_expr(e, span);
+                }
+            }
+            ExprIrKind::ListLit(es) | ExprIrKind::TupleLit(es) => {
+                for e in es {
+                    self.finalize_expr(e, span);
+                }
+            }
+            ExprIrKind::FieldAccess { base, .. }
+            | ExprIrKind::TupleAccess { base, .. }
+            | ExprIrKind::Unary { expr: base, .. } => self.finalize_expr(base, span),
+            ExprIrKind::Binary { left, right, .. } => {
+                self.finalize_expr(left, span);
+                self.finalize_expr(right, span);
+            }
+            ExprIrKind::Call { callee, arg } => {
+                self.finalize_expr(callee, span);
+                self.finalize_expr(arg, span);
+            }
+            ExprIrKind::Lambda {
+                param_type, body, ..
+            } => {
+                self.finalize_type(param_type, span);
+                self.finalize_expr(body, span);
+            }
+            ExprIrKind::QueryCallback(cb) => self.finalize_callback(cb, span),
+            ExprIrKind::Block(b) => self.finalize_block(b, span),
+            ExprIrKind::If {
+                cond,
+                then_block,
+                else_expr,
+            } => {
+                self.finalize_expr(cond, span);
+                self.finalize_block(then_block, span);
+                if let Some(e) = else_expr {
+                    self.finalize_expr(e, span);
+                }
+            }
+            ExprIrKind::IfLet {
+                value,
+                then_block,
+                else_expr,
+                ..
+            } => {
+                self.finalize_expr(value, span);
+                self.finalize_block(then_block, span);
+                if let Some(e) = else_expr {
+                    self.finalize_expr(e, span);
+                }
+            }
+            ExprIrKind::Match { scrutinee, arms } => {
+                self.finalize_expr(scrutinee, span);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        self.finalize_expr(g, span);
+                    }
+                    self.finalize_expr(&mut arm.body, span);
+                }
+            }
+            ExprIrKind::While { cond, body } => {
+                self.finalize_expr(cond, span);
+                self.finalize_block(body, span);
+            }
+            ExprIrKind::For { iter, body, .. } => {
+                self.finalize_expr(iter, span);
+                self.finalize_block(body, span);
+            }
+            ExprIrKind::RelOp { base, op } => {
+                self.finalize_expr(base, span);
+                match op {
+                    RelOpIr::Filter { pred } => self.finalize_expr(pred, span),
+                    RelOpIr::Map { proj } => self.finalize_expr(proj, span),
+                    RelOpIr::Join {
+                        right,
+                        pred,
+                        proj,
+                        merged_keys,
+                        ..
+                    } => {
+                        self.finalize_expr(right, span);
+                        if let Some(p) = pred {
+                            self.finalize_expr(p, span);
+                        }
+                        if let Some(p) = proj {
+                            self.finalize_expr(p, span);
+                        }
+                        for (_, t) in merged_keys {
+                            self.finalize_type(t, span);
+                        }
+                    }
+                    RelOpIr::GroupBy { proj, .. } | RelOpIr::Aggregate { proj } => {
+                        self.finalize_callback(proj, span);
+                    }
+                    RelOpIr::Sort { .. } | RelOpIr::Distinct => {}
+                    RelOpIr::Limit { count } | RelOpIr::Offset { count } => {
+                        self.finalize_expr(count, span);
+                    }
+                    RelOpIr::SetOp { right, .. } => self.finalize_expr(right, span),
+                }
+            }
+        }
+    }
+
+    fn finalize_callback(&mut self, cb: &mut QueryCallbackIr, span: Span) {
+        self.finalize_type(&mut cb.param_type, span);
+        self.finalize_scalar(&mut cb.body, span);
+        for cap in &mut cb.captures {
+            self.finalize_type(&mut cap.ty, span);
+        }
+    }
+
+    fn finalize_scalar(&mut self, s: &mut ScalarIr, span: Span) {
+        self.finalize_type(&mut s.ty, span);
+        match &mut s.kind {
+            ScalarIrKind::Literal(_)
+            | ScalarIrKind::Col { .. }
+            | ScalarIrKind::Row(_)
+            | ScalarIrKind::Capture(_)
+            | ScalarIrKind::Param(_) => {}
+            ScalarIrKind::Unary { expr, .. }
+            | ScalarIrKind::IsUnknown(expr)
+            | ScalarIrKind::InCapture { expr, .. }
+            | ScalarIrKind::InParam { expr, .. } => self.finalize_scalar(expr, span),
+            ScalarIrKind::Binary { left, right, .. } => {
+                self.finalize_scalar(left, span);
+                self.finalize_scalar(right, span);
+            }
+            ScalarIrKind::InList { expr, items } => {
+                self.finalize_scalar(expr, span);
+                for it in items {
+                    self.finalize_scalar(it, span);
+                }
+            }
+            ScalarIrKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.finalize_scalar(cond, span);
+                self.finalize_scalar(then_expr, span);
+                self.finalize_scalar(else_expr, span);
+            }
+            ScalarIrKind::HostCall { args, .. } | ScalarIrKind::CallbackCall { args, .. } => {
+                for a in args {
+                    self.finalize_scalar(a, span);
+                }
+            }
+            ScalarIrKind::Agg { arg: Some(a), .. } => self.finalize_scalar(a, span),
+            ScalarIrKind::Agg { arg: None, .. } => {}
+            ScalarIrKind::RecordLit(fs) => {
+                for (_, e) in fs {
+                    self.finalize_scalar(e, span);
+                }
+            }
+            ScalarIrKind::RecordUpdate { base, assigns, .. } => {
+                self.finalize_scalar(base, span);
+                for (_, e) in assigns {
+                    self.finalize_scalar(e, span);
+                }
+            }
+        }
+    }
+
+    // ---- Pass 1..4 driver ----
+
+    fn run(&mut self, program: &ast::Program) -> CompiledModule {
+        let mut struct_decls = Vec::new();
+        let mut enum_decls = Vec::new();
+        let mut top_values = HashSet::new();
+
+        // Pass 1: register top-level imports and item names.
+        for item in &program.items {
+            match item {
+                ast::Item::Import(imp) => self.apply_import(imp),
+                ast::Item::TypeAlias(ta) => {
+                    let idx = self.type_aliases.len();
+                    if self
+                        .type_ns
+                        .insert(ta.name.node.clone(), TypeEntry::Alias(idx))
+                        .is_some()
+                    {
+                        self.error(ta.name.span, format!("duplicate type `{}`", ta.name.node));
+                    }
+                    self.type_aliases.push(ta.clone());
+                }
+                ast::Item::Struct(sd) => {
+                    let id = StructId(self.struct_order.len() as u32);
+                    if self
+                        .type_ns
+                        .insert(sd.name.node.clone(), TypeEntry::Struct(id))
+                        .is_some()
+                    {
+                        self.error(sd.name.span, format!("duplicate type `{}`", sd.name.node));
+                    }
+                    self.struct_order.push(id);
+                    struct_decls.push((id, sd.clone()));
+                }
+                ast::Item::Enum(ed) => {
+                    let id = EnumId(self.enum_order.len() as u32);
+                    if self
+                        .type_ns
+                        .insert(ed.name.node.clone(), TypeEntry::Enum(id))
+                        .is_some()
+                    {
+                        self.error(ed.name.span, format!("duplicate type `{}`", ed.name.node));
+                    }
+                    self.enum_order.push(id);
+                    enum_decls.push((id, ed.clone()));
+                }
+                ast::Item::Fn(fd) => {
+                    if !top_values.insert(fd.name.node.clone()) {
+                        self.error(fd.name.span, format!("duplicate function `{}`", fd.name.node));
+                    }
+                    self.fn_decls.push(fd.clone());
+                }
+                ast::Item::Query(qd) => {
+                    if !top_values.insert(qd.name.node.clone()) {
+                        self.error(qd.name.span, format!("duplicate query `{}`", qd.name.node));
+                    }
+                    self.query_decls.push(qd.clone());
+                }
+            }
+        }
+
+        // Pass 2a: resolve struct fields and enum variants.
+        for (id, sd) in &struct_decls {
+            let mut tp = HashMap::new();
+            let mut tp_names = Vec::new();
+            for (i, p) in sd.type_params.iter().enumerate() {
+                if tp.insert(p.node.clone(), i as u32).is_some() {
+                    self.error(p.span, format!("duplicate type parameter `{}`", p.node));
+                }
+                tp_names.push(p.node.clone());
+            }
+            self.current_type_params = tp;
+            let mut seen_fields = HashSet::new();
+            let mut fields = Vec::new();
+            for f in &sd.fields {
+                if !seen_fields.insert(f.name.node.clone()) {
+                    self.error(f.name.span, format!("duplicate field `{}` in struct `{}`", f.name.node, sd.name.node));
+                }
+                let ty = self.resolve_type_expr(&f.ty);
+                let core_ty = self.tctx.to_core(&ty).unwrap_or(Type::Unit);
+                fields.push(StructFieldDef {
+                    name: f.name.node.clone(),
+                    ty: core_ty,
+                    doc: f.doc.clone(),
+                });
+            }
+            self.current_type_params.clear();
+            self.structs.insert(
+                *id,
+                StructDef {
+                    id: *id,
+                    name: sd.name.node.clone(),
+                    type_params: tp_names,
+                    fields,
+                    doc: sd.doc.clone(),
+                },
+            );
+        }
+
+        for (id, ed) in &enum_decls {
+            let mut tp = HashMap::new();
+            let mut tp_names = Vec::new();
+            for (i, p) in ed.type_params.iter().enumerate() {
+                if tp.insert(p.node.clone(), i as u32).is_some() {
+                    self.error(p.span, format!("duplicate type parameter `{}`", p.node));
+                }
+                tp_names.push(p.node.clone());
+            }
+            self.current_type_params = tp;
+            let mut seen_variants = HashSet::new();
+            let mut variants = Vec::new();
+            for v in &ed.variants {
+                if !seen_variants.insert(v.name.node.clone()) {
+                    self.error(v.name.span, format!("duplicate variant `{}` in enum `{}`", v.name.node, ed.name.node));
+                }
+                let kind = match &v.kind {
+                    ast::EnumVariantKind::Unit => EnumVariantKind::Unit,
+                    ast::EnumVariantKind::Tuple(tys) => {
+                        let resolved = tys
+                            .iter()
+                            .map(|t| {
+                                let it = self.resolve_type_expr(t);
+                                self.tctx.to_core(&it).unwrap_or(Type::Unit)
+                            })
+                            .collect();
+                        EnumVariantKind::Tuple(resolved)
+                    }
+                    ast::EnumVariantKind::Struct(sfields) => {
+                        let mut seen_sf = HashSet::new();
+                        let mut fs = Vec::new();
+                        for sf in sfields {
+                            if !seen_sf.insert(sf.name.node.clone()) {
+                                self.error(sf.name.span, format!("duplicate field `{}` in variant `{}::{}`", sf.name.node, ed.name.node, v.name.node));
+                            }
+                            let it = self.resolve_type_expr(&sf.ty);
+                            fs.push(StructFieldDef {
+                                name: sf.name.node.clone(),
+                                ty: self.tctx.to_core(&it).unwrap_or(Type::Unit),
+                                doc: sf.doc.clone(),
+                            });
+                        }
+                        EnumVariantKind::Struct(fs)
+                    }
+                };
+                variants.push(EnumVariantDef {
+                    name: v.name.node.clone(),
+                    kind,
+                    doc: v.doc.clone(),
+                });
+            }
+            self.current_type_params.clear();
+            self.enums.insert(
+                *id,
+                EnumDef {
+                    id: *id,
+                    name: ed.name.node.clone(),
+                    type_params: tp_names,
+                    variants,
+                    doc: ed.doc.clone(),
+                },
+            );
+        }
+
+        // Validate all type aliases eagerly (detects cycles / invalid updates even if unused).
+        let aliases_clone = self.type_aliases.clone();
+        for ta in &aliases_clone {
+            let mut tp = HashMap::new();
+            for (i, p) in ta.type_params.iter().enumerate() {
+                tp.insert(p.node.clone(), i as u32);
+            }
+            self.current_type_params = tp;
+            self.resolving_aliases.insert(ta.name.node.clone());
+            let _ = self.resolve_type_expr(&ta.ty);
+            self.resolving_aliases.remove(&ta.name.node);
+            self.current_type_params.clear();
+        }
+
+        // Pass 2b: resolve fn & query signatures.
+        let fn_decls = self.fn_decls.clone();
+        for (idx, fd) in fn_decls.iter().enumerate() {
+            let id = FnId(idx as u32);
+            let mut tp = HashMap::new();
+            let mut tp_names = Vec::new();
+            for (i, p) in fd.type_params.iter().enumerate() {
+                if tp.insert(p.node.clone(), i as u32).is_some() {
+                    self.error(p.span, format!("duplicate type parameter `{}`", p.node));
+                }
+                tp_names.push(p.node.clone());
+            }
+            self.current_type_params = tp;
+            let param_tys: Vec<InfType> = fd.params.iter().map(|p| self.resolve_type_expr(&p.ty)).collect();
+            let param_ty = pack_param_types(&param_tys);
+            let ret_ty = match &fd.ret_type {
+                Some(rt) => self.resolve_type_expr(rt),
+                None => self.tctx.fresh_var(),
+            };
+            self.current_type_params.clear();
+            self.fns.insert(
+                fd.name.node.clone(),
+                FnSigInfo {
+                    id,
+                    type_params: tp_names,
+                    param_ty,
+                    ret_ty,
+                },
+            );
+        }
+
+        let query_decls = self.query_decls.clone();
+        for (idx, qd) in query_decls.iter().enumerate() {
+            let id = QueryId(idx as u32);
+            let mut tp = HashMap::new();
+            let mut tp_names = Vec::new();
+            for (i, p) in qd.type_params.iter().enumerate() {
+                if tp.insert(p.node.clone(), i as u32).is_some() {
+                    self.error(p.span, format!("duplicate type parameter `{}`", p.node));
+                }
+                tp_names.push(p.node.clone());
+            }
+            self.current_type_params = tp;
+            let mut named_params = Vec::new();
+            let mut param_tys = Vec::new();
+            for (pi, p) in qd.params.iter().enumerate() {
+                let pty = self.resolve_type_expr(&p.ty);
+                self.check_rpc_serializable(&pty, p.ty.span);
+                let pname = match &p.pattern.kind {
+                    PatternKind::Binding(ident) => ident.node.clone(),
+                    _ => format!("arg{pi}"),
+                };
+                named_params.push((pname, pty.clone()));
+                param_tys.push(pty);
+            }
+            let param_ty = pack_param_types(&param_tys);
+            let ret_ty = match &qd.ret_type {
+                Some(rt) => self.resolve_type_expr(rt),
+                None => self.tctx.fresh_var(),
+            };
+            self.current_type_params.clear();
+            self.queries.insert(
+                qd.name.node.clone(),
+                QuerySigInfo {
+                    id,
+                    type_params: tp_names,
+                    named_params,
+                    param_ty,
+                    ret_ty,
+                },
+            );
+        }
+
+        // Pass 3: check & lower fn and query bodies.
+        let mut functions = Vec::new();
+        let mut fn_ret_tys = Vec::new();
+        for fd in &fn_decls {
+            let sig = self.fns[&fd.name.node].clone();
+            let (sfn, ret_ty) = self.check_fn(fd, &sig);
+            functions.push(sfn);
+            fn_ret_tys.push((ret_ty, fd.span));
+        }
+
+        let mut queries = Vec::new();
+        let mut query_ret_tys = Vec::new();
+        for qd in &query_decls {
+            let sig = self.queries[&qd.name.node].clone();
+            let (sq, ret_ty) = self.check_query(qd, &sig);
+            queries.push(sq);
+            query_ret_tys.push((ret_ty, qd.span));
+        }
+
+        // Resolve deferred record field accesses now that call sites have unified callback params.
+        let pending = std::mem::take(&mut self.pending_field_checks);
+        for (row_ty, field, field_ty) in pending {
+            let resolved = self.tctx.deep_resolve(&row_ty);
+            match resolved {
+                InfType::Record(fs) => match fs.get(&field.node) {
+                    Some(actual) => {
+                        if let Err(msg) = self.tctx.unify(&field_ty, actual) {
+                            self.error(field.span, msg);
+                        }
+                    }
+                    None => {
+                        self.error(field.span, format!("unknown field `{}` on record", field.node));
+                    }
+                },
+                InfType::Var(_) => {
+                    self.error(
+                        field.span,
+                        format!(
+                            "cannot infer record type for field access `.{}`; add a type annotation on the callback parameter",
+                            field.node
+                        ),
+                    );
+                }
+                InfType::Error => {}
+                other => {
+                    self.error(
+                        field.span,
+                        format!("field access `.{}` requires a record, found `{}`", field.node, self.tctx.fmt(&other)),
+                    );
+                }
+            }
+        }
+
+        // Pass 4: finalize all encoded type variables across the module.
+        for (sfn, (ret_ty, span)) in functions.iter_mut().zip(fn_ret_tys.iter()) {
+            let rt = self.encode_type(ret_ty, *span);
+            sfn.return_type = rt;
+            self.finalize_type(&mut sfn.param_type, *span);
+            self.finalize_type(&mut sfn.return_type, *span);
+            for loc in &mut sfn.locals {
+                self.finalize_type(&mut loc.ty, *span);
+            }
+            self.finalize_block(&mut sfn.body, *span);
+        }
+
+        for (sq, (ret_ty, span)) in queries.iter_mut().zip(query_ret_tys.iter()) {
+            let rt = self.encode_type(ret_ty, *span);
+            sq.return_type = rt;
+            self.finalize_type(&mut sq.param_type, *span);
+            self.finalize_type(&mut sq.return_type, *span);
+            for (_, pty) in &mut sq.named_params {
+                self.finalize_type(pty, *span);
+            }
+            for loc in &mut sq.locals {
+                self.finalize_type(&mut loc.ty, *span);
+            }
+            self.finalize_block(&mut sq.body, *span);
+
+            // Verify query returns a concrete `rel R`.
+            if self.errors.is_empty() {
+                match &sq.return_type {
+                    Type::Rel(inner) => match inner.as_ref() {
+                        Type::Record(_) if !inner.has_type_params() => {}
+                        _ => {
+                            self.error(
+                                *span,
+                                format!(
+                                    "query `{}` must return a concrete relation type `rel {{...}}`, found `{}`",
+                                    sq.name, sq.return_type
+                                ),
+                            );
+                        }
+                    },
+                    _ => {
+                        self.error(
+                            *span,
+                            format!(
+                                "query `{}` must return a relation type `rel {{...}}`, found `{}`",
+                                sq.name, sq.return_type
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let structs = self
+            .struct_order
+            .iter()
+            .filter_map(|id| self.structs.get(id).cloned())
+            .collect();
+        let enums = self
+            .enum_order
+            .iter()
+            .filter_map(|id| self.enums.get(id).cloned())
+            .collect();
+
+        CompiledModule {
+            format_version: FORMAT_VERSION,
+            dialect: self.dialect.name().to_string(),
+            structs,
+            enums,
+            functions,
+            queries,
+        }
+    }
+
+    fn apply_import(&mut self, imp: &ast::ImportDecl) {
+        match imp {
+            ast::ImportDecl::Table { name, span } => {
+                if self.catalog.get(&name.node).is_none() {
+                    self.error(*span, format!("unknown table `{}` in database catalog", name.node));
+                    return;
+                }
+                let inserted = self
+                    .scopes
+                    .last_mut()
+                    .unwrap()
+                    .explicit_tables
+                    .insert(name.node.clone());
+                if !inserted {
+                    self.error(*span, format!("duplicate import of table `{}` in this scope", name.node));
+                }
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .values
+                    .insert(name.node.clone(), ValueEntry::Table(name.node.clone()));
+            }
+            ast::ImportDecl::SchemaWildcard { .. } => {
+                self.scopes.last_mut().unwrap().wildcard_schema = true;
+            }
+        }
+    }
+
+    fn check_rpc_serializable(&mut self, ty: &InfType, span: Span) {
+        let mut visiting = HashSet::new();
+        self.check_rpc_serializable_inner(ty, span, &mut visiting);
+    }
+
+    fn check_rpc_serializable_inner(
+        &mut self,
+        ty: &InfType,
+        span: Span,
+        visiting: &mut HashSet<String>,
+    ) {
+        let ty = self.tctx.resolve(ty);
+        match ty {
+            InfType::Error | InfType::Scalar(_) | InfType::Unit | InfType::TypeParam { .. } => {}
+            InfType::Maybe(t) | InfType::List(t) => {
+                self.check_rpc_serializable_inner(&t, span, visiting);
+            }
+            InfType::Tuple(ts) => {
+                for t in &ts {
+                    self.check_rpc_serializable_inner(t, span, visiting);
+                }
+            }
+            InfType::Struct { id, name, args } => {
+                for a in &args {
+                    self.check_rpc_serializable_inner(a, span, visiting);
+                }
+                if visiting.insert(format!("S:{name}")) {
+                    if let Some(def) = self.structs.get(&id).cloned() {
+                        for f in &def.fields {
+                            let ft = InfType::from_core(&f.ty).substitute_params(&args);
+                            self.check_rpc_serializable_inner(&ft, span, visiting);
+                        }
+                    }
+                }
+            }
+            InfType::Enum { id, name, args } => {
+                for a in &args {
+                    self.check_rpc_serializable_inner(a, span, visiting);
+                }
+                if visiting.insert(format!("E:{name}")) {
+                    if let Some(def) = self.enums.get(&id).cloned() {
+                        for v in &def.variants {
+                            match &v.kind {
+                                EnumVariantKind::Unit => {}
+                                EnumVariantKind::Tuple(ts) => {
+                                    for t in ts {
+                                        let ft = InfType::from_core(t).substitute_params(&args);
+                                        self.check_rpc_serializable_inner(&ft, span, visiting);
+                                    }
+                                }
+                                EnumVariantKind::Struct(fs) => {
+                                    for f in fs {
+                                        let ft = InfType::from_core(&f.ty).substitute_params(&args);
+                                        self.check_rpc_serializable_inner(&ft, span, visiting);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                self.error(
+                    span,
+                    format!(
+                        "query parameter type `{}` is not allowed (only scalars, `Maybe`, `List`, tuples, `struct`s, and `enum`s are permitted)",
+                        self.tctx.fmt(&other)
+                    ),
+                );
+            }
+        }
+    }
+
+    // ---- Type resolution ----
+
+    fn resolve_type_expr(&mut self, te: &ast::TypeExpr) -> InfType {
+        match &te.kind {
+            ast::TypeExprKind::Unit => InfType::Unit,
+            ast::TypeExprKind::Tuple(ts) => {
+                InfType::Tuple(ts.iter().map(|t| self.resolve_type_expr(t)).collect())
+            }
+            ast::TypeExprKind::Rel(inner) => {
+                let it = self.resolve_type_expr(inner);
+                InfType::rel(it)
+            }
+            ast::TypeExprKind::Fn { params, ret } => {
+                let ptys: Vec<InfType> = params.iter().map(|p| self.resolve_type_expr(p)).collect();
+                let rty = self.resolve_type_expr(ret);
+                InfType::Fn {
+                    param: Box::new(pack_param_types(&ptys)),
+                    ret: Box::new(rty),
+                }
+            }
+            ast::TypeExprKind::Callback { param, ret } => {
+                let pty = self.resolve_type_expr(param);
+                let rty = self.resolve_type_expr(ret);
+                InfType::Callback {
+                    param: Box::new(pty),
+                    ret: Box::new(rty),
+                }
+            }
+            ast::TypeExprKind::Typeof(expr) => {
+                // Static evaluation only; snapshot and discard any temporary locals/captures.
+                let (_, ty) = self.check_expr(expr, None);
+                let resolved = self.tctx.deep_resolve(&ty);
+                if self.tctx.to_core(&resolved).is_err() && !matches!(resolved, InfType::Error) {
+                    self.error(
+                        te.span,
+                        format!("cannot determine unambiguous type in `typeof(...)`: `{}`", self.tctx.fmt(&resolved)),
+                    );
+                    InfType::Error
+                } else {
+                    resolved
+                }
+            }
+            ast::TypeExprKind::Record(fields) => {
+                let mut map = BTreeMap::new();
+                for (name, fte) in fields {
+                    if map.contains_key(&name.node) {
+                        self.error(name.span, format!("duplicate field `{}` in record type", name.node));
+                    }
+                    let fty = self.resolve_type_expr(fte);
+                    self.check_column_type(&fty, fte.span);
+                    map.insert(name.node.clone(), fty);
+                }
+                InfType::Record(map)
+            }
+            ast::TypeExprKind::RecordUpdate { base, clauses } => {
+                let base_ty = self.resolve_type_expr(base);
+                let resolved = self.tctx.deep_resolve(&base_ty);
+                let base_fields = match resolved {
+                    InfType::Record(fs) => fs,
+                    InfType::Error => return InfType::Error,
+                    other => {
+                        self.error(
+                            base.span,
+                            format!("record type update requires a record type, found `{}`", self.tctx.fmt(&other)),
+                        );
+                        return InfType::Error;
+                    }
+                };
+                let mut assigns = Vec::new();
+                let mut removes = Vec::new();
+                let mut renames = Vec::new();
+                for c in clauses {
+                    match c {
+                        ast::RecordTypeClause::Assign { name, ty } => {
+                            let fty = self.resolve_type_expr(ty);
+                            self.check_column_type(&fty, ty.span);
+                            assigns.push((name.clone(), fty));
+                        }
+                        ast::RecordTypeClause::Remove(name) => removes.push(name.clone()),
+                        ast::RecordTypeClause::Rename { from, to } => {
+                            renames.push((from.clone(), to.clone()));
+                        }
+                    }
+                }
+                let updated = self.apply_record_update(&base_fields, &assigns, &removes, &renames);
+                InfType::Record(updated)
+            }
+            ast::TypeExprKind::Named { name, args } => {
+                if let Some(&idx) = self.current_type_params.get(&name.node) {
+                    if !args.is_empty() {
+                        self.error(name.span, format!("type parameter `{}` cannot take type arguments", name.node));
+                    }
+                    return InfType::TypeParam {
+                        index: idx,
+                        name: name.node.clone(),
+                    };
+                }
+                if name.node == "Maybe" {
+                    if args.len() != 1 {
+                        self.error(te.span, format!("`Maybe` expects 1 type argument, found {}", args.len()));
+                        return InfType::Error;
+                    }
+                    let inner = self.resolve_type_expr(&args[0]);
+                    return InfType::maybe(inner);
+                }
+                if name.node == "List" {
+                    if args.len() != 1 {
+                        self.error(te.span, format!("`List` expects 1 type argument, found {}", args.len()));
+                        return InfType::Error;
+                    }
+                    let inner = self.resolve_type_expr(&args[0]);
+                    return InfType::list(inner);
+                }
+                if let Some(entry) = self.type_ns.get(&name.node).cloned() {
+                    let resolved_args: Vec<InfType> =
+                        args.iter().map(|a| self.resolve_type_expr(a)).collect();
+                    match entry {
+                        TypeEntry::Struct(id) => {
+                            let expected = self
+                                .structs
+                                .get(&id)
+                                .map(|s| s.type_params.len())
+                                .unwrap_or(0);
+                            if resolved_args.len() != expected && self.structs.contains_key(&id) {
+                                self.error(
+                                    te.span,
+                                    format!(
+                                        "struct `{}` expects {expected} type argument(s), found {}",
+                                        name.node,
+                                        resolved_args.len()
+                                    ),
+                                );
+                            }
+                            return InfType::Struct {
+                                id,
+                                name: name.node.clone(),
+                                args: resolved_args,
+                            };
+                        }
+                        TypeEntry::Enum(id) => {
+                            let expected = self
+                                .enums
+                                .get(&id)
+                                .map(|e| e.type_params.len())
+                                .unwrap_or(0);
+                            if resolved_args.len() != expected && self.enums.contains_key(&id) {
+                                self.error(
+                                    te.span,
+                                    format!(
+                                        "enum `{}` expects {expected} type argument(s), found {}",
+                                        name.node,
+                                        resolved_args.len()
+                                    ),
+                                );
+                            }
+                            return InfType::Enum {
+                                id,
+                                name: name.node.clone(),
+                                args: resolved_args,
+                            };
+                        }
+                        TypeEntry::Alias(idx) => {
+                            let ta = self.type_aliases[idx].clone();
+                            if resolved_args.len() != ta.type_params.len() {
+                                self.error(
+                                    te.span,
+                                    format!(
+                                        "type alias `{}` expects {} type argument(s), found {}",
+                                        name.node,
+                                        ta.type_params.len(),
+                                        resolved_args.len()
+                                    ),
+                                );
+                                return InfType::Error;
+                            }
+                            if !self.resolving_aliases.insert(ta.name.node.clone()) {
+                                self.error(te.span, format!("cyclic type alias `{}`", ta.name.node));
+                                return InfType::Error;
+                            }
+                            let saved_tp = std::mem::take(&mut self.current_type_params);
+                            for (i, p) in ta.type_params.iter().enumerate() {
+                                self.current_type_params.insert(p.node.clone(), i as u32);
+                            }
+                            let body_ty = self.resolve_type_expr(&ta.ty);
+                            self.current_type_params = saved_tp;
+                            self.resolving_aliases.remove(&ta.name.node);
+                            return body_ty.substitute_params(&resolved_args);
+                        }
+                    }
+                }
+                if self.dialect.is_scalar(&name.node) {
+                    if !args.is_empty() {
+                        self.error(te.span, format!("scalar type `{}` cannot take type arguments", name.node));
+                    }
+                    return InfType::scalar(&name.node);
+                }
+                self.error(name.span, format!("unknown type `{}`", name.node));
+                InfType::Error
+            }
+        }
+    }
+
+    fn check_column_type(&mut self, ty: &InfType, span: Span) {
+        let r = self.tctx.resolve(ty);
+        let inner = match &r {
+            InfType::Maybe(i) => self.tctx.resolve(i),
+            other => other.clone(),
+        };
+        if !matches!(inner, InfType::Scalar(_) | InfType::Error | InfType::Var(_)) {
+            self.error(
+                span,
+                format!(
+                    "record field must have a scalar or `Maybe<scalar>` column type, found `{}`",
+                    self.tctx.fmt(&r)
+                ),
+            );
+        }
+    }
+
+    fn apply_record_update(
+        &mut self,
+        base: &BTreeMap<String, InfType>,
+        assigns: &[(Ident, InfType)],
+        removes: &[Ident],
+        renames: &[(Ident, Ident)],
+    ) -> BTreeMap<String, InfType> {
+        let mut removed_set = HashSet::new();
+        let mut renamed_from = HashSet::new();
+        let mut rename_targets: HashMap<String, &Ident> = HashMap::new();
+        let mut assign_targets: HashMap<String, &Ident> = HashMap::new();
+
+        for r in removes {
+            if !base.contains_key(&r.node) {
+                self.error(r.span, format!("cannot remove unknown field `{}`", r.node));
+            }
+            if !removed_set.insert(r.node.clone()) {
+                self.error(r.span, format!("duplicate removal of field `{}`", r.node));
+            }
+        }
+        for (from, to) in renames {
+            if !base.contains_key(&from.node) {
+                self.error(from.span, format!("cannot rename unknown field `{}`", from.node));
+            }
+            if removed_set.contains(&from.node) {
+                self.error(from.span, format!("field `{}` cannot be both removed and renamed", from.node));
+            }
+            if !renamed_from.insert(from.node.clone()) {
+                self.error(from.span, format!("duplicate rename of field `{}`", from.node));
+            }
+            if rename_targets.insert(to.node.clone(), to).is_some() {
+                self.error(to.span, format!("duplicate target field `{}` in record update", to.node));
+            }
+        }
+        for (name, _) in assigns {
+            if rename_targets.contains_key(&name.node)
+                || assign_targets.insert(name.node.clone(), name).is_some()
+            {
+                self.error(name.span, format!("duplicate target field `{}` in record update", name.node));
+            }
+        }
+        for (from, to) in renames {
+            if base.contains_key(&to.node)
+                && to.node != from.node
+                && !removed_set.contains(&to.node)
+                && !renamed_from.contains(&to.node)
+            {
+                self.error(
+                    to.span,
+                    format!(
+                        "renaming `{}` to `{}` would overwrite existing field `{}`; remove or rename `{}` explicitly",
+                        from.node, to.node, to.node, to.node
+                    ),
+                );
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for (k, v) in base {
+            if !removed_set.contains(k)
+                && !renamed_from.contains(k)
+                && !assign_targets.contains_key(k)
+            {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        for (from, to) in renames {
+            if let Some(v) = base.get(&from.node) {
+                out.insert(to.node.clone(), v.clone());
+            }
+        }
+        for (name, ty) in assigns {
+            out.insert(name.node.clone(), ty.clone());
+        }
+        out
+    }
+
+    // ---- Fn & Query checking ----
+
+    fn check_fn(&mut self, fd: &ast::FnDecl, sig: &FnSigInfo) -> (ScriptFn, InfType) {
+        self.current_type_params.clear();
+        for (i, name) in sig.type_params.iter().enumerate() {
+            self.current_type_params.insert(name.clone(), i as u32);
+        }
+        self.current_locals.clear();
+        self.current_local_types.clear();
+        self.current_ret_ty = Some(sig.ret_ty.clone());
+        self.loop_depth = 0;
+        self.push_scope(true);
+
+        let param_ir = self.bind_fn_params(&fd.params, &sig.param_ty, fd.span);
+        let (body_ir, body_ty) = self.check_block(&fd.body, Some(&sig.ret_ty));
+        if let Err(msg) = self.tctx.coerce(&body_ty, &sig.ret_ty) {
+            self.error(fd.body.span, msg);
+        }
+
+        self.pop_scope();
+        self.current_type_params.clear();
+        self.current_ret_ty = None;
+
+        let locals = std::mem::take(&mut self.current_locals);
+        let param_type = self.encode_type(&sig.param_ty, fd.span);
+        let return_type = self.encode_type(&sig.ret_ty, fd.span);
+        (
+            ScriptFn {
+                id: sig.id,
+                name: fd.name.node.clone(),
+                doc: fd.doc.clone(),
+                type_params: sig.type_params.clone(),
+                param: param_ir,
+                param_type,
+                return_type,
+                body: body_ir,
+                locals,
+            },
+            sig.ret_ty.clone(),
+        )
+    }
+
+    fn check_query(&mut self, qd: &ast::QueryDecl, sig: &QuerySigInfo) -> (ScriptQuery, InfType) {
+        self.current_type_params.clear();
+        for (i, name) in sig.type_params.iter().enumerate() {
+            self.current_type_params.insert(name.clone(), i as u32);
+        }
+        self.current_locals.clear();
+        self.current_local_types.clear();
+        self.current_ret_ty = Some(sig.ret_ty.clone());
+        self.loop_depth = 0;
+        self.push_scope(true);
+
+        let param_ir = self.bind_fn_params(&qd.params, &sig.param_ty, qd.span);
+        let (body_ir, body_ty) = self.check_block(&qd.body, Some(&sig.ret_ty));
+        if let Err(msg) = self.tctx.coerce(&body_ty, &sig.ret_ty) {
+            self.error(qd.body.span, msg);
+        }
+
+        self.pop_scope();
+        self.current_type_params.clear();
+        self.current_ret_ty = None;
+
+        let locals = std::mem::take(&mut self.current_locals);
+        let param_type = self.encode_type(&sig.param_ty, qd.span);
+        let return_type = self.encode_type(&sig.ret_ty, qd.span);
+        let named_params = sig
+            .named_params
+            .iter()
+            .map(|(n, t)| (n.clone(), self.encode_type(t, qd.span)))
+            .collect();
+        (
+            ScriptQuery {
+                id: sig.id,
+                name: qd.name.node.clone(),
+                doc: qd.doc.clone(),
+                type_params: sig.type_params.clone(),
+                named_params,
+                param: param_ir,
+                param_type,
+                return_type,
+                body: body_ir,
+                locals,
+            },
+            sig.ret_ty.clone(),
+        )
+    }
+
+    fn bind_fn_params(&mut self, params: &[ast::Param], packed_ty: &InfType, _span: Span) -> PatternIr {
+        let mut seen = HashMap::new();
+        match params.len() {
+            0 => PatternIr::Wildcard,
+            1 => {
+                let p = &params[0];
+                let ir = self.check_pattern(&p.pattern, packed_ty, false, &mut seen, None);
+                self.insert_bindings(seen, false);
+                ir
+            }
+            _ => {
+                let elem_tys = match self.tctx.resolve(packed_ty) {
+                    InfType::Tuple(ts) => ts,
+                    _ => vec![InfType::Error; params.len()],
+                };
+                let mut pats = Vec::new();
+                for (p, ety) in params.iter().zip(elem_tys.iter()) {
+                    pats.push(self.check_pattern(&p.pattern, ety, false, &mut seen, None));
+                }
+                self.insert_bindings(seen, false);
+                PatternIr::Tuple(pats)
+            }
+        }
+    }
+
+    fn insert_bindings(&mut self, bindings: HashMap<String, (LocalId, InfType)>, mutable: bool) {
+        let scope = self.scopes.last_mut().unwrap();
+        for (name, (id, ty)) in bindings {
+            scope.values.insert(name, ValueEntry::Local { id, ty, mutable });
+        }
+    }
+
+    // ---- Scope lookup ----
+
+    fn lookup_value(&self, name: &str) -> Option<(usize, ValueEntry)> {
+        for (i, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(entry) = scope.values.get(name) {
+                return Some((i, entry.clone()));
+            }
+        }
+        None
+    }
+
+    fn has_wildcard_schema(&self) -> bool {
+        self.scopes.iter().any(|s| s.wildcard_schema)
+    }
+
+    fn note_lambda_capture(&mut self, scope_idx: usize, local: LocalId) {
+        if self.fn_captures.is_empty() {
+            return;
+        }
+        // Check if `scope_idx` is strictly outside the innermost lambda boundary.
+        let mut boundary_idx = None;
+        for (i, s) in self.scopes.iter().enumerate().rev() {
+            if s.is_fn_boundary {
+                boundary_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(b) = boundary_idx {
+            if scope_idx < b {
+                if let Some(caps) = self.fn_captures.last_mut() {
+                    if !caps.contains(&local) {
+                        caps.push(local);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Blocks & Statements ----
+
+    fn check_block(&mut self, block: &ast::Block, expected: Option<&InfType>) -> (BlockIr, InfType) {
+        self.push_scope(false);
+        let mut stmts = Vec::new();
+        for stmt in &block.stmts {
+            if let Some(s) = self.check_stmt(stmt) {
+                stmts.push(s);
+            }
+        }
+        let (tail, ty) = if let Some(t) = &block.tail {
+            let (tir, tty) = self.check_expr(t, expected);
+            (Some(Box::new(tir)), tty)
+        } else {
+            (None, InfType::Unit)
+        };
+        let block_ty = self.encode_type(&ty, block.span);
+        let ir = BlockIr {
+            stmts,
+            tail,
+            ty: block_ty,
+        };
+        let final_ty = if block_diverges(&ir) {
+            self.tctx.fresh_var()
+        } else {
+            ty
+        };
+        self.pop_scope();
+        (ir, final_ty)
+    }
+
+    fn check_stmt(&mut self, stmt: &ast::Stmt) -> Option<StmtIr> {
+        match stmt {
+            ast::Stmt::Empty(_) => None,
+            ast::Stmt::Import(imp) => {
+                self.apply_import(imp);
+                None
+            }
+            ast::Stmt::Let {
+                pattern,
+                ty,
+                value,
+                mutable,
+                ..
+            } => {
+                let ann = ty.as_ref().map(|t| self.resolve_type_expr(t));
+                let (val_ir, val_ty) = self.check_expr(value, ann.as_ref());
+                let bind_ty = if let Some(ann_ty) = ann {
+                    if let Err(msg) = self.tctx.coerce(&val_ty, &ann_ty) {
+                        self.error(value.span, msg);
+                    }
+                    ann_ty
+                } else {
+                    val_ty
+                };
+                let mut seen = HashMap::new();
+                let pat_ir = self.check_pattern(pattern, &bind_ty, *mutable, &mut seen, None);
+                self.insert_bindings(seen, *mutable);
+                Some(StmtIr::Let {
+                    pattern: pat_ir,
+                    value: val_ir,
+                })
+            }
+            ast::Stmt::LetElse {
+                pattern,
+                ty,
+                value,
+                else_block,
+                ..
+            } => {
+                let ann = ty.as_ref().map(|t| self.resolve_type_expr(t));
+                let (val_ir, val_ty) = self.check_expr(value, ann.as_ref());
+                let bind_ty = if let Some(ann_ty) = ann {
+                    if let Err(msg) = self.tctx.coerce(&val_ty, &ann_ty) {
+                        self.error(value.span, msg);
+                    }
+                    ann_ty
+                } else {
+                    val_ty
+                };
+                let resolved_val = self.tctx.resolve(&bind_ty);
+                let unwrap_maybe = matches!(resolved_val, InfType::Maybe(_))
+                    && !pattern_matches_top_level_unknown_or_wild(pattern);
+                let pat_target_ty = match (&resolved_val, unwrap_maybe) {
+                    (InfType::Maybe(inner), true) => (**inner).clone(),
+                    _ => resolved_val,
+                };
+                let (else_ir, _) = self.check_block(else_block, None);
+                if !block_diverges(&else_ir) {
+                    self.error(
+                        else_block.span,
+                        "`else` block of `let ... else` must diverge (end with `return`, `break`, `continue`, or an exhaustive empty-enum `match`)",
+                    );
+                }
+                let mut seen = HashMap::new();
+                let pat_ir = self.check_pattern(pattern, &pat_target_ty, false, &mut seen, None);
+                self.insert_bindings(seen, false);
+                Some(StmtIr::LetElse {
+                    pattern: pat_ir,
+                    value: val_ir,
+                    unwrap_maybe,
+                    else_block: else_ir,
+                })
+            }
+            ast::Stmt::Assign {
+                base,
+                fields,
+                value,
+                ..
+            } => {
+                let Some((_, entry)) = self.lookup_value(&base.node) else {
+                    self.error(base.span, format!("unknown variable `{}`", base.node));
+                    return None;
+                };
+                let (local_id, mut cur_ty, mutable) = match entry {
+                    ValueEntry::Local { id, ty, mutable } => (id, ty, mutable),
+                    ValueEntry::Table(_) => {
+                        self.error(base.span, format!("cannot assign to imported table `{}`", base.node));
+                        return None;
+                    }
+                };
+                if !mutable {
+                    self.error(
+                        base.span,
+                        format!("cannot assign to immutable binding `{}`; declare with `var`", base.node),
+                    );
+                }
+                let mut field_names = Vec::new();
+                for f in fields {
+                    cur_ty = self.resolve_struct_field(&cur_ty, f);
+                    field_names.push(f.node.clone());
+                }
+                let (val_ir, val_ty) = self.check_expr(value, Some(&cur_ty));
+                if let Err(msg) = self.tctx.coerce(&val_ty, &cur_ty) {
+                    self.error(value.span, msg);
+                }
+                Some(StmtIr::Assign {
+                    target: LValueIr {
+                        base: local_id,
+                        fields: field_names,
+                    },
+                    value: val_ir,
+                })
+            }
+            ast::Stmt::Return { value, span } => {
+                let expected = self.current_ret_ty.clone();
+                let val_ir = if let Some(v) = value {
+                    let (ir, ty) = self.check_expr(v, expected.as_ref());
+                    if let Some(exp) = &expected {
+                        if let Err(msg) = self.tctx.coerce(&ty, exp) {
+                            self.error(v.span, msg);
+                        }
+                    }
+                    Some(ir)
+                } else {
+                    if let Some(exp) = &expected {
+                        if let Err(msg) = self.tctx.coerce(&InfType::Unit, exp) {
+                            self.error(*span, msg);
+                        }
+                    }
+                    None
+                };
+                Some(StmtIr::Return(val_ir))
+            }
+            ast::Stmt::Break(span) => {
+                if self.loop_depth == 0 {
+                    self.error(*span, "`break` is only allowed inside a loop");
+                }
+                Some(StmtIr::Break)
+            }
+            ast::Stmt::Continue(span) => {
+                if self.loop_depth == 0 {
+                    self.error(*span, "`continue` is only allowed inside a loop");
+                }
+                Some(StmtIr::Continue)
+            }
+            ast::Stmt::Expr { expr, has_semi, .. } => {
+                let (ir, ty) = self.check_expr(expr, None);
+                if !*has_semi && !expr_diverges(&ir) {
+                    let r = self.tctx.resolve(&ty);
+                    if !matches!(r, InfType::Unit | InfType::Error | InfType::Var(_)) {
+                        self.error(
+                            expr.span,
+                            format!(
+                                "block expression used as statement must evaluate to `()`, found `{}` (add `;` to discard)",
+                                self.tctx.fmt(&r)
+                            ),
+                        );
+                    }
+                }
+                Some(StmtIr::Expr(ir))
+            }
+        }
+    }
+
+    // ---- Pattern checking ----
+
+    fn check_pattern(
+        &mut self,
+        pat: &Pattern,
+        ty: &InfType,
+        mutable: bool,
+        bindings: &mut HashMap<String, (LocalId, InfType)>,
+        reuse_ids: Option<&HashMap<String, (LocalId, InfType)>>,
+    ) -> PatternIr {
+        let resolved = self.tctx.resolve(ty);
+        match &pat.kind {
+            PatternKind::Wildcard => PatternIr::Wildcard,
+            PatternKind::Binding(ident) => {
+                let id = if let Some(prev) = reuse_ids.and_then(|m| m.get(&ident.node)) {
+                    prev.0
+                } else {
+                    self.alloc_local(ident.node.clone(), resolved.clone(), mutable, ident.span)
+                };
+                if bindings
+                    .insert(ident.node.clone(), (id, resolved.clone()))
+                    .is_some()
+                {
+                    self.error(ident.span, format!("duplicate binding `{}` in pattern", ident.node));
+                }
+                PatternIr::Binding(id)
+            }
+            PatternKind::Literal(lit) => {
+                match lit {
+                    Literal::Unknown => {
+                        let inner = self.tctx.fresh_var();
+                        if let Err(msg) = self.tctx.coerce(&InfType::maybe(inner), &resolved) {
+                            self.error(pat.span, msg);
+                        }
+                    }
+                    Literal::Unit => {
+                        if let Err(msg) = self.tctx.coerce(&InfType::Unit, &resolved) {
+                            self.error(pat.span, msg);
+                        }
+                    }
+                    Literal::Bool(_) => {
+                        if let Err(msg) = self.tctx.coerce(&InfType::bool(), &resolved) {
+                            self.error(pat.span, msg);
+                        }
+                    }
+                    Literal::Int(_) => {
+                        let it = InfType::Scalar(self.dialect.int_literal_type());
+                        if let Err(msg) = self.tctx.coerce(&it, &resolved) {
+                            self.error(pat.span, msg);
+                        }
+                    }
+                    Literal::Float(_) => {
+                        let ft = InfType::Scalar(self.dialect.float_literal_type());
+                        if let Err(msg) = self.tctx.coerce(&ft, &resolved) {
+                            self.error(pat.span, msg);
+                        }
+                    }
+                    Literal::String(_) => {
+                        let st = InfType::Scalar(self.dialect.string_literal_type());
+                        if let Err(msg) = self.tctx.coerce(&st, &resolved) {
+                            self.error(pat.span, msg);
+                        }
+                    }
+                }
+                PatternIr::Literal(lit.clone())
+            }
+            PatternKind::Or(alts) => {
+                let mut irs = Vec::new();
+                let mut first_map: Option<HashMap<String, (LocalId, InfType)>> = None;
+                for alt in alts {
+                    let mut alt_map = HashMap::new();
+                    let ir = self.check_pattern(alt, &resolved, mutable, &mut alt_map, first_map.as_ref());
+                    if let Some(ref fm) = first_map {
+                        let fk: HashSet<&String> = fm.keys().collect();
+                        let ak: HashSet<&String> = alt_map.keys().collect();
+                        if fk != ak {
+                            self.error(alt.span, "all alternatives in an `|` pattern must bind the same variables");
+                        } else {
+                            for (k, (_, ft)) in fm {
+                                if let Some((_, at)) = alt_map.get(k) {
+                                    if let Err(msg) = self.tctx.unify(ft, at) {
+                                        self.error(alt.span, format!("variable `{k}` has incompatible type in `|` pattern: {msg}"));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        first_map = Some(alt_map);
+                    }
+                    irs.push(ir);
+                }
+                if let Some(fm) = first_map {
+                    for (k, v) in fm {
+                        if bindings.insert(k.clone(), v).is_some() {
+                            self.error(pat.span, format!("duplicate binding `{k}` in pattern"));
+                        }
+                    }
+                }
+                PatternIr::Or(irs)
+            }
+            PatternKind::Tuple(elems) => {
+                let target = match &resolved {
+                    InfType::Maybe(inner) => self.tctx.resolve(inner),
+                    other => other.clone(),
+                };
+                let elem_tys = match target {
+                    InfType::Tuple(ts) if ts.len() == elems.len() => ts,
+                    InfType::Var(_) => {
+                        let ts: Vec<InfType> = elems.iter().map(|_| self.tctx.fresh_var()).collect();
+                        let _ = self.tctx.unify(&target, &InfType::Tuple(ts.clone()));
+                        ts
+                    }
+                    InfType::Error => vec![InfType::Error; elems.len()],
+                    other => {
+                        self.error(
+                            pat.span,
+                            format!(
+                                "expected {}-tuple for pattern, found `{}`",
+                                elems.len(),
+                                self.tctx.fmt(&other)
+                            ),
+                        );
+                        vec![InfType::Error; elems.len()]
+                    }
+                };
+                let mut irs = Vec::new();
+                for (e, ety) in elems.iter().zip(elem_tys.iter()) {
+                    irs.push(self.check_pattern(e, ety, mutable, bindings, reuse_ids));
+                }
+                PatternIr::Tuple(irs)
+            }
+            PatternKind::UnitVariant(path) => {
+                let Some(member) = &path.member else {
+                    self.error(path.span(), "expected qualified enum variant `Enum::Variant`");
+                    return PatternIr::Wildcard;
+                };
+                let Some((eid, def, args)) = self.resolve_enum_for_pattern(&path.base, &resolved, pat.span) else {
+                    return PatternIr::Wildcard;
+                };
+                let Some(var) = def.variants.iter().find(|v| v.name == member.node) else {
+                    self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
+                    return PatternIr::Wildcard;
+                };
+                let _ = args;
+                if !matches!(var.kind, EnumVariantKind::Unit) {
+                    self.error(pat.span, format!("variant `{}::{}` is not a unit variant", def.name, member.node));
+                }
+                PatternIr::EnumVariant {
+                    enum_id: eid,
+                    variant: member.node.clone(),
+                    kind: EnumVariantPatternIr::Unit,
+                }
+            }
+            PatternKind::TupleVariant { path, elems } => {
+                let Some(member) = &path.member else {
+                    self.error(path.span(), "tuple variant pattern must be qualified as `Enum::Variant(...)`");
+                    return PatternIr::Wildcard;
+                };
+                let Some((eid, def, args)) = self.resolve_enum_for_pattern(&path.base, &resolved, pat.span) else {
+                    return PatternIr::Wildcard;
+                };
+                let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
+                    self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
+                    return PatternIr::Wildcard;
+                };
+                let EnumVariantKind::Tuple(vtys) = var.kind else {
+                    self.error(pat.span, format!("variant `{}::{}` is not a tuple variant", def.name, member.node));
+                    return PatternIr::Wildcard;
+                };
+                if vtys.len() != elems.len() {
+                    self.error(
+                        pat.span,
+                        format!(
+                            "variant `{}::{}` has {} field(s), pattern has {}",
+                            def.name,
+                            member.node,
+                            vtys.len(),
+                            elems.len()
+                        ),
+                    );
+                }
+                let mut irs = Vec::new();
+                for (e, vt) in elems.iter().zip(vtys.iter()) {
+                    let it = InfType::from_core(vt).substitute_params(&args);
+                    irs.push(self.check_pattern(e, &it, mutable, bindings, reuse_ids));
+                }
+                PatternIr::EnumVariant {
+                    enum_id: eid,
+                    variant: member.node.clone(),
+                    kind: EnumVariantPatternIr::Tuple(irs),
+                }
+            }
+            PatternKind::StructOrVariant { path, fields, rest } => {
+                if let Some(member) = &path.member {
+                    let Some((eid, def, args)) = self.resolve_enum_for_pattern(&path.base, &resolved, pat.span) else {
+                        return PatternIr::Wildcard;
+                    };
+                    let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
+                        self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
+                        return PatternIr::Wildcard;
+                    };
+                    let EnumVariantKind::Struct(vfields) = var.kind else {
+                        self.error(pat.span, format!("variant `{}::{}` is not a struct variant", def.name, member.node));
+                        return PatternIr::Wildcard;
+                    };
+                    let firs = self.check_struct_pattern_fields(
+                        &format!("{}::{}", def.name, member.node),
+                        &vfields,
+                        &args,
+                        fields,
+                        *rest,
+                        mutable,
+                        bindings,
+                        reuse_ids,
+                        pat.span,
+                    );
+                    PatternIr::EnumVariant {
+                        enum_id: eid,
+                        variant: member.node.clone(),
+                        kind: EnumVariantPatternIr::Struct(firs),
+                    }
+                } else {
+                    let Some(TypeEntry::Struct(sid)) = self.type_ns.get(&path.base.node).copied() else {
+                        self.error(path.base.span, format!("unknown struct `{}`", path.base.node));
+                        return PatternIr::Wildcard;
+                    };
+                    let def = self.structs[&sid].clone();
+                    let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                    let sty = InfType::Struct {
+                        id: sid,
+                        name: def.name.clone(),
+                        args: args.clone(),
+                    };
+                    let target = match &resolved {
+                        InfType::Maybe(inner) => self.tctx.resolve(inner),
+                        other => other.clone(),
+                    };
+                    if let Err(msg) = self.tctx.unify(&sty, &target) {
+                        self.error(pat.span, msg);
+                    }
+                    let firs = self.check_struct_pattern_fields(
+                        &def.name,
+                        &def.fields,
+                        &args,
+                        fields,
+                        *rest,
+                        mutable,
+                        bindings,
+                        reuse_ids,
+                        pat.span,
+                    );
+                    PatternIr::Struct {
+                        struct_id: sid,
+                        fields: firs,
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_enum_for_pattern(
+        &mut self,
+        enum_name: &Ident,
+        scrutinee_ty: &InfType,
+        span: Span,
+    ) -> Option<(EnumId, EnumDef, Vec<InfType>)> {
+        let Some(TypeEntry::Enum(eid)) = self.type_ns.get(&enum_name.node).copied() else {
+            self.error(enum_name.span, format!("unknown enum `{}`", enum_name.node));
+            return None;
+        };
+        let def = self.enums[&eid].clone();
+        let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+        let ety = InfType::Enum {
+            id: eid,
+            name: def.name.clone(),
+            args: args.clone(),
+        };
+        let target = match scrutinee_ty {
+            InfType::Maybe(inner) => self.tctx.resolve(inner),
+            other => other.clone(),
+        };
+        if let Err(msg) = self.tctx.unify(&ety, &target) {
+            self.error(span, msg);
+        }
+        Some((eid, def, args))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_struct_pattern_fields(
+        &mut self,
+        owner: &str,
+        def_fields: &[StructFieldDef],
+        args: &[InfType],
+        fields: &[ast::StructPatternField],
+        rest: bool,
+        mutable: bool,
+        bindings: &mut HashMap<String, (LocalId, InfType)>,
+        reuse_ids: Option<&HashMap<String, (LocalId, InfType)>>,
+        span: Span,
+    ) -> Vec<(String, PatternIr)> {
+        let mut seen = HashSet::new();
+        let mut irs = Vec::new();
+        for f in fields {
+            if !seen.insert(f.name.node.clone()) {
+                self.error(f.name.span, format!("duplicate field `{}` in `{owner}` pattern", f.name.node));
+                continue;
+            }
+            let Some(sf) = def_fields.iter().find(|sf| sf.name == f.name.node) else {
+                self.error(f.name.span, format!("unknown field `{}` on `{owner}`", f.name.node));
+                continue;
+            };
+            let fty = InfType::from_core(&sf.ty).substitute_params(args);
+            let sub_ir = if let Some(sub) = &f.pattern {
+                self.check_pattern(sub, &fty, mutable, bindings, reuse_ids)
+            } else {
+                let synth = Pattern {
+                    kind: PatternKind::Binding(f.name.clone()),
+                    span: f.name.span,
+                };
+                self.check_pattern(&synth, &fty, mutable, bindings, reuse_ids)
+            };
+            irs.push((f.name.node.clone(), sub_ir));
+        }
+        if !rest {
+            for sf in def_fields {
+                if !seen.contains(&sf.name) {
+                    self.error(
+                        span,
+                        format!("pattern for `{owner}` misses field `{}` (use `..` to ignore remaining fields)", sf.name),
+                    );
+                }
+            }
+        }
+        irs
+    }
+
+    // ---- Script Expressions ----
+
+    fn make_expr(&mut self, kind: ExprIrKind, ty: InfType, span: Span) -> (ExprIr, InfType) {
+        let encoded = self.encode_type(&ty, span);
+        (ExprIr { kind, ty: encoded }, ty)
+    }
+
+    fn resolve_struct_field(&mut self, ty: &InfType, field: &Ident) -> InfType {
+        let r = self.tctx.resolve(ty);
+        match r {
+            InfType::Struct { id, args, name } => {
+                if let Some(def) = self.structs.get(&id).cloned() {
+                    if let Some(sf) = def.fields.iter().find(|f| f.name == field.node) {
+                        return InfType::from_core(&sf.ty).substitute_params(&args);
+                    }
+                }
+                self.error(field.span, format!("unknown field `{}` on struct `{name}`", field.node));
+                InfType::Error
+            }
+            InfType::Error => InfType::Error,
+            other => {
+                self.error(
+                    field.span,
+                    format!("field access `.{}` requires a struct, found `{}`", field.node, self.tctx.fmt(&other)),
+                );
+                InfType::Error
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &ast::Expr, expected: Option<&InfType>) -> (ExprIr, InfType) {
+        let span = expr.span;
+        match &expr.kind {
+            ast::ExprKind::Literal(lit) => {
+                let ty = match lit {
+                    Literal::Unit => InfType::Unit,
+                    Literal::Bool(_) => InfType::bool(),
+                    Literal::Int(_) => InfType::Scalar(self.dialect.int_literal_type()),
+                    Literal::Float(_) => InfType::Scalar(self.dialect.float_literal_type()),
+                    Literal::String(_) => InfType::Scalar(self.dialect.string_literal_type()),
+                    Literal::Unknown => {
+                        let inner = self.tctx.fresh_var();
+                        InfType::maybe(inner)
+                    }
+                };
+                self.make_expr(ExprIrKind::Literal(lit.clone()), ty, span)
+            }
+            ast::ExprKind::Path(path) => {
+                if let Some(member) = &path.member {
+                    let Some(TypeEntry::Enum(eid)) = self.type_ns.get(&path.base.node).copied() else {
+                        self.error(path.base.span, format!("unknown enum `{}`", path.base.node));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let def = self.enums[&eid].clone();
+                    let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
+                        self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                    let ety = InfType::Enum {
+                        id: eid,
+                        name: def.name.clone(),
+                        args: args.clone(),
+                    };
+                    match var.kind {
+                        EnumVariantKind::Unit => self.make_expr(
+                            ExprIrKind::EnumVariant {
+                                enum_id: eid,
+                                variant: member.node.clone(),
+                                fields: EnumVariantInitIr::Unit,
+                            },
+                            ety,
+                            span,
+                        ),
+                        EnumVariantKind::Tuple(vtys) => {
+                            let ptys: Vec<InfType> = vtys
+                                .iter()
+                                .map(|t| InfType::from_core(t).substitute_params(&args))
+                                .collect();
+                            let fty = InfType::Fn {
+                                param: Box::new(pack_param_types(&ptys)),
+                                ret: Box::new(ety),
+                            };
+                            self.make_expr(
+                                ExprIrKind::EnumTupleCtor {
+                                    enum_id: eid,
+                                    variant: member.node.clone(),
+                                },
+                                fty,
+                                span,
+                            )
+                        }
+                        EnumVariantKind::Struct(_) => {
+                            self.error(span, format!("struct variant `{}::{}` must be constructed with `{{ ... }}`", def.name, member.node));
+                            self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
+                        }
+                    }
+                } else {
+                    let name = &path.base.node;
+                    if let Some((sidx, entry)) = self.lookup_value(name) {
+                        match entry {
+                            ValueEntry::Local { id, ty, .. } => {
+                                self.note_lambda_capture(sidx, id);
+                                return self.make_expr(ExprIrKind::Local(id), ty, span);
+                            }
+                            ValueEntry::Table(tname) => {
+                                let row = self.catalog.get(&tname).unwrap().record_type();
+                                let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
+                                return self.make_expr(ExprIrKind::Table(tname), ty, span);
+                            }
+                        }
+                    }
+                    if let Some(sig) = self.fns.get(name).cloned() {
+                        let args: Vec<InfType> = sig.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                        let ty = InfType::Fn {
+                            param: Box::new(sig.param_ty.substitute_params(&args)),
+                            ret: Box::new(sig.ret_ty.substitute_params(&args)),
+                        };
+                        return self.make_expr(ExprIrKind::FnRef(sig.id), ty, span);
+                    }
+                    if let Some((builtin, ty)) = self.lookup_builtin(name) {
+                        return self.make_expr(ExprIrKind::Builtin(builtin), ty, span);
+                    }
+                    if self.has_wildcard_schema() {
+                        if let Some(ts) = self.catalog.get(name) {
+                            let row = ts.record_type();
+                            let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
+                            return self.make_expr(ExprIrKind::Table(name.clone()), ty, span);
+                        }
+                    }
+                    self.error(path.base.span, format!("unknown identifier `{name}`"));
+                    self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
+                }
+            }
+            ast::ExprKind::StructLit { path, fields } => {
+                if let Some(member) = &path.member {
+                    let Some(TypeEntry::Enum(eid)) = self.type_ns.get(&path.base.node).copied() else {
+                        self.error(path.base.span, format!("unknown enum `{}`", path.base.node));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let def = self.enums[&eid].clone();
+                    let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
+                        self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let EnumVariantKind::Struct(vfields) = var.kind else {
+                        self.error(span, format!("variant `{}::{}` is not a struct variant", def.name, member.node));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                    let inits = self.check_struct_lit_fields(
+                        &format!("{}::{}", def.name, member.node),
+                        &vfields,
+                        &args,
+                        fields,
+                        span,
+                    );
+                    let ety = InfType::Enum {
+                        id: eid,
+                        name: def.name.clone(),
+                        args,
+                    };
+                    self.make_expr(
+                        ExprIrKind::EnumVariant {
+                            enum_id: eid,
+                            variant: member.node.clone(),
+                            fields: EnumVariantInitIr::Struct(inits),
+                        },
+                        ety,
+                        span,
+                    )
+                } else {
+                    let Some(TypeEntry::Struct(sid)) = self.type_ns.get(&path.base.node).copied() else {
+                        self.error(path.base.span, format!("unknown struct `{}`", path.base.node));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let def = self.structs[&sid].clone();
+                    let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                    let inits = self.check_struct_lit_fields(&def.name, &def.fields, &args, fields, span);
+                    let sty = InfType::Struct {
+                        id: sid,
+                        name: def.name.clone(),
+                        args,
+                    };
+                    self.make_expr(
+                        ExprIrKind::StructLit {
+                            struct_id: sid,
+                            fields: inits,
+                        },
+                        sty,
+                        span,
+                    )
+                }
+            }
+            ast::ExprKind::ListLit(items) => {
+                let exp_elem = expected.and_then(|e| match self.tctx.resolve(e) {
+                    InfType::List(i) => Some((*i).clone()),
+                    InfType::Maybe(m) => match self.tctx.resolve(&m) {
+                        InfType::List(i) => Some((*i).clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let mut elem_ty = exp_elem.clone().unwrap_or_else(|| self.tctx.fresh_var());
+                let mut irs = Vec::new();
+                for it in items {
+                    let (ir, ity) = self.check_expr(it, exp_elem.as_ref());
+                    match self.tctx.unify_branches(&elem_ty, &ity) {
+                        Ok(t) => elem_ty = t,
+                        Err(msg) => self.error(it.span, msg),
+                    }
+                    irs.push(ir);
+                }
+                self.make_expr(ExprIrKind::ListLit(irs), InfType::list(elem_ty), span)
+            }
+            ast::ExprKind::TupleLit(items) => {
+                let mut irs = Vec::new();
+                let mut tys = Vec::new();
+                for it in items {
+                    let (ir, ity) = self.check_expr(it, None);
+                    irs.push(ir);
+                    tys.push(ity);
+                }
+                self.make_expr(ExprIrKind::TupleLit(irs), InfType::Tuple(tys), span)
+            }
+            ast::ExprKind::Ascribe { expr: inner, ty } => {
+                let target = self.resolve_type_expr(ty);
+                let (ir, ity) = self.check_expr(inner, Some(&target));
+                if let Err(msg) = self.tctx.coerce(&ity, &target) {
+                    self.error(span, msg);
+                }
+                self.make_expr(ir.kind, target, span)
+            }
+            ast::ExprKind::FieldAccess { base, field } => {
+                let (bir, bty) = self.check_expr(base, None);
+                let fty = self.resolve_struct_field(&bty, field);
+                self.make_expr(
+                    ExprIrKind::FieldAccess {
+                        base: Box::new(bir),
+                        field: field.node.clone(),
+                    },
+                    fty,
+                    span,
+                )
+            }
+            ast::ExprKind::TupleAccess {
+                base,
+                index,
+                index_span,
+            } => {
+                let (bir, bty) = self.check_expr(base, None);
+                let r = self.tctx.resolve(&bty);
+                let ety = match r {
+                    InfType::Tuple(ts) if *index < ts.len() => ts[*index].clone(),
+                    InfType::Tuple(ts) => {
+                        self.error(*index_span, format!("tuple index {index} out of bounds for tuple of length {}", ts.len()));
+                        InfType::Error
+                    }
+                    InfType::Error => InfType::Error,
+                    other => {
+                        self.error(*index_span, format!("tuple indexing requires a tuple, found `{}`", self.tctx.fmt(&other)));
+                        InfType::Error
+                    }
+                };
+                self.make_expr(
+                    ExprIrKind::TupleAccess {
+                        base: Box::new(bir),
+                        index: *index,
+                    },
+                    ety,
+                    span,
+                )
+            }
+            ast::ExprKind::Unary { op, expr: inner } => {
+                let (iir, ity) = self.check_expr(inner, None);
+                let rty = self.check_unop(*op, &ity, span);
+                self.make_expr(
+                    ExprIrKind::Unary {
+                        op: *op,
+                        expr: Box::new(iir),
+                    },
+                    rty,
+                    span,
+                )
+            }
+            ast::ExprKind::Binary { op, left, right } => {
+                let (lir, lty) = self.check_expr(left, None);
+                let (rir, rty) = self.check_expr(right, None);
+                let out_ty = self.check_binop(*op, &lty, &rty, span);
+                self.make_expr(
+                    ExprIrKind::Binary {
+                        op: *op,
+                        left: Box::new(lir),
+                        right: Box::new(rir),
+                    },
+                    out_ty,
+                    span,
+                )
+            }
+            ast::ExprKind::Call { callee, args } => {
+                let (cir, cty) = self.check_expr(callee, None);
+                let resolved_c = self.tctx.resolve(&cty);
+                let (param_ty, ret_ty) = match resolved_c {
+                    InfType::Fn { param, ret } => (*param, *ret),
+                    InfType::Error => (InfType::Error, InfType::Error),
+                    InfType::Var(_) => {
+                        let p = self.tctx.fresh_var();
+                        let r = self.tctx.fresh_var();
+                        let _ = self.tctx.unify(
+                            &resolved_c,
+                            &InfType::Fn {
+                                param: Box::new(p.clone()),
+                                ret: Box::new(r.clone()),
+                            },
+                        );
+                        (p, r)
+                    }
+                    other => {
+                        self.error(callee.span, format!("cannot call value of type `{}`", self.tctx.fmt(&other)));
+                        (InfType::Error, InfType::Error)
+                    }
+                };
+                let (arg_ir, arg_ty) = self.check_call_args(args, &param_ty, span);
+                if let Err(msg) = self.tctx.coerce(&arg_ty, &param_ty) {
+                    self.error(span, msg);
+                }
+                self.make_expr(
+                    ExprIrKind::Call {
+                        callee: Box::new(cir),
+                        arg: Box::new(arg_ir),
+                    },
+                    ret_ty,
+                    span,
+                )
+            }
+            ast::ExprKind::ScriptLambda {
+                params,
+                ret_type,
+                body,
+            } => {
+                let (exp_param, exp_ret) = match expected.map(|e| self.tctx.resolve(e)) {
+                    Some(InfType::Fn { param, ret }) => (Some(*param), Some(*ret)),
+                    _ => (None, None),
+                };
+                let mut ptys = Vec::new();
+                let exp_elems = exp_param.as_ref().map(|p| unpack_param_types(&self.tctx.resolve(p), params.len()));
+                for (i, p) in params.iter().enumerate() {
+                    let t = if let Some(ann) = &p.ty {
+                        self.resolve_type_expr(ann)
+                    } else if let Some(Some(et)) = exp_elems.as_ref().map(|v| v.get(i).cloned()) {
+                        et
+                    } else {
+                        self.tctx.fresh_var()
+                    };
+                    ptys.push(t);
+                }
+                let packed_param = pack_param_types(&ptys);
+                let ret_ty = if let Some(rt) = ret_type {
+                    self.resolve_type_expr(rt)
+                } else {
+                    exp_ret.unwrap_or_else(|| self.tctx.fresh_var())
+                };
+
+                let saved_ret = self.current_ret_ty.replace(ret_ty.clone());
+                let saved_loop = self.loop_depth;
+                self.loop_depth = 0;
+                self.fn_captures.push(Vec::new());
+                self.push_scope(true);
+
+                let mut seen = HashMap::new();
+                let param_ir = match params.len() {
+                    0 => PatternIr::Wildcard,
+                    1 => self.check_pattern(&params[0].pattern, &ptys[0], false, &mut seen, None),
+                    _ => {
+                        let ps = params
+                            .iter()
+                            .zip(ptys.iter())
+                            .map(|(p, t)| self.check_pattern(&p.pattern, t, false, &mut seen, None))
+                            .collect();
+                        PatternIr::Tuple(ps)
+                    }
+                };
+                self.insert_bindings(seen, false);
+
+                let (body_ir, body_ty) = self.check_expr(body, Some(&ret_ty));
+                if let Err(msg) = self.tctx.coerce(&body_ty, &ret_ty) {
+                    self.error(body.span, msg);
+                }
+
+                self.pop_scope();
+                let captures = self.fn_captures.pop().unwrap_or_default();
+                self.current_ret_ty = saved_ret;
+                self.loop_depth = saved_loop;
+
+                let enc_param = self.encode_type(&packed_param, span);
+                let fty = InfType::Fn {
+                    param: Box::new(packed_param),
+                    ret: Box::new(ret_ty),
+                };
+                self.make_expr(
+                    ExprIrKind::Lambda {
+                        param: param_ir,
+                        param_type: enc_param,
+                        body: Box::new(body_ir),
+                        captures,
+                    },
+                    fty,
+                    span,
+                )
+            }
+            ast::ExprKind::QueryCallback(cb) => {
+                let (exp_param, exp_ret) = match expected.map(|e| self.tctx.resolve(e)) {
+                    Some(InfType::Callback { param, ret }) => (Some(*param), Some(*ret)),
+                    _ => (None, None),
+                };
+                let (cb_ir, cb_ty) = self.check_query_callback(cb, exp_param, exp_ret, None);
+                self.make_expr(ExprIrKind::QueryCallback(cb_ir), cb_ty, span)
+            }
+            ast::ExprKind::Block(block) => {
+                let (bir, bty) = self.check_block(block, expected);
+                self.make_expr(ExprIrKind::Block(bir), bty, span)
+            }
+            ast::ExprKind::If {
+                cond,
+                then_block,
+                else_expr,
+            } => {
+                let (cir, cty) = self.check_expr(cond, Some(&InfType::bool()));
+                let cr = self.tctx.resolve(&cty);
+                if !matches!(cr, InfType::Scalar(ref s) if s.as_str() == "bool")
+                    && !matches!(cr, InfType::Error)
+                {
+                    if let Err(_) = self.tctx.unify(&cr, &InfType::bool()) {
+                        self.error(
+                            cond.span,
+                            format!(
+                                "`if` condition in script mode must have plain type `bool`, found `{}`",
+                                self.tctx.fmt(&cr)
+                            ),
+                        );
+                    }
+                }
+                let (tir, tty) = self.check_block(then_block, expected);
+                let (eir, out_ty) = if let Some(el) = else_expr {
+                    let (eir, ety) = self.check_expr(el, expected);
+                    let unified = match self.tctx.unify_branches(&tty, &ety) {
+                        Ok(t) => t,
+                        Err(msg) => {
+                            self.error(span, msg);
+                            InfType::Error
+                        }
+                    };
+                    (Some(Box::new(eir)), unified)
+                } else {
+                    if !block_diverges(&tir) {
+                        if let Err(msg) = self.tctx.coerce(&tty, &InfType::Unit) {
+                            self.error(then_block.span, format!("`if` without `else` must evaluate to `()`: {msg}"));
+                        }
+                    }
+                    (None, InfType::Unit)
+                };
+                self.make_expr(
+                    ExprIrKind::If {
+                        cond: Box::new(cir),
+                        then_block: tir,
+                        else_expr: eir,
+                    },
+                    out_ty,
+                    span,
+                )
+            }
+            ast::ExprKind::IfLet {
+                pattern,
+                value,
+                then_block,
+                else_expr,
+            } => {
+                let (vir, vty) = self.check_expr(value, None);
+                let rv = self.tctx.resolve(&vty);
+                let unwrap_maybe = matches!(rv, InfType::Maybe(_))
+                    && !pattern_matches_top_level_unknown_or_wild(pattern);
+                let target_ty = match (&rv, unwrap_maybe) {
+                    (InfType::Maybe(inner), true) => (**inner).clone(),
+                    _ => rv,
+                };
+                self.push_scope(false);
+                let mut seen = HashMap::new();
+                let pat_ir = self.check_pattern(pattern, &target_ty, false, &mut seen, None);
+                self.insert_bindings(seen, false);
+                let (tir, tty) = self.check_block(then_block, expected);
+                self.pop_scope();
+
+                let (eir, out_ty) = if let Some(el) = else_expr {
+                    let (eir, ety) = self.check_expr(el, expected);
+                    let unified = match self.tctx.unify_branches(&tty, &ety) {
+                        Ok(t) => t,
+                        Err(msg) => {
+                            self.error(span, msg);
+                            InfType::Error
+                        }
+                    };
+                    (Some(Box::new(eir)), unified)
+                } else {
+                    if !block_diverges(&tir) {
+                        if let Err(msg) = self.tctx.coerce(&tty, &InfType::Unit) {
+                            self.error(then_block.span, format!("`if let` without `else` must evaluate to `()`: {msg}"));
+                        }
+                    }
+                    (None, InfType::Unit)
+                };
+                self.make_expr(
+                    ExprIrKind::IfLet {
+                        pattern: pat_ir,
+                        value: Box::new(vir),
+                        unwrap_maybe,
+                        then_block: tir,
+                        else_expr: eir,
+                    },
+                    out_ty,
+                    span,
+                )
+            }
+            ast::ExprKind::Match { scrutinee, arms } => {
+                let (sir, sty) = self.check_expr(scrutinee, None);
+                let resolved_s = self.tctx.resolve(&sty);
+                let mut arm_irs = Vec::new();
+                let mut out_ty = expected.cloned().unwrap_or_else(|| self.tctx.fresh_var());
+                let mut unknown_covered = false;
+                let mut unguarded_pats = Vec::new();
+
+                for arm in arms {
+                    self.push_scope(false);
+                    let mut seen = HashMap::new();
+                    // Narrow top-level IDENT to `T` when scrutinee is `Maybe<T>` and an earlier unguarded arm covered `unknown`.
+                    let pat_ty = match (&resolved_s, unknown_covered, &arm.pattern.kind) {
+                        (InfType::Maybe(inner), true, PatternKind::Binding(_)) => (**inner).clone(),
+                        _ => resolved_s.clone(),
+                    };
+                    let pat_ir = self.check_pattern(&arm.pattern, &pat_ty, false, &mut seen, None);
+                    self.insert_bindings(seen, false);
+
+                    let guard_ir = if let Some(g) = &arm.guard {
+                        let (gir, gty) = self.check_expr(g, Some(&InfType::bool()));
+                        let gr = self.tctx.resolve(&gty);
+                        if !matches!(gr, InfType::Scalar(ref s) if s.as_str() == "bool")
+                            && !matches!(gr, InfType::Error)
+                            && self.tctx.unify(&gr, &InfType::bool()).is_err()
+                        {
+                            self.error(
+                                g.span,
+                                format!(
+                                    "match guard must have plain type `bool`, found `{}`",
+                                    self.tctx.fmt(&gr)
+                                ),
+                            );
+                        }
+                        Some(gir)
+                    } else {
+                        None
+                    };
+
+                    let (bir, bty) = self.check_expr(&arm.body, expected);
+                    match self.tctx.unify_branches(&out_ty, &bty) {
+                        Ok(t) => out_ty = t,
+                        Err(msg) => self.error(arm.body.span, msg),
+                    }
+                    self.pop_scope();
+
+                    if arm.guard.is_none() {
+                        unguarded_pats.push(&arm.pattern);
+                        if pattern_covers_top_level_unknown(&arm.pattern) {
+                            unknown_covered = true;
+                        }
+                    }
+
+                    arm_irs.push(MatchArmIr {
+                        pattern: pat_ir,
+                        guard: guard_ir,
+                        body: bir,
+                    });
+                }
+
+                if !matches!(self.tctx.resolve(&sty), InfType::Error)
+                    && !is_exhaustive(&sty, &unguarded_pats, &self.structs, &self.enums, &mut self.tctx)
+                {
+                    self.error(
+                        span,
+                        format!(
+                            "non-exhaustive `match` on type `{}` (note: guarded arms do not count toward exhaustiveness)",
+                            self.tctx.fmt(&sty)
+                        ),
+                    );
+                }
+
+                self.make_expr(
+                    ExprIrKind::Match {
+                        scrutinee: Box::new(sir),
+                        arms: arm_irs,
+                    },
+                    out_ty,
+                    span,
+                )
+            }
+            ast::ExprKind::While { cond, body } => {
+                let (cir, cty) = self.check_expr(cond, Some(&InfType::bool()));
+                let cr = self.tctx.resolve(&cty);
+                if !matches!(cr, InfType::Scalar(ref s) if s.as_str() == "bool")
+                    && !matches!(cr, InfType::Error)
+                    && self.tctx.unify(&cr, &InfType::bool()).is_err()
+                {
+                    self.error(
+                        cond.span,
+                        format!(
+                            "`while` condition must have plain type `bool`, found `{}`",
+                            self.tctx.fmt(&cr)
+                        ),
+                    );
+                }
+                self.loop_depth += 1;
+                let (bir, _) = self.check_block(body, None);
+                self.loop_depth -= 1;
+                self.make_expr(
+                    ExprIrKind::While {
+                        cond: Box::new(cir),
+                        body: bir,
+                    },
+                    InfType::Unit,
+                    span,
+                )
+            }
+            ast::ExprKind::For { pattern, iter, body } => {
+                let (iir, ity) = self.check_expr(iter, None);
+                let ri = self.tctx.resolve(&ity);
+                let elem_ty = match ri {
+                    InfType::List(t) => (*t).clone(),
+                    InfType::Error => InfType::Error,
+                    InfType::Var(_) => {
+                        let e = self.tctx.fresh_var();
+                        let _ = self.tctx.unify(&ri, &InfType::list(e.clone()));
+                        e
+                    }
+                    other => {
+                        self.error(
+                            iter.span,
+                            format!("`for` loop requires a `List<T>`, found `{}`", self.tctx.fmt(&other)),
+                        );
+                        InfType::Error
+                    }
+                };
+                self.push_scope(false);
+                let mut seen = HashMap::new();
+                let pat_ir = self.check_pattern(pattern, &elem_ty, false, &mut seen, None);
+                self.insert_bindings(seen, false);
+                self.loop_depth += 1;
+                let (bir, _) = self.check_block(body, None);
+                self.loop_depth -= 1;
+                self.pop_scope();
+                self.make_expr(
+                    ExprIrKind::For {
+                        pattern: pat_ir,
+                        iter: Box::new(iir),
+                        body: bir,
+                    },
+                    InfType::Unit,
+                    span,
+                )
+            }
+            ast::ExprKind::RelOp { base, op } => self.check_rel_op(base, op, span),
+        }
+    }
+
+    fn check_struct_lit_fields(
+        &mut self,
+        owner: &str,
+        def_fields: &[StructFieldDef],
+        args: &[InfType],
+        fields: &[ast::StructLitField],
+        span: Span,
+    ) -> Vec<(String, ExprIr)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for f in fields {
+            if !seen.insert(f.name.node.clone()) {
+                self.error(f.name.span, format!("duplicate field `{}` in `{owner}`", f.name.node));
+                continue;
+            }
+            let Some(sf) = def_fields.iter().find(|sf| sf.name == f.name.node) else {
+                self.error(f.name.span, format!("unknown field `{}` on `{owner}`", f.name.node));
+                continue;
+            };
+            let expected = InfType::from_core(&sf.ty).substitute_params(args);
+            let val_expr = match &f.value {
+                Some(v) => v.clone(),
+                None => ast::Expr {
+                    kind: ast::ExprKind::Path(ast::TypePath {
+                        base: f.name.clone(),
+                        member: None,
+                    }),
+                    span: f.name.span,
+                },
+            };
+            let (vir, vty) = self.check_expr(&val_expr, Some(&expected));
+            if let Err(msg) = self.tctx.coerce(&vty, &expected) {
+                self.error(val_expr.span, msg);
+            }
+            out.push((f.name.node.clone(), vir));
+        }
+        for sf in def_fields {
+            if !seen.contains(&sf.name) {
+                self.error(span, format!("missing field `{}` in `{owner}` literal", sf.name));
+            }
+        }
+        out
+    }
+
+    fn check_call_args(&mut self, args: &[ast::Expr], expected_param: &InfType, span: Span) -> (ExprIr, InfType) {
+        let resolved_exp = self.tctx.resolve(expected_param);
+        match args.len() {
+            0 => self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Unit, span),
+            1 => self.check_expr(&args[0], Some(&resolved_exp)),
+            n => {
+                let exp_elems = match &resolved_exp {
+                    InfType::Tuple(ts) if ts.len() == n => Some(ts.clone()),
+                    _ => None,
+                };
+                let mut irs = Vec::new();
+                let mut tys = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let exp = exp_elems.as_ref().and_then(|v| v.get(i));
+                    let (ir, ty) = self.check_expr(a, exp);
+                    irs.push(ir);
+                    tys.push(ty);
+                }
+                self.make_expr(ExprIrKind::TupleLit(irs), InfType::Tuple(tys), span)
+            }
+        }
+    }
+
+    fn lookup_builtin(&mut self, name: &str) -> Option<(BuiltinFn, InfType)> {
+        let t = self.tctx.fresh_var();
+        match name {
+            "is_unknown" => Some((
+                BuiltinFn::IsUnknown,
+                InfType::Fn {
+                    param: Box::new(InfType::maybe(t)),
+                    ret: Box::new(InfType::bool()),
+                },
+            )),
+            "len" => Some((
+                BuiltinFn::Len,
+                InfType::Fn {
+                    param: Box::new(InfType::list(t)),
+                    ret: Box::new(InfType::int()),
+                },
+            )),
+            "is_empty" => Some((
+                BuiltinFn::IsEmpty,
+                InfType::Fn {
+                    param: Box::new(InfType::list(t)),
+                    ret: Box::new(InfType::bool()),
+                },
+            )),
+            "append" => Some((
+                BuiltinFn::Append,
+                InfType::Fn {
+                    param: Box::new(InfType::Tuple(vec![InfType::list(t.clone()), t.clone()])),
+                    ret: Box::new(InfType::list(t)),
+                },
+            )),
+            "concat" => Some((
+                BuiltinFn::Concat,
+                InfType::Fn {
+                    param: Box::new(InfType::Tuple(vec![
+                        InfType::list(t.clone()),
+                        InfType::list(t.clone()),
+                    ])),
+                    ret: Box::new(InfType::list(t)),
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    // ---- Operators (shared between script and query phases) ----
+
+    fn check_unop(&mut self, op: UnOp, ty: &InfType, span: Span) -> InfType {
+        let r = self.tctx.resolve(ty);
+        let (is_maybe, inner) = match r {
+            InfType::Maybe(i) => (true, self.tctx.resolve(&i)),
+            other => (false, other),
+        };
+        let base_ret = match (op, &inner) {
+            (_, InfType::Error) => return InfType::Error,
+            (UnOp::Not, InfType::Scalar(s)) if s.as_str() == "bool" => InfType::bool(),
+            (UnOp::Not, InfType::Var(_)) => {
+                let _ = self.tctx.unify(&inner, &InfType::bool());
+                InfType::bool()
+            }
+            (UnOp::Neg, InfType::Scalar(s)) => match self.dialect.unop_type(UnOp::Neg, s) {
+                Some(rt) => InfType::Scalar(rt),
+                None => {
+                    self.error(span, format!("unary `-` is not supported on type `{s}`"));
+                    return InfType::Error;
+                }
+            },
+            (UnOp::Neg, InfType::Var(_)) => inner.clone(),
+            _ => {
+                self.error(span, format!("unary `{op}` cannot be applied to `{}`", self.tctx.fmt(&inner)));
+                return InfType::Error;
+            }
+        };
+        if is_maybe {
+            InfType::maybe(base_ret)
+        } else {
+            base_ret
+        }
+    }
+
+    fn check_binop(&mut self, op: BinOp, left: &InfType, right: &InfType, span: Span) -> InfType {
+        let l = self.tctx.resolve(left);
+        let r = self.tctx.resolve(right);
+        if matches!(l, InfType::Error) || matches!(r, InfType::Error) {
+            return InfType::Error;
+        }
+        if op == BinOp::Coalesce {
+            return match (&l, &r) {
+                (InfType::Maybe(li), InfType::Maybe(ri)) => match self.tctx.unify_branches(li, ri) {
+                    Ok(t) => InfType::maybe(t),
+                    Err(msg) => {
+                        self.error(span, msg);
+                        InfType::Error
+                    }
+                },
+                (InfType::Maybe(li), other) => match self.tctx.unify(li, other) {
+                    Ok(()) => self.tctx.resolve(other),
+                    Err(msg) => {
+                        self.error(span, msg);
+                        InfType::Error
+                    }
+                },
+                (other, InfType::Maybe(ri)) => match self.tctx.unify(other, ri) {
+                    Ok(()) => self.tctx.resolve(other),
+                    Err(msg) => {
+                        self.error(span, msg);
+                        InfType::Error
+                    }
+                },
+                _ => match self.tctx.unify(&l, &r) {
+                    Ok(()) => self.tctx.resolve(&l),
+                    Err(msg) => {
+                        self.error(span, msg);
+                        InfType::Error
+                    }
+                },
+            };
+        }
+        if op == BinOp::In {
+            let elem = match &r {
+                InfType::List(e) => self.tctx.resolve(e),
+                other => {
+                    self.error(span, format!("right-hand side of `in` must be a `List<T>`, found `{}`", self.tctx.fmt(other)));
+                    return InfType::Error;
+                }
+            };
+            return self.check_in_types(&l, &elem, span);
+        }
+
+        let (lm, li) = unwrap_inf_maybe(&mut self.tctx, &l);
+        let (rm, ri) = unwrap_inf_maybe(&mut self.tctx, &r);
+        let any_maybe = lm || rm;
+
+        let base_ret = if op.is_logical() {
+            if self.tctx.unify(&li, &InfType::bool()).is_err() {
+                self.error(span, format!("operator `{op}` requires `bool` operands, found `{}`", self.tctx.fmt(&li)));
+                return InfType::Error;
+            }
+            if self.tctx.unify(&ri, &InfType::bool()).is_err() {
+                self.error(span, format!("operator `{op}` requires `bool` operands, found `{}`", self.tctx.fmt(&ri)));
+                return InfType::Error;
+            }
+            InfType::bool()
+        } else if op.is_comparison() {
+            if self.tctx.unify(&li, &ri).is_err() {
+                self.error(
+                    span,
+                    format!(
+                        "cannot compare `{}` and `{}` with `{op}`",
+                        self.tctx.fmt(&li),
+                        self.tctx.fmt(&ri)
+                    ),
+                );
+                return InfType::Error;
+            }
+            let s = self.tctx.resolve(&li);
+            if let InfType::Scalar(sc) = &s {
+                if op.is_equality() && !self.dialect.is_equatable(sc) {
+                    self.error(span, format!("type `{sc}` does not support equality `{op}`"));
+                } else if op.is_ordering() && !self.dialect.is_orderable(sc) {
+                    self.error(span, format!("type `{sc}` is not orderable with `{op}`"));
+                }
+            }
+            InfType::bool()
+        } else if op.is_arithmetic() {
+            if matches!(li, InfType::Var(_)) {
+                let _ = self.tctx.unify(&li, &ri);
+            } else if matches!(ri, InfType::Var(_)) {
+                let _ = self.tctx.unify(&ri, &li);
+            }
+            let li = self.tctx.resolve(&li);
+            let ri = self.tctx.resolve(&ri);
+            match (&li, &ri) {
+                (InfType::Scalar(ls), InfType::Scalar(rs)) => {
+                    match self.dialect.binop_type(op, ls, rs) {
+                        Some(rt) => InfType::Scalar(rt),
+                        None => {
+                            self.error(span, format!("operator `{op}` is not supported on `{ls}` and `{rs}`"));
+                            return InfType::Error;
+                        }
+                    }
+                }
+                (InfType::Var(_), _) | (_, InfType::Var(_)) => li,
+                _ => {
+                    self.error(
+                        span,
+                        format!(
+                            "operator `{op}` cannot be applied to `{}` and `{}`",
+                            self.tctx.fmt(&li),
+                            self.tctx.fmt(&ri)
+                        ),
+                    );
+                    return InfType::Error;
+                }
+            }
+        } else {
+            InfType::Error
+        };
+
+        if any_maybe {
+            InfType::maybe(base_ret)
+        } else {
+            base_ret
+        }
+    }
+
+    fn check_in_types(&mut self, lhs: &InfType, elem: &InfType, span: Span) -> InfType {
+        let (lm, li) = unwrap_inf_maybe(&mut self.tctx, lhs);
+        let (em, ei) = unwrap_inf_maybe(&mut self.tctx, elem);
+        if self.tctx.unify(&li, &ei).is_err() {
+            self.error(
+                span,
+                format!(
+                    "incompatible types in `in`: `{}` vs list element `{}`",
+                    self.tctx.fmt(&li),
+                    self.tctx.fmt(&ei)
+                ),
+            );
+            return InfType::Error;
+        }
+        let s = self.tctx.resolve(&li);
+        match &s {
+            InfType::Scalar(sc) if !self.dialect.is_equatable(sc) => {
+                self.error(span, format!("type `{sc}` does not support `in` membership"));
+            }
+            InfType::Scalar(_) | InfType::Var(_) | InfType::Error => {}
+            other => {
+                self.error(span, format!("`in` requires a scalar type, found `{}`", self.tctx.fmt(other)));
+            }
+        }
+        if lm || em {
+            InfType::maybe(InfType::bool())
+        } else {
+            InfType::bool()
+        }
+    }
+
+    // ---- Relation Operations ----
+
+    fn expect_rel_record(&mut self, ty: &InfType, span: Span, op_name: &str) -> Option<BTreeMap<String, InfType>> {
+        let r = self.tctx.resolve(ty);
+        match r {
+            InfType::Rel(inner) => match self.tctx.deep_resolve(&inner) {
+                InfType::Record(fs) => Some(fs),
+                InfType::Error => None,
+                other => {
+                    self.error(
+                        span,
+                        format!("`.{op_name}(...)` requires a relation with a known record type, found `rel {}`", self.tctx.fmt(&other)),
+                    );
+                    None
+                }
+            },
+            InfType::Error => None,
+            other => {
+                self.error(
+                    span,
+                    format!("`.{op_name}(...)` requires a relation `rel R`, found `{}` (scripts do not support method syntax)", self.tctx.fmt(&other)),
+                );
+                None
+            }
+        }
+    }
+
+    fn expect_rel_any(&mut self, ty: &InfType, span: Span, op_name: &str) -> Option<InfType> {
+        let r = self.tctx.resolve(ty);
+        match r {
+            InfType::Rel(inner) => Some(*inner),
+            InfType::Error => None,
+            other => {
+                self.error(
+                    span,
+                    format!("`.{op_name}(...)` requires a relation `rel R`, found `{}`", self.tctx.fmt(&other)),
+                );
+                None
+            }
+        }
+    }
+
+    fn check_rel_op(&mut self, base: &ast::Expr, op: &ast::RelOpCall, span: Span) -> (ExprIr, InfType) {
+        let (bir, bty) = self.check_expr(base, None);
+        match op {
+            ast::RelOpCall::GroupBy { keys, proj, .. } => {
+                let Some(row_fields) = self.expect_rel_record(&bty, base.span, "group_by") else {
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                };
+                let mut key_set = BTreeSet::new();
+                let mut key_names = Vec::new();
+                for k in keys {
+                    if !row_fields.contains_key(&k.node) {
+                        self.error(k.span, format!("unknown grouping key field `{}`", k.node));
+                    }
+                    if !key_set.insert(k.node.clone()) {
+                        self.error(k.span, format!("duplicate grouping key `{}`", k.node));
+                    }
+                    key_names.push(k.node.clone());
+                }
+                let row_ty = InfType::Record(row_fields);
+                let (cb_ir, cb_ty) = self.check_query_callback(
+                    proj,
+                    Some(row_ty),
+                    None,
+                    Some(AggCtx::GroupLevel { keys: key_set }),
+                );
+                let out_row = self.extract_callback_record_ret(&cb_ty, proj.span, "group_by");
+                self.make_expr(
+                    ExprIrKind::RelOp {
+                        base: Box::new(bir),
+                        op: RelOpIr::GroupBy {
+                            keys: key_names,
+                            proj: cb_ir,
+                        },
+                    },
+                    InfType::rel(out_row),
+                    span,
+                )
+            }
+            ast::RelOpCall::Aggregate { proj, .. } => {
+                let Some(row_fields) = self.expect_rel_record(&bty, base.span, "aggregate") else {
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                };
+                let row_ty = InfType::Record(row_fields);
+                let (cb_ir, cb_ty) = self.check_query_callback(
+                    proj,
+                    Some(row_ty),
+                    None,
+                    Some(AggCtx::GroupLevel {
+                        keys: BTreeSet::new(),
+                    }),
+                );
+                let out_row = self.extract_callback_record_ret(&cb_ty, proj.span, "aggregate");
+                self.make_expr(
+                    ExprIrKind::RelOp {
+                        base: Box::new(bir),
+                        op: RelOpIr::Aggregate { proj: cb_ir },
+                    },
+                    InfType::rel(out_row),
+                    span,
+                )
+            }
+            ast::RelOpCall::Sort { keys, .. } => {
+                let Some(row_fields) = self.expect_rel_record(&bty, base.span, "sort") else {
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                };
+                let mut key_irs = Vec::new();
+                for k in keys {
+                    if let Some(fty) = row_fields.get(&k.field.node) {
+                        let (_, inner) = unwrap_inf_maybe(&mut self.tctx, fty);
+                        if let InfType::Scalar(sc) = &inner {
+                            if !self.dialect.is_orderable(sc) {
+                                self.error(k.field.span, format!("cannot sort by non-orderable field `{}` of type `{sc}`", k.field.node));
+                            }
+                        }
+                    } else {
+                        self.error(k.field.span, format!("unknown sort field `{}`", k.field.node));
+                    }
+                    key_irs.push(SortKeyIr {
+                        field: k.field.node.clone(),
+                        dir: k.dir,
+                        unknowns: k.unknowns,
+                    });
+                }
+                self.make_expr(
+                    ExprIrKind::RelOp {
+                        base: Box::new(bir),
+                        op: RelOpIr::Sort { keys: key_irs },
+                    },
+                    bty,
+                    span,
+                )
+            }
+            ast::RelOpCall::Named { name, args, .. } => match name.node.as_str() {
+                "filter" => {
+                    let Some(row_ty) = self.expect_rel_any(&bty, base.span, "filter") else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    if args.len() != 1 {
+                        self.error(span, format!("`filter` expects 1 argument, found {}", args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    let exp_cb = InfType::Callback {
+                        param: Box::new(row_ty),
+                        ret: Box::new(InfType::maybe(InfType::bool())),
+                    };
+                    let (pir, pty) = self.check_expr(&args[0], Some(&exp_cb));
+                    self.check_callback_param(&pty, &exp_cb, args[0].span, "filter");
+                    self.check_callback_returns_bool3(&pty, args[0].span, "filter");
+                    self.make_expr(
+                        ExprIrKind::RelOp {
+                            base: Box::new(bir),
+                            op: RelOpIr::Filter {
+                                pred: Box::new(pir),
+                            },
+                        },
+                        bty,
+                        span,
+                    )
+                }
+                "map" => {
+                    let Some(row_ty) = self.expect_rel_any(&bty, base.span, "map") else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    if args.len() != 1 {
+                        self.error(span, format!("`map` expects 1 argument, found {}", args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    let ret_var = self.tctx.fresh_var();
+                    let exp_cb = InfType::Callback {
+                        param: Box::new(row_ty),
+                        ret: Box::new(ret_var),
+                    };
+                    let (pir, pty) = self.check_expr(&args[0], Some(&exp_cb));
+                    self.check_callback_param(&pty, &exp_cb, args[0].span, "map");
+                    let out_row = self.extract_callback_record_ret(&pty, args[0].span, "map");
+                    self.make_expr(
+                        ExprIrKind::RelOp {
+                            base: Box::new(bir),
+                            op: RelOpIr::Map {
+                                proj: Box::new(pir),
+                            },
+                        },
+                        InfType::rel(out_row),
+                        span,
+                    )
+                }
+                "inner_join" => self.check_join(JoinKind::Inner, bir, &bty, base.span, args, span),
+                "left_join" => self.check_join(JoinKind::Left, bir, &bty, base.span, args, span),
+                "right_join" => self.check_join(JoinKind::Right, bir, &bty, base.span, args, span),
+                "outer_join" => self.check_join(JoinKind::Outer, bir, &bty, base.span, args, span),
+                "cross_join" => self.check_join(JoinKind::Cross, bir, &bty, base.span, args, span),
+                "limit" | "offset" => {
+                    if self.expect_rel_any(&bty, base.span, &name.node).is_none() {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    if args.len() != 1 {
+                        self.error(span, format!("`{}` expects 1 argument, found {}", name.node, args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    let (cir, cty) = self.check_expr(&args[0], Some(&InfType::int()));
+                    if let Err(msg) = self.tctx.unify(&cty, &InfType::int()) {
+                        self.error(args[0].span, format!("`{}` expects plain `int`: {msg}", name.node));
+                    }
+                    let op = if name.node == "limit" {
+                        RelOpIr::Limit {
+                            count: Box::new(cir),
+                        }
+                    } else {
+                        RelOpIr::Offset {
+                            count: Box::new(cir),
+                        }
+                    };
+                    self.make_expr(
+                        ExprIrKind::RelOp {
+                            base: Box::new(bir),
+                            op,
+                        },
+                        bty,
+                        span,
+                    )
+                }
+                "distinct" => {
+                    if self.expect_rel_any(&bty, base.span, "distinct").is_none() {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    if !args.is_empty() {
+                        self.error(span, format!("`distinct` expects 0 arguments, found {}", args.len()));
+                    }
+                    self.make_expr(
+                        ExprIrKind::RelOp {
+                            base: Box::new(bir),
+                            op: RelOpIr::Distinct,
+                        },
+                        bty,
+                        span,
+                    )
+                }
+                "union" | "union_all" | "intersect" | "except" => {
+                    let kind = match name.node.as_str() {
+                        "union" => SetOpKind::Union,
+                        "union_all" => SetOpKind::UnionAll,
+                        "intersect" => SetOpKind::Intersect,
+                        _ => SetOpKind::Except,
+                    };
+                    let Some(row_ty) = self.expect_rel_any(&bty, base.span, &name.node) else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    if args.len() != 1 {
+                        self.error(span, format!("`{}` expects 1 argument, found {}", name.node, args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    let (rir, rty) = self.check_expr(&args[0], Some(&bty));
+                    if let Err(msg) = self.tctx.unify(&bty, &rty) {
+                        self.error(args[0].span, format!("`{}` requires identical relation schemas: {msg}", name.node));
+                    }
+                    self.make_expr(
+                        ExprIrKind::RelOp {
+                            base: Box::new(bir),
+                            op: RelOpIr::SetOp {
+                                kind,
+                                right: Box::new(rir),
+                            },
+                        },
+                        InfType::rel(row_ty),
+                        span,
+                    )
+                }
+                other => {
+                    self.error(
+                        name.span,
+                        format!("unknown relation operation `{other}` (note: scripts do not support method syntax)"),
+                    );
+                    self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
+                }
+            },
+        }
+    }
+
+    fn check_join(
+        &mut self,
+        kind: JoinKind,
+        left_ir: ExprIr,
+        left_ty: &InfType,
+        left_span: Span,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> (ExprIr, InfType) {
+        let op_name = match kind {
+            JoinKind::Inner => "inner_join",
+            JoinKind::Left => "left_join",
+            JoinKind::Right => "right_join",
+            JoinKind::Outer => "outer_join",
+            JoinKind::Cross => "cross_join",
+        };
+        let is_cross = kind == JoinKind::Cross;
+        let expected_range = if is_cross { 1..=2 } else { 2..=3 };
+        if !expected_range.contains(&args.len()) {
+            self.error(
+                span,
+                format!(
+                    "`{op_name}` expects {} to {} arguments, found {}",
+                    expected_range.start(),
+                    expected_range.end(),
+                    args.len()
+                ),
+            );
+            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        }
+
+        let Some(r1) = self.expect_rel_record(left_ty, left_span, op_name) else {
+            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        };
+        let (right_ir, right_ty) = self.check_expr(&args[0], None);
+        let Some(r2) = self.expect_rel_record(&right_ty, args[0].span, op_name) else {
+            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        };
+
+        let pred_expr = if is_cross { None } else { Some(&args[1]) };
+        let proj_expr = if is_cross { args.get(1) } else { args.get(2) };
+
+        let pred_ir = if let Some(pe) = pred_expr {
+            let exp_pred = InfType::Callback {
+                param: Box::new(InfType::Tuple(vec![
+                    InfType::Record(r1.clone()),
+                    InfType::Record(r2.clone()),
+                ])),
+                ret: Box::new(InfType::maybe(InfType::bool())),
+            };
+            let (pir, pty) = self.check_expr(pe, Some(&exp_pred));
+            self.check_callback_param(&pty, &exp_pred, pe.span, op_name);
+            self.check_callback_returns_bool3(&pty, pe.span, op_name);
+            Some(Box::new(pir))
+        } else {
+            None
+        };
+
+        let l_fields = match kind {
+            JoinKind::Right | JoinKind::Outer => nullable_fields(&r1),
+            _ => r1.clone(),
+        };
+        let u_fields = match kind {
+            JoinKind::Left | JoinKind::Outer => nullable_fields(&r2),
+            _ => r2.clone(),
+        };
+
+        if let Some(proj_e) = proj_expr {
+            let ret_var = self.tctx.fresh_var();
+            let exp_proj = InfType::Callback {
+                param: Box::new(InfType::Tuple(vec![
+                    InfType::Record(l_fields),
+                    InfType::Record(u_fields),
+                ])),
+                ret: Box::new(ret_var),
+            };
+            let (pir, pty) = self.check_expr(proj_e, Some(&exp_proj));
+            self.check_callback_param(&pty, &exp_proj, proj_e.span, op_name);
+            let out_row = self.extract_callback_record_ret(&pty, proj_e.span, op_name);
+            self.make_expr(
+                ExprIrKind::RelOp {
+                    base: Box::new(left_ir),
+                    op: RelOpIr::Join {
+                        kind,
+                        right: Box::new(right_ir),
+                        pred: pred_ir,
+                        proj: Some(Box::new(pir)),
+                        merged_keys: Vec::new(),
+                    },
+                },
+                InfType::rel(out_row),
+                span,
+            )
+        } else {
+            // Default flat merge with same-name equi-join auto-merging.
+            let mut merged: BTreeMap<String, InfType> = BTreeMap::new();
+            if let Some(pe) = pred_expr {
+                if let ast::ExprKind::QueryCallback(cb) = &pe.kind {
+                    let keys = self.extract_equi_join_keys(cb, &r1, &r2);
+                    for (fname, base_ty, r1_maybe, r2_maybe) in keys {
+                        let mty = match kind {
+                            JoinKind::Inner => base_ty,
+                            JoinKind::Left => r1[&fname].clone(),
+                            JoinKind::Right => r2[&fname].clone(),
+                            JoinKind::Outer => {
+                                if !r1_maybe && !r2_maybe {
+                                    base_ty
+                                } else {
+                                    InfType::maybe(base_ty)
+                                }
+                            }
+                            JoinKind::Cross => continue,
+                        };
+                        merged.insert(fname, mty);
+                    }
+                }
+            }
+
+            for k in r1.keys() {
+                if r2.contains_key(k) && !merged.contains_key(k) {
+                    self.error(
+                        span,
+                        format!(
+                            "duplicate field `{k}` in `{op_name}`; rename with `map`, pass a projection callback, or join directly on `r1.{k} == r2.{k}`"
+                        ),
+                    );
+                }
+            }
+
+            let mut out = BTreeMap::new();
+            for (k, v) in &l_fields {
+                if !merged.contains_key(k) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            for (k, v) in &u_fields {
+                if !merged.contains_key(k) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            for (k, v) in &merged {
+                out.insert(k.clone(), v.clone());
+            }
+
+            let merged_ir = merged
+                .iter()
+                .map(|(k, v)| (k.clone(), self.encode_type(v, span)))
+                .collect();
+
+            self.make_expr(
+                ExprIrKind::RelOp {
+                    base: Box::new(left_ir),
+                    op: RelOpIr::Join {
+                        kind,
+                        right: Box::new(right_ir),
+                        pred: pred_ir,
+                        proj: None,
+                        merged_keys: merged_ir,
+                    },
+                },
+                InfType::rel(InfType::Record(out)),
+                span,
+            )
+        }
+    }
+
+    fn extract_equi_join_keys(
+        &mut self,
+        cb: &ast::QueryCallback,
+        r1: &BTreeMap<String, InfType>,
+        r2: &BTreeMap<String, InfType>,
+    ) -> Vec<(String, InfType, bool, bool)> {
+        let PatternKind::Tuple(elems) = &cb.pattern.kind else {
+            return Vec::new();
+        };
+        if elems.len() != 2 {
+            return Vec::new();
+        }
+        let (PatternKind::Binding(p1), PatternKind::Binding(p2)) = (&elems[0].kind, &elems[1].kind) else {
+            return Vec::new();
+        };
+        if p1.node == p2.node {
+            return Vec::new();
+        }
+        let mut conjuncts = Vec::new();
+        collect_q_conjuncts(&cb.body, &mut conjuncts);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for c in conjuncts {
+            let QExprKind::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } = &c.kind
+            else {
+                continue;
+            };
+            let (Some((a, f1)), Some((b, f2))) = (as_ident_field(left), as_ident_field(right)) else {
+                continue;
+            };
+            if f1 != f2 || !((a == p1.node && b == p2.node) || (a == p2.node && b == p1.node)) {
+                continue;
+            }
+            if !seen.insert(f1.to_string()) {
+                continue;
+            }
+            let (Some(t1), Some(t2)) = (r1.get(f1), r2.get(f1)) else {
+                continue;
+            };
+            let (m1, b1) = unwrap_inf_maybe(&mut self.tctx, t1);
+            let (m2, b2) = unwrap_inf_maybe(&mut self.tctx, t2);
+            if b1 == b2 && !matches!(b1, InfType::Error | InfType::Var(_)) {
+                out.push((f1.to_string(), b1, m1, m2));
+            }
+        }
+        out
+    }
+
+    fn check_callback_param(&mut self, actual: &InfType, expected: &InfType, span: Span, op: &str) {
+        if let (InfType::Callback { param: ap, .. }, InfType::Callback { param: ep, .. }) =
+            (self.tctx.resolve(actual), self.tctx.resolve(expected))
+        {
+            if let Err(msg) = self.tctx.unify(&ap, &ep) {
+                self.error(span, format!("`{op}` callback parameter mismatch: {msg}"));
+            }
+        }
+    }
+
+    fn check_callback_returns_bool3(&mut self, cb_ty: &InfType, span: Span, op: &str) {
+        let r = self.tctx.resolve(cb_ty);
+        match r {
+            InfType::Callback { ret, .. } => {
+                let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ret);
+                if !matches!(inner, InfType::Scalar(ref s) if s.as_str() == "bool")
+                    && !matches!(inner, InfType::Error)
+                    && self.tctx.unify(&inner, &InfType::bool()).is_err()
+                {
+                    self.error(
+                        span,
+                        format!(
+                            "`{op}` predicate must return `bool` or `Maybe<bool>`, found `{}`",
+                            self.tctx.fmt(&ret)
+                        ),
+                    );
+                }
+            }
+            InfType::Error => {}
+            other => {
+                self.error(
+                    span,
+                    format!("`{op}` expects a query callback `\\... -> bool`, found `{}`", self.tctx.fmt(&other)),
+                );
+            }
+        }
+    }
+
+    fn extract_callback_record_ret(&mut self, cb_ty: &InfType, span: Span, op: &str) -> InfType {
+        let r = self.tctx.resolve(cb_ty);
+        match r {
+            InfType::Callback { ret, .. } => {
+                let rr = self.tctx.deep_resolve(&ret);
+                match rr {
+                    InfType::Record(_) | InfType::Error => rr,
+                    other => {
+                        self.error(
+                            span,
+                            format!("`{op}` projection must return a record type, found `{}`", self.tctx.fmt(&other)),
+                        );
+                        InfType::Error
+                    }
+                }
+            }
+            InfType::Error => InfType::Error,
+            other => {
+                self.error(span, format!("`{op}` expects a query callback, found `{}`", self.tctx.fmt(&other)));
+                InfType::Error
+            }
+        }
+    }
+
+    // ---- Query Callbacks & Expressions ----
+
+    fn check_query_callback(
+        &mut self,
+        cb: &ast::QueryCallback,
+        exp_param: Option<InfType>,
+        exp_ret: Option<InfType>,
+        agg_ctx: Option<AggCtx>,
+    ) -> (QueryCallbackIr, InfType) {
+        let param_ty = if let Some(ann) = &cb.ty {
+            let t = self.resolve_type_expr(ann);
+            if let Some(ep) = &exp_param {
+                if let Err(msg) = self.tctx.unify(&t, ep) {
+                    self.error(ann.span, msg);
+                }
+            }
+            t
+        } else {
+            exp_param.unwrap_or_else(|| self.tctx.fresh_var())
+        };
+
+        let mut qctx = QueryCtx {
+            rows: HashMap::new(),
+            captures: Vec::new(),
+            agg_ctx,
+        };
+        let param_ir = self.bind_query_param(&cb.pattern, &param_ty, &mut qctx);
+        let (body_ir, body_ty) = self.check_qexpr(&cb.body, &mut qctx, exp_ret.as_ref());
+        let enc_param = self.encode_type(&param_ty, cb.span);
+        let cb_ty = InfType::Callback {
+            param: Box::new(param_ty),
+            ret: Box::new(body_ty),
+        };
+        (
+            QueryCallbackIr {
+                param: param_ir,
+                param_type: enc_param,
+                body: body_ir,
+                captures: qctx.captures,
+            },
+            cb_ty,
+        )
+    }
+
+    fn bind_query_param(&mut self, pat: &Pattern, ty: &InfType, qctx: &mut QueryCtx) -> QueryParamIr {
+        let r = self.tctx.resolve(ty);
+        match &pat.kind {
+            PatternKind::Wildcard | PatternKind::Literal(Literal::Unit) => QueryParamIr::Wildcard,
+            PatternKind::Binding(ident) => {
+                let rid = self.fresh_row_id();
+                qctx.rows.insert(ident.node.clone(), (rid, r));
+                QueryParamIr::Row(rid)
+            }
+            PatternKind::Tuple(elems) => {
+                let elem_tys = match &r {
+                    InfType::Tuple(ts) if ts.len() == elems.len() => ts.clone(),
+                    InfType::Var(_) => {
+                        let ts: Vec<InfType> = elems.iter().map(|_| self.tctx.fresh_var()).collect();
+                        let _ = self.tctx.unify(&r, &InfType::Tuple(ts.clone()));
+                        ts
+                    }
+                    InfType::Error => vec![InfType::Error; elems.len()],
+                    other => {
+                        self.error(
+                            pat.span,
+                            format!("expected {}-tuple callback parameter, found `{}`", elems.len(), self.tctx.fmt(other)),
+                        );
+                        vec![InfType::Error; elems.len()]
+                    }
+                };
+                let mut rids = Vec::new();
+                for (e, et) in elems.iter().zip(elem_tys.iter()) {
+                    let rid = self.fresh_row_id();
+                    match &e.kind {
+                        PatternKind::Binding(ident) => {
+                            qctx.rows.insert(ident.node.clone(), (rid, et.clone()));
+                        }
+                        PatternKind::Wildcard => {}
+                        _ => {
+                            self.error(e.span, "nested patterns are not supported in query callback parameters");
+                        }
+                    }
+                    rids.push(rid);
+                }
+                QueryParamIr::Tuple(rids)
+            }
+            _ => {
+                self.error(pat.span, "struct/refutable patterns are not supported in query callback parameters");
+                QueryParamIr::Wildcard
+            }
+        }
+    }
+
+    fn make_scalar(&mut self, kind: ScalarIrKind, ty: InfType, span: Span) -> (ScalarIr, InfType) {
+        let encoded = self.encode_type(&ty, span);
+        (ScalarIr { kind, ty: encoded }, ty)
+    }
+
+    fn record_capture(
+        &mut self,
+        qctx: &mut QueryCtx,
+        local: LocalId,
+        path: Vec<PathStep>,
+        kind: CaptureKind,
+        ty: &InfType,
+        span: Span,
+    ) -> u32 {
+        if let Some(existing) = qctx
+            .captures
+            .iter()
+            .find(|c| c.local == local && c.path == path && c.kind == kind)
+        {
+            return existing.index;
+        }
+        let idx = qctx.captures.len() as u32;
+        let enc = self.encode_type(ty, span);
+        qctx.captures.push(CaptureIr {
+            index: idx,
+            local,
+            path,
+            kind,
+            ty: enc,
+        });
+        idx
+    }
+
+    fn try_extract_script_path<'b>(&self, expr: &'b QExpr, qctx: &QueryCtx) -> Option<(&'b Ident, Vec<QPathStep>)> {
+        let mut steps = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                QExprKind::FieldAccess { base, field } => {
+                    steps.push(QPathStep::Field(field.clone()));
+                    cur = base;
+                }
+                QExprKind::TupleAccess {
+                    base,
+                    index,
+                    index_span,
+                } => {
+                    steps.push(QPathStep::TupleIndex(*index, *index_span));
+                    cur = base;
+                }
+                QExprKind::Ident(ident) => {
+                    if qctx.rows.contains_key(&ident.node) {
+                        return None;
+                    }
+                    steps.reverse();
+                    return Some((ident, steps));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn resolve_script_path(
+        &mut self,
+        base: &Ident,
+        steps: &[QPathStep],
+        qctx: &mut QueryCtx,
+        span: Span,
+    ) -> Option<(LocalId, Vec<PathStep>, InfType)> {
+        let _ = qctx;
+        let Some((sidx, entry)) = self.lookup_value(&base.node) else {
+            self.error(base.span, format!("unknown identifier `{}`", base.node));
+            return None;
+        };
+        let (local, mut cur_ty) = match entry {
+            ValueEntry::Local { id, ty, .. } => {
+                self.note_lambda_capture(sidx, id);
+                (id, ty)
+            }
+            ValueEntry::Table(_) => {
+                self.error(span, format!("cannot reference table `{}` directly inside a query expression", base.node));
+                return None;
+            }
+        };
+        let mut path_steps = Vec::new();
+        for step in steps {
+            match step {
+                QPathStep::Field(f) => {
+                    cur_ty = self.resolve_struct_field(&cur_ty, f);
+                    path_steps.push(PathStep::Field(f.node.clone()));
+                }
+                QPathStep::TupleIndex(idx, ispan) => {
+                    let r = self.tctx.resolve(&cur_ty);
+                    cur_ty = match r {
+                        InfType::Tuple(ts) if *idx < ts.len() => ts[*idx].clone(),
+                        InfType::Error => InfType::Error,
+                        other => {
+                            self.error(*ispan, format!("invalid tuple index {idx} on `{}`", self.tctx.fmt(&other)));
+                            InfType::Error
+                        }
+                    };
+                    path_steps.push(PathStep::TupleIndex(*idx));
+                }
+            }
+        }
+        Some((local, path_steps, cur_ty))
+    }
+
+    fn check_qexpr(
+        &mut self,
+        expr: &QExpr,
+        qctx: &mut QueryCtx,
+        expected: Option<&InfType>,
+    ) -> (ScalarIr, InfType) {
+        let span = expr.span;
+        // Check if this is a captured script variable path (e.g. `opts.min_age` or `x`).
+        if let Some((base, steps)) = self.try_extract_script_path(expr, qctx) {
+            if let Some((local, path, ty)) = self.resolve_script_path(base, &steps, qctx, span) {
+                let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
+                if !matches!(inner, InfType::Scalar(_) | InfType::Error | InfType::Var(_)) {
+                    self.error(
+                        span,
+                        format!(
+                            "cannot capture value of type `{}` inside a query expression (only scalars and `Maybe<scalar>` may be captured as values)",
+                            self.tctx.fmt(&ty)
+                        ),
+                    );
+                    return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
+                let cap_idx = self.record_capture(qctx, local, path, CaptureKind::Scalar, &ty, span);
+                return self.make_scalar(ScalarIrKind::Capture(cap_idx), ty, span);
+            }
+            return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+        }
+
+        match &expr.kind {
+            QExprKind::Literal(lit) => {
+                let ty = match lit {
+                    Literal::Unit => InfType::Unit,
+                    Literal::Bool(_) => InfType::bool(),
+                    Literal::Int(_) => InfType::Scalar(self.dialect.int_literal_type()),
+                    Literal::Float(_) => InfType::Scalar(self.dialect.float_literal_type()),
+                    Literal::String(_) => InfType::Scalar(self.dialect.string_literal_type()),
+                    Literal::Unknown => InfType::maybe(self.tctx.fresh_var()),
+                };
+                self.make_scalar(ScalarIrKind::Literal(lit.clone()), ty, span)
+            }
+            QExprKind::Ident(ident) => {
+                if let Some((rid, ty)) = qctx.rows.get(&ident.node).cloned() {
+                    // Reject using bare row `r` at group level if it contains non-key fields.
+                    if let Some(AggCtx::GroupLevel { keys }) = &qctx.agg_ctx {
+                        if let InfType::Record(fs) = self.tctx.deep_resolve(&ty) {
+                            for k in fs.keys() {
+                                if !keys.contains(k) {
+                                    self.error(
+                                        ident.span,
+                                        format!(
+                                            "cannot reference row `{}` directly at group level because field `{k}` is not a grouping key",
+                                            ident.node
+                                        ),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.make_scalar(ScalarIrKind::Row(rid), ty, span)
+                } else {
+                    self.error(ident.span, format!("unknown identifier `{}`", ident.node));
+                    self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+                }
+            }
+            QExprKind::FieldAccess { base, field } => {
+                if let QExprKind::Ident(rident) = &base.kind {
+                    if let Some((rid, rty)) = qctx.rows.get(&rident.node).cloned() {
+                        let rr = self.tctx.deep_resolve(&rty);
+                        let fty = match rr {
+                            InfType::Record(fs) => match fs.get(&field.node) {
+                                Some(t) => t.clone(),
+                                None => {
+                                    self.error(field.span, format!("unknown field `{}` on record `{}`", field.node, rident.node));
+                                    InfType::Error
+                                }
+                            },
+                            InfType::Var(_) => {
+                                let fv = self.tctx.fresh_var();
+                                self.pending_field_checks
+                                    .push((rty.clone(), field.clone(), fv.clone()));
+                                fv
+                            }
+                            InfType::Error => InfType::Error,
+                            other => {
+                                self.error(field.span, format!("field access `.{}` requires a record, found `{}`", field.node, self.tctx.fmt(&other)));
+                                InfType::Error
+                            }
+                        };
+                        if let Some(AggCtx::GroupLevel { keys }) = &qctx.agg_ctx {
+                            if !keys.contains(&field.node) {
+                                self.error(
+                                    field.span,
+                                    format!(
+                                        "non-grouping field `{}` must appear inside an aggregate function",
+                                        field.node
+                                    ),
+                                );
+                            }
+                        }
+                        return self.make_scalar(
+                            ScalarIrKind::Col {
+                                row: rid,
+                                field: field.node.clone(),
+                            },
+                            fty,
+                            span,
+                        );
+                    }
+                }
+                self.error(span, "field access inside a query expression must target a row parameter or captured script struct");
+                self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+            }
+            QExprKind::TupleAccess { .. } => {
+                self.error(span, "tuple indexing inside a query expression is only allowed on captured script tuples");
+                self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+            }
+            QExprKind::Ascribe { expr: inner, ty } => {
+                let target = self.resolve_type_expr(ty);
+                let (ir, ity) = self.check_qexpr(inner, qctx, Some(&target));
+                if let Err(msg) = self.tctx.coerce(&ity, &target) {
+                    self.error(span, msg);
+                }
+                self.make_scalar(ir.kind, target, span)
+            }
+            QExprKind::Unary { op, expr: inner } => {
+                let (iir, ity) = self.check_qexpr(inner, qctx, None);
+                let rty = self.check_unop(*op, &ity, span);
+                self.make_scalar(
+                    ScalarIrKind::Unary {
+                        op: *op,
+                        expr: Box::new(iir),
+                    },
+                    rty,
+                    span,
+                )
+            }
+            QExprKind::Binary { op, left, right } => {
+                let (lir, lty) = self.check_qexpr(left, qctx, None);
+                let (rir, rty) = self.check_qexpr(right, qctx, None);
+                let out_ty = self.check_binop(*op, &lty, &rty, span);
+                self.make_scalar(
+                    ScalarIrKind::Binary {
+                        op: *op,
+                        left: Box::new(lir),
+                        right: Box::new(rir),
+                    },
+                    out_ty,
+                    span,
+                )
+            }
+            QExprKind::In { expr: inner, rhs } => {
+                let (iir, ity) = self.check_qexpr(inner, qctx, None);
+                match rhs {
+                    QInRhs::List(items) => {
+                        let mut elem_ty = self.tctx.fresh_var();
+                        let mut item_irs = Vec::new();
+                        for it in items {
+                            let (ir, ty) = self.check_qexpr(it, qctx, None);
+                            match self.tctx.unify_branches(&elem_ty, &ty) {
+                                Ok(t) => elem_ty = t,
+                                Err(msg) => self.error(it.span, msg),
+                            }
+                            item_irs.push(ir);
+                        }
+                        let out_ty = self.check_in_types(&ity, &elem_ty, span);
+                        self.make_scalar(
+                            ScalarIrKind::InList {
+                                expr: Box::new(iir),
+                                items: item_irs,
+                            },
+                            out_ty,
+                            span,
+                        )
+                    }
+                    QInRhs::Path { base, steps } => {
+                        let Some((local, path, lty)) = self.resolve_script_path(base, steps, qctx, span) else {
+                            return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                        };
+                        let rl = self.tctx.resolve(&lty);
+                        let elem_ty = match &rl {
+                            InfType::List(e) => self.tctx.resolve(e),
+                            InfType::Error => InfType::Error,
+                            other => {
+                                self.error(
+                                    span,
+                                    format!("right-hand side of `in` must be a `List<T>`, found `{}`", self.tctx.fmt(other)),
+                                );
+                                InfType::Error
+                            }
+                        };
+                        let out_ty = self.check_in_types(&ity, &elem_ty, span);
+                        let cap_idx = self.record_capture(qctx, local, path, CaptureKind::List, &rl, span);
+                        self.make_scalar(
+                            ScalarIrKind::InCapture {
+                                expr: Box::new(iir),
+                                capture: cap_idx,
+                            },
+                            out_ty,
+                            span,
+                        )
+                    }
+                }
+            }
+            QExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let (cir, cty) = self.check_qexpr(cond, qctx, None);
+                let (_, cinner) = unwrap_inf_maybe(&mut self.tctx, &cty);
+                if !matches!(cinner, InfType::Scalar(ref s) if s.as_str() == "bool")
+                    && !matches!(cinner, InfType::Error)
+                    && self.tctx.unify(&cinner, &InfType::bool()).is_err()
+                {
+                    self.error(
+                        cond.span,
+                        format!(
+                            "`if` condition in query expression must be `bool` or `Maybe<bool>`, found `{}`",
+                            self.tctx.fmt(&cty)
+                        ),
+                    );
+                }
+                let (tir, tty) = self.check_qexpr(then_expr, qctx, expected);
+                let (eir, ety) = self.check_qexpr(else_expr, qctx, expected);
+                let out_ty = match self.tctx.unify_branches(&tty, &ety) {
+                    Ok(t) => t,
+                    Err(msg) => {
+                        self.error(span, msg);
+                        InfType::Error
+                    }
+                };
+                self.make_scalar(
+                    ScalarIrKind::If {
+                        cond: Box::new(cir),
+                        then_expr: Box::new(tir),
+                        else_expr: Box::new(eir),
+                    },
+                    out_ty,
+                    span,
+                )
+            }
+            QExprKind::RecordLit(items) => {
+                let mut fields = BTreeMap::new();
+                let mut irs = Vec::new();
+                for it in items {
+                    match it {
+                        ast::RecordLitItem::Assign { name, value } => {
+                            if fields.contains_key(&name.node) {
+                                self.error(name.span, format!("duplicate field `{}` in record literal", name.node));
+                            }
+                            let (vir, vty) = self.check_qexpr(value, qctx, None);
+                            self.check_column_type(&vty, value.span);
+                            fields.insert(name.node.clone(), vty);
+                            irs.push((name.node.clone(), vir));
+                        }
+                        ast::RecordLitItem::Shorthand { base, field } => {
+                            if fields.contains_key(&field.node) {
+                                self.error(field.span, format!("duplicate field `{}` in record literal", field.node));
+                            }
+                            let synth = QExpr {
+                                kind: QExprKind::FieldAccess {
+                                    base: Box::new(QExpr {
+                                        kind: QExprKind::Ident(base.clone()),
+                                        span: base.span,
+                                    }),
+                                    field: field.clone(),
+                                },
+                                span: base.span.merge(field.span),
+                            };
+                            let (vir, vty) = self.check_qexpr(&synth, qctx, None);
+                            self.check_column_type(&vty, synth.span);
+                            fields.insert(field.node.clone(), vty);
+                            irs.push((field.node.clone(), vir));
+                        }
+                    }
+                }
+                self.make_scalar(ScalarIrKind::RecordLit(irs), InfType::Record(fields), span)
+            }
+            QExprKind::RecordUpdate { base, clauses } => {
+                // Temporarily bypass group-level bare-row error so `r { -non_key }` is checked against *retained* fields.
+                let (bir, base_ty) = match (&base.kind, &qctx.agg_ctx) {
+                    (QExprKind::Ident(rident), Some(AggCtx::GroupLevel { .. })) => {
+                        if let Some((rid, rty)) = qctx.rows.get(&rident.node).cloned() {
+                            self.make_scalar(ScalarIrKind::Row(rid), rty, base.span)
+                        } else {
+                            self.check_qexpr(base, qctx, None)
+                        }
+                    }
+                    _ => self.check_qexpr(base, qctx, None),
+                };
+                let resolved = self.tctx.deep_resolve(&base_ty);
+                let base_fields = match resolved {
+                    InfType::Record(fs) => fs,
+                    InfType::Error => {
+                        return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    other => {
+                        self.error(base.span, format!("record update requires a record, found `{}`", self.tctx.fmt(&other)));
+                        return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                };
+
+                let mut assigns_ty = Vec::new();
+                let mut assigns_ir = Vec::new();
+                let mut removes = Vec::new();
+                let mut renames = Vec::new();
+                let mut removed_names = HashSet::new();
+                let mut renamed_from = HashSet::new();
+                let mut assigned_names = HashSet::new();
+
+                for c in clauses {
+                    match c {
+                        ast::RecordUpdateClause::Assign { name, value } => {
+                            let (vir, vty) = self.check_qexpr(value, qctx, None);
+                            self.check_column_type(&vty, value.span);
+                            assigned_names.insert(name.node.clone());
+                            assigns_ty.push((name.clone(), vty));
+                            assigns_ir.push((name.node.clone(), vir));
+                        }
+                        ast::RecordUpdateClause::Shorthand { base: sb, field } => {
+                            let synth = QExpr {
+                                kind: QExprKind::FieldAccess {
+                                    base: Box::new(QExpr {
+                                        kind: QExprKind::Ident(sb.clone()),
+                                        span: sb.span,
+                                    }),
+                                    field: field.clone(),
+                                },
+                                span: sb.span.merge(field.span),
+                            };
+                            let (vir, vty) = self.check_qexpr(&synth, qctx, None);
+                            self.check_column_type(&vty, synth.span);
+                            assigned_names.insert(field.node.clone());
+                            assigns_ty.push((field.clone(), vty));
+                            assigns_ir.push((field.node.clone(), vir));
+                        }
+                        ast::RecordUpdateClause::Remove(name) => {
+                            removed_names.insert(name.node.clone());
+                            removes.push(name.clone());
+                        }
+                        ast::RecordUpdateClause::Rename { from, to } => {
+                            renamed_from.insert(from.node.clone());
+                            renames.push((from.clone(), to.clone()));
+                        }
+                    }
+                }
+
+                // In group-level context, all retained (or renamed-from) fields must be grouping keys.
+                if let Some(AggCtx::GroupLevel { keys }) = &qctx.agg_ctx {
+                    for k in base_fields.keys() {
+                        let retained = !removed_names.contains(k) && !assigned_names.contains(k);
+                        if retained && !keys.contains(k) {
+                            self.error(
+                                base.span,
+                                format!("record update at group level retains non-grouping field `{k}`"),
+                            );
+                        }
+                    }
+                }
+
+                let out_fields = self.apply_record_update(&base_fields, &assigns_ty, &removes, &renames);
+                self.make_scalar(
+                    ScalarIrKind::RecordUpdate {
+                        base: Box::new(bir),
+                        assigns: assigns_ir,
+                        removes: removes.into_iter().map(|i| i.node).collect(),
+                        renames: renames.into_iter().map(|(f, t)| (f.node, t.node)).collect(),
+                    },
+                    InfType::Record(out_fields),
+                    span,
+                )
+            }
+            QExprKind::Call { name, args } => self.check_q_call(name, args, qctx, span),
+        }
+    }
+
+    fn check_q_call(
+        &mut self,
+        name: &Ident,
+        args: &[QExpr],
+        qctx: &mut QueryCtx,
+        span: Span,
+    ) -> (ScalarIr, InfType) {
+        let fname = name.node.as_str();
+
+        // Standard and custom aggregate functions.
+        let is_std_agg = matches!(fname, "count" | "count_distinct" | "sum" | "avg" | "min" | "max");
+        if is_std_agg || self.dialect.agg_fn_sig(fname).is_some() {
+            match &qctx.agg_ctx {
+                None => {
+                    self.error(name.span, format!("aggregate function `{fname}` is only allowed inside `group_by` or `aggregate`"));
+                    return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
+                Some(AggCtx::RowLevel) => {
+                    self.error(name.span, format!("nested aggregate call `{fname}` is not allowed"));
+                    return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
+                Some(AggCtx::GroupLevel { .. }) => {}
+            }
+            let saved = qctx.agg_ctx.replace(AggCtx::RowLevel);
+            let res = match fname {
+                "count" if args.is_empty() => (
+                    ScalarIrKind::Agg {
+                        kind: AggKind::CountAll,
+                        arg: None,
+                    },
+                    InfType::int(),
+                ),
+                "count" | "count_distinct" => {
+                    if args.len() != 1 {
+                        self.error(span, format!("`{fname}` expects 1 argument, found {}", args.len()));
+                        (ScalarIrKind::Literal(Literal::Unit), InfType::Error)
+                    } else {
+                        let (air, _) = self.check_qexpr(&args[0], qctx, None);
+                        let kind = if fname == "count" {
+                            AggKind::Count
+                        } else {
+                            AggKind::CountDistinct
+                        };
+                        (
+                            ScalarIrKind::Agg {
+                                kind,
+                                arg: Some(Box::new(air)),
+                            },
+                            InfType::int(),
+                        )
+                    }
+                }
+                "sum" | "avg" => {
+                    if args.len() != 1 {
+                        self.error(span, format!("`{fname}` expects 1 argument, found {}", args.len()));
+                        (ScalarIrKind::Literal(Literal::Unit), InfType::Error)
+                    } else {
+                        let (air, aty) = self.check_qexpr(&args[0], qctx, None);
+                        let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &aty);
+                        let ret = match &inner {
+                            InfType::Scalar(sc) if self.dialect.is_numeric(sc) => {
+                                if fname == "sum" {
+                                    InfType::maybe(InfType::Scalar(sc.clone()))
+                                } else {
+                                    let avg_t = self.dialect.avg_return_type(sc).unwrap_or_else(|| sc.clone());
+                                    InfType::maybe(InfType::Scalar(avg_t))
+                                }
+                            }
+                            InfType::Error => InfType::Error,
+                            other => {
+                                self.error(args[0].span, format!("`{fname}` requires a numeric argument, found `{}`", self.tctx.fmt(other)));
+                                InfType::Error
+                            }
+                        };
+                        let kind = if fname == "sum" { AggKind::Sum } else { AggKind::Avg };
+                        (
+                            ScalarIrKind::Agg {
+                                kind,
+                                arg: Some(Box::new(air)),
+                            },
+                            ret,
+                        )
+                    }
+                }
+                "min" | "max" => {
+                    if args.len() != 1 {
+                        self.error(span, format!("`{fname}` expects 1 argument, found {}", args.len()));
+                        (ScalarIrKind::Literal(Literal::Unit), InfType::Error)
+                    } else {
+                        let (air, aty) = self.check_qexpr(&args[0], qctx, None);
+                        let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &aty);
+                        let ret = match &inner {
+                            InfType::Scalar(sc) if self.dialect.is_orderable(sc) => {
+                                InfType::maybe(InfType::Scalar(sc.clone()))
+                            }
+                            InfType::Error => InfType::Error,
+                            other => {
+                                self.error(args[0].span, format!("`{fname}` requires an orderable argument, found `{}`", self.tctx.fmt(other)));
+                                InfType::Error
+                            }
+                        };
+                        let kind = if fname == "min" { AggKind::Min } else { AggKind::Max };
+                        (
+                            ScalarIrKind::Agg {
+                                kind,
+                                arg: Some(Box::new(air)),
+                            },
+                            ret,
+                        )
+                    }
+                }
+                _ => {
+                    let sig = self.dialect.agg_fn_sig(fname).unwrap();
+                    if args.len() != sig.params.len() {
+                        self.error(span, format!("`{fname}` expects {} argument(s), found {}", sig.params.len(), args.len()));
+                    }
+                    let mut air = None;
+                    for (a, pt) in args.iter().zip(sig.params.iter()) {
+                        let ipt = InfType::from_core(pt);
+                        let (ir, aty) = self.check_qexpr(a, qctx, Some(&ipt));
+                        if let Err(msg) = self.tctx.coerce(&aty, &InfType::maybe(ipt)) {
+                            self.error(a.span, msg);
+                        }
+                        air = Some(Box::new(ir));
+                    }
+                    (
+                        ScalarIrKind::Agg {
+                            kind: AggKind::Custom(fname.to_string()),
+                            arg: air,
+                        },
+                        InfType::from_core(&sig.ret),
+                    )
+                }
+            };
+            qctx.agg_ctx = saved;
+            return self.make_scalar(res.0, res.1, span);
+        }
+
+        // Built-in `is_unknown`.
+        if fname == "is_unknown" {
+            if args.len() != 1 {
+                self.error(span, format!("`is_unknown` expects 1 argument, found {}", args.len()));
+                return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
+            let (air, _) = self.check_qexpr(&args[0], qctx, None);
+            return self.make_scalar(ScalarIrKind::IsUnknown(Box::new(air)), InfType::bool(), span);
+        }
+
+        // Captured script callback `\T -> U` (and forbid script `fn`s).
+        if let Some((sidx, entry)) = self.lookup_value(fname) {
+            if let ValueEntry::Local { id, ty, .. } = entry {
+                let rt = self.tctx.resolve(&ty);
+                match rt {
+                    InfType::Callback { param, ret } => {
+                        self.note_lambda_capture(sidx, id);
+                        let exp_elems = unpack_param_types(&self.tctx.resolve(&param), args.len());
+                        let mut airs = Vec::new();
+                        let mut atys = Vec::new();
+                        for (i, a) in args.iter().enumerate() {
+                            let (ir, aty) = self.check_qexpr(a, qctx, exp_elems.get(i));
+                            airs.push(ir);
+                            atys.push(aty);
+                        }
+                        let packed = pack_param_types(&atys);
+                        if let Err(msg) = self.tctx.coerce(&packed, &param) {
+                            self.error(span, msg);
+                        }
+                        let cb_ty = InfType::Callback {
+                            param,
+                            ret: ret.clone(),
+                        };
+                        let cap_idx = self.record_capture(qctx, id, Vec::new(), CaptureKind::Callback, &cb_ty, span);
+                        return self.make_scalar(
+                            ScalarIrKind::CallbackCall {
+                                capture: cap_idx,
+                                args: airs,
+                            },
+                            *ret,
+                            span,
+                        );
+                    }
+                    InfType::Fn { .. } => {
+                        self.error(name.span, format!("cannot call script lambda `{fname}` inside a query expression"));
+                        return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    _ => {
+                        self.error(name.span, format!("cannot call `{fname}` of type `{}` inside a query expression", self.tctx.fmt(&rt)));
+                        return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                }
+            }
+        }
+        if self.fns.contains_key(fname) || matches!(fname, "len" | "is_empty" | "append" | "concat") {
+            self.error(name.span, format!("cannot call script function `{fname}` inside a query expression"));
+            return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+        }
+
+        // Host-engine scalar function.
+        if let Some(sig) = self.dialect.scalar_fn_sig(fname) {
+            if args.len() != sig.params.len() {
+                self.error(span, format!("`{fname}` expects {} argument(s), found {}", sig.params.len(), args.len()));
+            }
+            let mut airs = Vec::new();
+            let mut lift_maybe = false;
+            for (a, pt) in args.iter().zip(sig.params.iter()) {
+                let ipt = InfType::from_core(pt);
+                let (ir, aty) = self.check_qexpr(a, qctx, Some(&ipt));
+                let (am, ainner) = unwrap_inf_maybe(&mut self.tctx, &aty);
+                if am && !matches!(ipt, InfType::Maybe(_)) {
+                    lift_maybe = true;
+                }
+                if let Err(msg) = self.tctx.coerce(&ainner, &ipt) {
+                    self.error(a.span, msg);
+                }
+                airs.push(ir);
+            }
+            let mut ret = InfType::from_core(&sig.ret);
+            if lift_maybe {
+                ret = InfType::maybe(ret);
+            }
+            return self.make_scalar(
+                ScalarIrKind::HostCall {
+                    name: fname.to_string(),
+                    args: airs,
+                },
+                ret,
+                span,
+            );
+        }
+
+        self.error(name.span, format!("unknown function `{fname}` in query expression"));
+        self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+    }
+}
+
+fn pack_param_types(tys: &[InfType]) -> InfType {
+    match tys.len() {
+        0 => InfType::Unit,
+        1 => tys[0].clone(),
+        _ => InfType::Tuple(tys.to_vec()),
+    }
+}
+
+fn unpack_param_types(ty: &InfType, arity: usize) -> Vec<InfType> {
+    match (ty, arity) {
+        (_, 0) => Vec::new(),
+        (t, 1) => vec![t.clone()],
+        (InfType::Tuple(ts), n) if ts.len() == n => ts.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn unwrap_inf_maybe(tctx: &mut TypeCtx, ty: &InfType) -> (bool, InfType) {
+    let r = tctx.resolve(ty);
+    match r {
+        InfType::Maybe(inner) => (true, tctx.resolve(&inner)),
+        other => (false, other),
+    }
+}
+
+fn nullable_fields(fields: &BTreeMap<String, InfType>) -> BTreeMap<String, InfType> {
+    fields
+        .iter()
+        .map(|(k, v)| (k.clone(), InfType::maybe(v.clone())))
+        .collect()
+}
+
+fn collect_q_conjuncts<'a>(expr: &'a QExpr, out: &mut Vec<&'a QExpr>) {
+    if let QExprKind::Binary {
+        op: BinOp::And,
+        left,
+        right,
+    } = &expr.kind
+    {
+        collect_q_conjuncts(left, out);
+        collect_q_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn as_ident_field(expr: &QExpr) -> Option<(&str, &str)> {
+    if let QExprKind::FieldAccess { base, field } = &expr.kind {
+        if let QExprKind::Ident(ident) = &base.kind {
+            return Some((ident.node.as_str(), field.node.as_str()));
+        }
+    }
+    None
+}
+
+fn pattern_covers_top_level_unknown(pat: &Pattern) -> bool {
+    match &pat.kind {
+        PatternKind::Literal(Literal::Unknown) => true,
+        PatternKind::Or(alts) => alts.iter().any(pattern_covers_top_level_unknown),
+        _ => false,
+    }
+}
+
+fn pattern_matches_top_level_unknown_or_wild(pat: &Pattern) -> bool {
+    match &pat.kind {
+        PatternKind::Literal(Literal::Unknown) | PatternKind::Wildcard => true,
+        PatternKind::Or(alts) => alts.iter().any(pattern_matches_top_level_unknown_or_wild),
+        _ => false,
+    }
+}
+
+fn block_diverges(block: &BlockIr) -> bool {
+    if block.stmts.iter().any(stmt_diverges) {
+        return true;
+    }
+    block.tail.as_deref().is_some_and(expr_diverges)
+}
+
+fn stmt_diverges(stmt: &StmtIr) -> bool {
+    match stmt {
+        StmtIr::Return(_) | StmtIr::Break | StmtIr::Continue => true,
+        StmtIr::Expr(e) => expr_diverges(e),
+        StmtIr::Let { value, .. }
+        | StmtIr::LetElse { value, .. }
+        | StmtIr::Assign { value, .. } => expr_diverges(value),
+    }
+}
+
+fn expr_diverges(expr: &ExprIr) -> bool {
+    match &expr.kind {
+        ExprIrKind::Block(b) => block_diverges(b),
+        ExprIrKind::If {
+            then_block,
+            else_expr: Some(e),
+            ..
+        }
+        | ExprIrKind::IfLet {
+            then_block,
+            else_expr: Some(e),
+            ..
+        } => block_diverges(then_block) && expr_diverges(e),
+        ExprIrKind::Match { arms, .. } => arms.iter().all(|a| expr_diverges(&a.body)),
+        _ => false,
+    }
+}
