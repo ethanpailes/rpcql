@@ -8,7 +8,7 @@ fn rpcqlc_bin() -> PathBuf {
     let bin = workspace_root.join("target").join("debug").join("rpcqlc");
     assert!(
         bin.exists(),
-        "expected `{}` to exist; run `cargo build -p rpcql-cli` first",
+        "expected `{}` to exist; run `cargo build -p rpcqlc` first",
         bin.display()
     );
     bin

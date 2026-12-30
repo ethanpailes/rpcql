@@ -7,7 +7,7 @@ members = [
     "rpcql-interp",
     "rpcql-sqlite",
     "rpcql-pg",
-    "rpcql-cli",
+    "rpcqlc",
     "rpcql-gen",
 ]
 default-members = [
@@ -17,7 +17,7 @@ default-members = [
     "rpcql-interp",
     "rpcql-sqlite",
     "rpcql-pg",
-    "rpcql-cli",
+    "rpcqlc",
     "rpcql-gen",
 ]
 exclude = [

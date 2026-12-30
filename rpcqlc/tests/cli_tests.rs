@@ -4,7 +4,7 @@ use std::process::Command;
 
 #[test]
 fn rpcqlc_compiles_ddl_and_emits_interface_and_module() {
-    let dir = std::env::temp_dir().join(format!("rpcql_cli_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rpcqlc_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -70,7 +70,7 @@ query get_item(id: int) {
 
 #[test]
 fn rpcqlc_compiles_postgres_ddl_and_emits_sql_wrappers() {
-    let dir = std::env::temp_dir().join(format!("rpcql_cli_pg_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rpcqlc_pg_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 

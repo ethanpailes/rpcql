@@ -69,7 +69,7 @@ rpcql/
 ├── rpcql-sqlite/               # SQLite Dialect + SQL emitter + rusqlite runtime wrapper
 ├── rpcql-pg/                   # Pure-Rust Postgres Dialect + DDL loader + SQL emitter + codegen
 ├── rpcql-pg-ext/               # pgrx Postgres extension (thin shell over rpcql-pg + rpcql-interp)
-├── rpcql-cli/                  # `rpcqlc` offline compiler binary
+├── rpcqlc/                     # `rpcqlc` offline compiler binary
 └── fuzz/                       # Standalone `cargo-fuzz` package (AST round-trip fuzzing)
 ```
 
@@ -92,13 +92,13 @@ rpcql/
         └──────────┼──────────┼────────┘      │
                    │          │               │
             ┌──────┴──────┐ ┌─┴───────────────┴─┐
-            │  rpcql-cli  │ │   rpcql-pg-ext    │
+            │   rpcqlc    │ │   rpcql-pg-ext    │
             │  (rpcqlc)   │ │  (pgrx, SPI)      │
             └─────────────┘ └───────────────────┘
 ```
 
 - **`rpcql-interp` depends only on `rpcql-core`**, keeping runtime embeddings small (no parser/typechecker dependency unless a host explicitly adds `rpcql-compiler` for runtime compilation).
-- **`rpcql-pg` is pure Rust** with no `pgrx` dependency, so `rpcql-cli` never requires PostgreSQL headers or `cargo-pgrx` to build. (If a client-side Postgres runtime using `tokio-postgres`/`sqlx` is added later — e.g. for managed Postgres services that restrict custom extensions — it can reuse `rpcql-pg` and `rpcql-interp` directly.)
+- **`rpcql-pg` is pure Rust** with no `pgrx` dependency, so `rpcqlc` never requires PostgreSQL headers or `cargo-pgrx` to build. (If a client-side Postgres runtime using `tokio-postgres`/`sqlx` is added later — e.g. for managed Postgres services that restrict custom extensions — it can reuse `rpcql-pg` and `rpcql-interp` directly.)
 - **`rpcql-pg-ext` is in `workspace.exclude`** (with its own `Cargo.lock`) so plain `cargo build` and `cargo test` succeed without `cargo-pgrx` or a local PostgreSQL toolchain. See [TESTING.md](./TESTING.md) for extension setup.
 
 ---
@@ -211,7 +211,7 @@ All four initial roadmap stages are implemented:
 
 1. **Stage 1 — `rpcql-core` + `rpcql-compiler` (done)**: Types, `Catalog` + compatibility diffing, `Dialect`, `HostRuntime`, `RelIr`, column pruning, SHA-256 hashing (`sha2`), `ScriptIr`, `InterfaceSchema` (`format_version: 0`), lexer/parser/AST/pretty-printer (with `proptest` and `cargo-fuzz` round-trip targets), HM typechecker, explicit top-level projection enforcement, `referenced_schema` collection, lowering, and `interface.json` emission.
 2. **Stage 2 — `rpcql-interp` (done)**: Generic `Interpreter<R: HostRuntime>` with Kleene 3VL, `in`, non-null arena pointers, `match` + guards, `if let`, `let ... else`, capture-avoiding callback beta-reduction, and step/recursion/AST-node/arena-cell budgets.
-3. **Stage 3 — `rpcql-sqlite` + `rpcql-cli` (done)**: SQLite `Dialect`, shared column pruning, `SqliteRunner` with live schema verification, and `rpcqlc` CLI (`--dialect sqlite|postgres`, `--ddl`, `--schema-json`, `--interface-out`, `--module-out`, `--pg-sql-out`, `--pg-versioned`).
+3. **Stage 3 — `rpcql-sqlite` + `rpcqlc` (done)**: SQLite `Dialect`, shared column pruning, `SqliteRunner` with live schema verification, and `rpcqlc` CLI (`--dialect sqlite|postgres`, `--ddl`, `--schema-json`, `--interface-out`, `--module-out`, `--pg-sql-out`, `--pg-versioned`).
 4. **Stage 4 — `rpcql-pg` + `rpcql-pg-ext` (done)**: Pure-Rust Postgres `Dialect` (`sqlparser-rs` DDL interpreter, typed SQL lowering, `bytea` hex decoding, `pg_catalog` verification, versioned wrapper codegen) and `pgrx 0.20.1` extension verified against PostgreSQL 19.
 
 ---

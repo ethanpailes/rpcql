@@ -16,7 +16,7 @@ fn ensure_sibling_tools() {
         let bin = dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
         assert!(
             bin.exists(),
-            "expected `{}` to exist next to `rpcql`; run `cargo build -p rpcql-cli -p rpcql-gen` first",
+            "expected `{}` to exist next to `rpcql`; run `cargo build -p rpcqlc -p rpcql-gen` first",
             bin.display()
         );
     }

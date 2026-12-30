@@ -1,5 +1,5 @@
 [package]
-name = "rpcql-cli"
+name = "rpcqlc"
 version.workspace = true
 edition.workspace = true
 

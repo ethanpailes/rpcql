@@ -11,7 +11,7 @@ cargo test
 This tests `rpcql-core`, `rpcql-compiler` (including the AST pretty-print/parse `proptest`),
 `rpcql-interp`, `rpcql-sqlite` (using bundled SQLite), `rpcql-pg` (offline DDL interpreter, SQL
 lowering checked with `sqlparser`, JSON argument codec, schema verification, and SQL wrapper
-codegen), and `rpcql-cli`.
+codegen), and `rpcqlc`.
 
 `rpcql-pg-ext` is excluded from the root Cargo workspace so `cargo test` runs without `cargo-pgrx`
 or PostgreSQL.

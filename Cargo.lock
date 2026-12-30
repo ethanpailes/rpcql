@@ -465,18 +465,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rpcql-cli"
-version = "0.0.1"
-dependencies = [
- "clap",
- "rpcql-compiler",
- "rpcql-core",
- "rpcql-pg",
- "rpcql-sqlite",
- "serde_json",
-]
-
-[[package]]
 name = "rpcql-compiler"
 version = "0.0.1"
 dependencies = [
@@ -534,6 +522,18 @@ dependencies = [
  "rpcql-core",
  "rpcql-interp",
  "rusqlite",
+]
+
+[[package]]
+name = "rpcqlc"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "rpcql-compiler",
+ "rpcql-core",
+ "rpcql-pg",
+ "rpcql-sqlite",
+ "serde_json",
 ]
 
 [[package]]
