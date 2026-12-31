@@ -11,9 +11,9 @@ rpcql is a **two-stage** query language with **ahead-of-time (AOT) static type c
 1. **Static Checking (Compile Time)**
    The compiler parses the module, resolves `import` declarations against the host database catalog, checks all types, staging boundaries, and aggregate contexts, and rejects ill-typed programs before executing any code.
 2. **Script Phase**
-   The caller invokes a `query` or `modify` entry point with typed RPC arguments. The script runs imperatively to assemble and return a **relation expression** (`rel R`, for `query`) or a **modification expression** (`mod int` or `mod rel R`, for `modify`) — an abstract query/modification plan/IR. No database tables are read or mutated during this phase. Every top-level `query` (and every `.returning(...)` clause on a `modify`) must return an **explicitly projected** column list (see §2.3); unprojected table scans (`SELECT *` / `RETURNING *`) are permitted only in intermediate expressions and helper `fn`s, not as top-level entry-point results.
+   The caller invokes a `query` or `modify` entry point with typed RPC arguments. The script runs imperatively to assemble and return either an RPC-serializable value containing zero or more staged relation/row expressions (`rel R`, `First<R>`, or `One<R>`, for `query`) or a **modification expression** (`mod int` or `mod rel R`, for `modify`) — an abstract query/modification plan/IR. No database tables are read or mutated during this phase. Every top-level `query` relation (including those inside composite returns) and every `.returning(...)` clause on a `modify` must have an **explicitly projected** column list (see §2.4); unprojected table scans (`SELECT *` / `RETURNING *`) are permitted only in intermediate expressions and helper `fn`s, not as top-level entry-point results.
 3. **Database Phase (Query / Modification Phase)**
-   The host engine compiles (e.g. lowers to SQL) and executes the returned relation or modification expression against the live database, returning either the resulting multiset of records (`rel R` / `mod rel R`) or the affected-row count (`mod int`).
+   The host engine compiles (e.g. lowers to SQL) and executes each returned relation or modification expression against the live database, returning the materialized query result (flat rows, single/optional row, or composite value) or, for `modify`, the affected-row count (`mod int`) or `RETURNING` rows (`mod rel R`).
 
 ### 1.1 Staging Boundary & Cross-Stage Capture
 
@@ -21,7 +21,7 @@ A relation callback `\p -> qexpr` (or the `record_lit` argument of `.insert({ ..
 
 - **Capture by value (snapshotting)**: The captured expression is evaluated **immediately** when the callback expression is evaluated in the script phase, and its value is attached to the query expression as a **bound query parameter** (never interpolated as text). Subsequent reassignment of a `var` binding in the script phase does **not** affect previously constructed relation expressions.
 - **Capturable types**: Values whose type is a valid database column type (a pluggable host-engine scalar type `S` or `Maybe<S>`), `List<S>` and `List<Maybe<S>>` (used solely as the right-hand side of `in` inside `qexpr`), and query callbacks `\T -> U` (used solely as the callee of a call `cb(...)` inside `qexpr`) may be captured across the stage boundary. (Capturing a field `opts.min_age`, `opts.ids`, or a dereferenced pointer `*min_id` / `opts_ptr.min_age` of a script `struct` or pointer is valid as long as the resulting type is capturable; the value itself is snapshotted, not the whole `struct` or pointer.)
-- **No script functions in queries; callback inlining**: Calling a user-defined script `fn` (or a script lambda) inside `qexpr` is a compile-time error. Only built-in operators, built-in scalar functions available in both phases (`is_unknown`), built-in aggregate functions (in aggregate contexts), host-engine scalar functions, and captured `\T -> U` query callbacks may appear in `qexpr`.
+- **No script functions in queries; callback inlining**: Calling a user-defined script `fn` (or a script lambda) inside `qexpr` is a compile-time error. Only built-in operators, built-in scalar functions available in both phases (`is_unknown`, `cast`), built-in aggregate/window functions (in aggregate/window contexts), host-engine scalar functions, and captured `\T -> U` query callbacks may appear in `qexpr`.
   - When a captured callback `cb: \T -> U` is invoked as `cb(arg)` inside `qexpr` (with `cb(a, b)` passing `(a, b)` and `cb()` passing `()`), it is eliminated during the **script phase** via capture-avoiding AST substitution (inlining/beta-reduction), preserving any bound parameters `cb` itself already captured. No callbacks remain when the relation expression is lowered to SQL or relational algebra.
   - Because a callback can only capture already-constructed callback values from enclosing scopes, callbacks cannot call themselves recursively and substitution always terminates.
   - Substitution has **inlining (call-by-name)** semantics: if `cb` references its parameter more than once, an argument containing a non-deterministic host function (e.g. `random()`) may be evaluated multiple times.
@@ -52,8 +52,8 @@ When shared mutable reference semantics are desired in the script phase, rpcql p
 - **Script-phase runtime errors** abort query execution before touching the database. Standard causes include:
   - Negative argument to `limit(n)` or `offset(n)`.
   - Division or remainder by zero in script arithmetic (or integer overflow, per host scalar rules).
-  - Step, recursion, arena-cell, or query-AST-node budget exhaustion.
-- **Query-phase runtime errors** (e.g. database division by zero, overflow, serialization failure, or query timeout) are reported by the host database engine.
+  - Step, recursion, arena-cell, or query-AST-node budget exhaustion, or exceeding `max_queries` embedded queries in a single composite return.
+- **Query-phase runtime errors** (e.g. `one()` receiving 0 or more than 1 rows, database division by zero, overflow, invalid `CAST`, serialization failure, or query timeout) are reported by the host database engine or runtime.
 
 ---
 
@@ -111,11 +111,11 @@ A module may declare zero or more `query` and `modify` items. Both obey the same
     - **Single-row cardinality operators**:
       - `r.first()` converts `rel R` to staged `First<R>` (0 or 1 row; lowers with `LIMIT 1`).
       - `r.one()` converts `rel R` to staged `One<R>` (exactly 1 row; lowers with `LIMIT 2`, failing at runtime if 0 or more than 1 rows are returned).
-      - Because `First<R>` and `One<R>` are staged, script code cannot `match` on their contents or chain relational operators on them before execution.
-    - **Snapshot consistency & budgets**: Multi-query returns execute sequentially inside the caller's existing transaction/snapshot — `rpcql` does **not** implicitly start a transaction. Under `READ COMMITTED`, separate queries within one RPC can observe different snapshots (read skew) if a concurrent commit lands between them; wrap calls in an explicit `REPEATABLE READ` (or `SERIALIZABLE`) transaction when cross-query consistency is required. (PostgreSQL wrapper functions remain marked `STABLE`, so PostgreSQL shares the statement snapshot within a single wrapper call.) A configurable `max_queries` budget (default `128`) bounds the number of queries a single invocation may emit.
+      - Because `First<R>` and `One<R>` are staged, script code cannot `match` on their contents or chain relational operators on them before execution (other than terminal `.lock_for_update` / `.lock_for_share`; see §6.11).
+    - **Snapshot consistency & budgets**: Multi-query returns execute sequentially inside the caller's existing transaction/snapshot — `rpcql` does **not** implicitly start a transaction. Under `READ COMMITTED`, separate queries within one RPC can observe different snapshots (read skew) if a concurrent commit lands between them; wrap calls in an explicit `REPEATABLE READ` (or `SERIALIZABLE`) transaction when cross-query consistency is required. (PostgreSQL wrapper functions are marked `STABLE` — sharing the statement snapshot within a single wrapper call — except for queries containing `.lock_for_update` / `.lock_for_share`, which are marked `VOLATILE` and execute via mutable SPI.) A configurable `max_queries` budget (default `128`) bounds the number of queries a single invocation may emit.
   - A `modify` entry point must resolve to `mod int` (affected-row count) or `mod rel R` (for some concrete record type `R`, when `.returning(...)` is attached). Returning a bare `rel R` from a `modify` is a compile-time error.
   - In both cases, no unresolved generic type parameters may remain in the return type when invoked; if any field type remains ambiguous (e.g. an unconstrained `unknown`), it is a compile-time error. Because every entry point's signature is fully resolved statically, compilers export the resolved interface (including `format_version`, `dialect`, a canonical `content_hash`, parameter types, transitively referenced `struct`s/`enum`s, and entry-point signatures for both queries and modifications) for downstream code generators.
-- **Explicit output projection**: Every top-level `query` and every `.returning(...)` projection (producing `mod rel R`) must return a relation whose column shape is statically **explicit** (no `SELECT *` or `RETURNING *` at entry points). A base table scan is **implicit**; a relation becomes **explicit** when produced by a record literal (e.g. in `map`, `group_by`, `aggregate`, a 3-argument projecting join, or `returning`). It stays explicit across `filter`, `sort`, `limit`, `offset`, `distinct`, record updates applied to an already-explicit relation, and set operations, 2-argument flat-merge joins, `if`/`match` branches, or multiple `return` paths where **every** contributing relation is explicit. Any implicit path reaching the top-level `query` return or `.returning(...)` result is a compile-time error.
+- **Explicit output projection**: Every top-level `query` relation and every `.returning(...)` projection (producing `mod rel R`) must have a column shape that is statically **explicit** (no `SELECT *` or `RETURNING *` at entry points). A base table scan is **implicit**; a relation becomes **explicit** when produced by a record literal (e.g. in `map`, `group_by`, `aggregate`, `window`, a 3-argument projecting join, or `returning`). It stays explicit across `filter`, `filter_join`, `exclude_join`, `sort`, `limit`, `offset`, `first`, `one`, `lock_for_update`, `lock_for_share`, `distinct`, record updates applied to an already-explicit relation, and set operations, 2-argument flat-merge joins, `if`/`match` branches, or multiple `return` paths where **every** contributing relation is explicit. Any implicit path reaching the top-level `query` return or `.returning(...)` result is a compile-time error.
 - **Doc comments**: `///` doc comments attached to `query`, `modify`, `fn`, `type`, `struct`, `enum`, struct fields, and enum variants have no effect on typing or runtime execution, and are preserved in the exported JSON interface metadata for downstream code generators.
 
 ---
@@ -137,8 +137,9 @@ A module may declare zero or more `query` and `modify` items. Both obey the same
 | Enum | `enum Name { ... }` | Nominal tagged union; **script phase only** |
 | Pointer | `*T` | Non-null mutable arena pointer; **script phase only** |
 | Record | `{f1: T1, f2: T2, ...}` | Structural; **query/relation phase only** |
-| Relation | `rel R` | Multiset of records of record type `R` |
-| Modification | `mod int`, `mod rel R` | Pending single-table `insert` or `update` (value in script phase) |
+| Relation | `rel R` | Staged multiset of records of record type `R` |
+| Single / optional row | `First<R>`, `One<R>` | Staged 0-or-1 (`First<R>`) or exactly-1 (`One<R>`) query result |
+| Modification | `mod int`, `mod rel R` | Pending single-table `insert`, `update`, `update_from_join`, or `delete` (value in script phase) |
 | Script function | `fn(T) -> U` | First-class script function or lambda |
 | Query callback | `\T -> U` | First-class relation-expression callback |
 
@@ -632,7 +633,7 @@ table.insert(list_expr)
 Let `table` be a **base table** imported via `import schema::...` with record type `R`. Calling `.insert(...)` on a derived relation (such as a filtered, mapped, or joined relation) is a compile-time error.
 
 - **Single-row form (`record_lit`)**: Each `expri` is checked as a `qexpr` with no row parameters in scope (only literals, operators, `is_unknown`, host scalar functions, captured script values/callbacks, and type ascriptions). Lowers to a parameterized `INSERT INTO table (col1, col2, ...) VALUES ($1, $2, ...)`. If `{}` is supplied (valid only when every column is optional), lowers to `INSERT INTO table DEFAULT VALUES`.
-- **Query-source form (`rel_expr`)**: `rel_expr` is a script expression of type `rel S` whose column shape is statically **explicit** (see §2.3). Inserts one row per row yielded by `rel_expr` (preserving multiplicity), lowering to `INSERT INTO table (col1, col2, ...) SELECT ...`. (In SQL, `rel_expr` evaluates against the pre-insert snapshot of `table` if `table` is also read by `rel_expr`.)
+- **Query-source form (`rel_expr`)**: `rel_expr` is a script expression of type `rel S` whose column shape is statically **explicit** (see §2.4). Inserts one row per row yielded by `rel_expr` (preserving multiplicity), lowering to `INSERT INTO table (col1, col2, ...) SELECT ...`. (In SQL, `rel_expr` evaluates against the pre-insert snapshot of `table` if `table` is also read by `rel_expr`.)
 - **Bulk-list form (`list_expr`)**: `list_expr` is a script expression of type `List<S>` where `S` is a script `struct` with at least one field (all fields must satisfy the column validity rules below). Each struct element is snapshotted during the script phase into bound parameters, lowering to `INSERT INTO table (col1, col2, ...) VALUES (...), (...), ...`. If `list_expr` is empty at runtime (`[]`), no SQL statement is executed and the modification evaluates to `0` (for `mod int`) or an empty relation (for `mod rel R`). Works with both `.on_conflict(...)` and `.returning(...)`.
 - **Column validity rules** (all three forms; violations are compile-time errors):
   1. Every supplied column name `col` must exist in `R`. (Duplicate column names in `record_lit` are a compile-time error per §3.6.)
@@ -708,36 +709,66 @@ insert_expr.on_conflict(updater)
 mod_expr.returning(proj)
 ```
 
-- **Receiver**: `mod_expr` must be a modification expression of type `mod int` whose target base table (with row type `R`) is statically known and unique (i.e. an `insert`, `insert(...).on_conflict(...)`, `update`, or `delete` expression, not a modification that already has `.returning(...)` attached and not a merged `if`/`match` targeting two different tables; when branching across different tables, attach `.returning(...)` inside each branch).
-- **Projection (`proj`)**: Must have type `\R -> S` and produce an **explicit** record projection `S` (no `RETURNING *`; see §2.3).
-- **Semantics**: Evaluates `proj` against each inserted/upserted row (for `insert` / `on_conflict`), post-update row (for `update`), or pre-delete row (for `delete`), including any database-computed `DEFAULT` or `GENERATED` values, and returns the resulting multiset of records. Lowers to SQL `RETURNING ...`.
+- **Receiver**: `mod_expr` must be a modification expression of type `mod int` whose target base table (with row type `R`) is statically known and unique (i.e. an `insert`, `insert(...).on_conflict(...)`, `update`, `update_from_join`, or `delete` expression, not a modification that already has `.returning(...)` attached and not a merged `if`/`match` targeting two different tables; when branching across different tables, attach `.returning(...)` inside each branch).
+- **Projection (`proj`)**: Must have type `\R -> S` and produce an **explicit** record projection `S` (no `RETURNING *`; see §2.4).
+- **Semantics**: Evaluates `proj` against each inserted/upserted row (for `insert` / `on_conflict`), post-update target row (for `update` / `update_from_join`), or pre-delete row (for `delete`), including any database-computed `DEFAULT` or `GENERATED` values, and returns the resulting multiset of records. Lowers to SQL `RETURNING ...`. Requires `Capabilities::returning` (`false` on MySQL/MariaDB).
 - **Type**: `mod rel S`.
 - **Order**: Unordered (matching SQL `RETURNING`).
 
 ---
 
-## 8. Host Database Engine Contract
+## 8. Declarative Test Suites (`suite`)
 
-An embedding supplies the following to the rpcql compiler and runtime:
+`suite` blocks define real-database unit tests executed by `rpcql test` / `rpcqlc test`. They are omitted from production `CompiledModule` artifacts and do not affect `content_hash`.
 
-1. **Scalar types**: Names (lowercase), literal compatibility, equality/ordering support, and arithmetic/numeric signatures (including mappings for required `bool` and `int`, and the result type of `avg`).
-2. **Table catalog**: Mapping from table names to record types `R` (with nullable columns represented as `Maybe<T>`), plus per-column metadata indicating whether each column has a `DEFAULT` and whether it is `GENERATED ALWAYS` (used to validate `insert` and `update` in §7).
-3. **Scalar functions**: Signatures of host-provided functions callable inside `qexpr` (e.g. `lower`, `like`, `abs`, `now`).
-4. **Aggregate functions**: Implementations of the standard aggregates in §6.5, plus any engine-specific aggregates.
-5. **Query compilation & parameterization**: Every cross-stage captured value must be bound as a parameterized query value (or equivalent injection-safe encoding), never spliced into raw SQL text. Backends should prune unreferenced columns from base table scans so dropping an unread column does not break existing queries.
-6. **Runtime schema compatibility verification**: The compiler records each module's **referenced schema footprint** (only the tables and columns reachable from its `query` and `modify` entry points — read in filters/joins/projections/updaters/returning, or written in `insert`/`update`; a `count()`-only query or `DEFAULT VALUES` insert records the table with zero columns) alongside the full compile-time catalog. When a compiled module is first loaded against a live database (keyed by module `content_hash`), the runtime verifies the live catalog against the referenced footprint:
+- **Discovery**: `rpcql test` compiles the project entry file along with all sibling and nested `.rpcql` files in the entry directory (such as `*_test.rpcql`).
+- **Fixtures (`db`)**:
+  - `db base { table { { col: expr, ... }, ... } }` declares seed rows (omitted nullable or `DEFAULT` columns receive `NULL`/default).
+  - `db child from base { ... }` extends a parent fixture (appending additional rows).
+  - `import other_mod::other_suite::base [as alias];` imports a fixture from another suite (only allowed inside a `suite`).
+  - Inside a `test` body, `seed table { { col: expr, ... }, ... };` inserts additional rows into that test's isolated copy.
+- **Isolation**: Every test runs against a real database (in-memory SQLite initialized from DDL, or a temporary isolated database on PostgreSQL/MySQL/MariaDB) wrapped in a transaction/savepoint so mutations never leak between tests or cases.
+- **Parameterized tests**: `test name(p1: T1, p2: T2) using base { ... } params { "case label": (v1, v2), ... }`. Labels are required. Single-parameter tests omit the 1-tuple wrapper (`"case label": v1`).
+- **Immediate execution & materialization**: Calling a `query` or `modify` entry point inside a `test` executes it immediately against the active test database and returns a fully materialized value:
+  - `rel R` → `List<R>`, `First<R>` → `Maybe<R>`, `One<R>` → `R`, `mod int` → `int`, `mod rel R` → `List<R>`.
+  - Materialization applies recursively through tuples, lists, `Maybe`, and nominal `struct` / `enum` return types: accessing fields (e.g. `overview.makes`, `overview.featured_pick`), destructuring, `match`ing, and constructing struct/enum literals against an expected materialized type (such as `assert_eq(overview, CatalogOverview { ... })`) all see the materialized field types. The compiler tracks materialized nominal types internally so a materialized `struct`/`enum` cannot be passed back to a helper `fn` expecting raw `rel` fields; plain structs/enums containing no `rel`/`First`/`One`/`mod` fields remain unmaterialized and freely interchangeable with ordinary values.
+- **Assertions** (all accept an optional trailing string message):
+  - `assert(cond [, msg])`
+  - `assert_eq(actual, expected [, msg])`
+  - `assert_ne(actual, expected [, msg])`
+  - `assert_bag_eq(actual_list, expected_list [, msg])` (order-insensitive multiset equality)
+  - `assert_err(expr)` (passes iff evaluating `expr` raises a runtime or database error)
+
+---
+
+## 9. Host Database Engine Contract
+
+Built-in dialects are `sqlite`, `postgres`, `mysql` (MySQL 8+), and `mariadb` (MariaDB 10.6+); external backends may be configured via the JSONL subprocess protocol (see [BACKEND_PROTOCOL.md](./BACKEND_PROTOCOL.md)). An embedding supplies the following to the rpcql compiler and runtime:
+
+1. **Scalar types**: Names (lowercase), literal compatibility, equality/ordering support, arithmetic/numeric signatures (including mappings for required `bool` and `int`, and the result type of `avg`), and `can_cast` / `eval_cast` for `cast(expr, T)`.
+2. **Capabilities**: Feature flags checked at compile time and in `rpcql-lsp` (all default to `true` when omitted):
+   - `returning` — `.returning(...)` on modifications (`false` on `mysql`/`mariadb`).
+   - `full_outer_join` — `.outer_join(...)` (`false` on `mysql`/`mariadb`).
+   - `targeted_on_conflict` — explicit conflict columns in `.on_conflict(:col, ...)` (`false` on `mysql`/`mariadb`).
+   - `framed_ranking_windows` — explicit `rows`/`range` frames on ranking/navigation window functions (`false` on `mysql`/`mariadb`).
+   - `row_locking` — `.lock_for_update` / `.lock_for_share` (`false` on `sqlite`).
+   - `row_lock_share_modifiers` — `nowait` / `skip_locked` on `.lock_for_share` (`false` on `mariadb`).
+3. **Table catalog**: Mapping from table names to record types `R` (with nullable columns represented as `Maybe<T>`), plus per-column metadata indicating whether each column has a `DEFAULT`, whether it is `GENERATED ALWAYS`, and any dialect custom type names (e.g. PostgreSQL `ENUM`s).
+4. **Scalar functions**: Signatures of host-provided functions callable inside `qexpr` (e.g. `lower`, `like`, `abs`, `now`).
+5. **Aggregate functions**: Implementations of the standard aggregates in §6.5, plus any engine-specific aggregates.
+6. **Query compilation & parameterization**: Every cross-stage captured value must be bound as a parameterized query value (or equivalent injection-safe encoding), never spliced into raw SQL text. Backends should prune unreferenced columns from base table scans so dropping an unread column does not break existing queries.
+7. **Runtime schema compatibility verification**: The compiler records each module's **referenced schema footprint** (only the tables and columns reachable from its `query` and `modify` entry points — read in filters/joins/projections/updaters/returning, or written in `insert`/`update`/`update_from_join`; a `count()`-only query or `DEFAULT VALUES` insert records the table with zero columns) alongside the full compile-time catalog. When a compiled module is first loaded against a live database (keyed by module `content_hash`), the runtime verifies the live catalog against the referenced footprint:
    - **Allowed**: extra tables, extra columns on existing tables, and safe nullability narrowing (`Maybe<T>` → `T`, e.g. `SET NOT NULL`). *(Note: adding a new required `NOT NULL` column without a `DEFAULT` to a table targeted by an older `insert` cannot be satisfied by the old `insert` and will fail at execution time or during runtime check.)*
    - **Rejected**: missing referenced tables, missing referenced columns, incompatible base column types, and unsafe nullability widening (`T` → `Maybe<T>`, e.g. `DROP NOT NULL`).
 
 ---
 
-## 9. Deferred / Future Extensions
+## 10. Deferred / Future Extensions
 
 The following are intentionally out of scope for v1, and v1 is designed not to preclude adding them later:
 
 - **Row polymorphism** (e.g. `fn only_active<r>(q: rel {active: bool, ..r}) -> rel {active: bool, ..r}`) for field-level generic helpers.
-- **Subqueries** (`exists`, `in`, scalar subqueries).
-- **Window functions** (`over`, `partition_by`, ranking/lag/lead).
+- **General subqueries in `qexpr`** (scalar subqueries, `OR EXISTS (...)`, `OR col IN (SELECT ...)`). Correlated `AND EXISTS` / `AND NOT EXISTS` and joined updates are already covered by `filter_join`, `exclude_join`, and `update_from_join`.
 - **Recursive queries** (`WITH RECURSIVE`).
 - **Nested record / tuple / relation fields** inside record types.
 - **First-class field accessors** (`Field<R, T>`).
@@ -746,7 +777,7 @@ The following are intentionally out of scope for v1, and v1 is designed not to p
 
 ---
 
-## 10. Worked Example
+## 11. Worked Example
 
 ```rust
 import schema::users;

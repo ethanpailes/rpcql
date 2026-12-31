@@ -32,7 +32,7 @@ Source files are encoded as UTF-8.
 Whitespace (` `, `\t`, `\r`, `\n`) separates tokens and is otherwise insignificant.
 
 - **Line comments** begin with `//` (excluding `///` unless starting with `////`) and run to the next `\n` or end of file.
-- **Doc comments** (`DOC_COMMENT`) begin with `///` (not followed by `/`) and run to the next `\n` or end of file. Consecutive `///` lines attach as a single doc string (stripping at most one leading space per line, joined by `\n`) to the immediately following `type`, `struct`, `enum`, `fn`, `query`, `struct_field`, or `enum_variant`. A `///` comment anywhere else is a compile-time error.
+- **Doc comments** (`DOC_COMMENT`) begin with `///` (not followed by `/`) and run to the next `\n` or end of file. Consecutive `///` lines attach as a single doc string (stripping at most one leading space per line, joined by `\n`) to the immediately following `type`, `struct`, `enum`, `fn`, `query`, `modify`, `suite`, `struct_field`, or `enum_variant`. A `///` comment anywhere else is a compile-time error.
 - **Block comments** begin with `/*` and end at the first `*/` (non-nested).
 
 ### 2.2 Identifiers
@@ -46,7 +46,7 @@ IDENT_CONT  = IDENT_START | "0".."9" ;
 **Conventions** (not enforced by the lexer unless noted in [SEMANTICS.md](./SEMANTICS.md)):
 - `snake_case` for variables, functions, queries, fields, and tables.
 - `lowercase` for built-in and pluggable host-engine scalar types (e.g. `bool`, `int`, `string`, `float64`, `timestamp`).
-- `PascalCase` for `struct` names, `type` aliases, generic type parameters, and built-in parameterized types (`Maybe`, `List`).
+- `PascalCase` for `struct`/`enum` names, `type` aliases, generic type parameters, and built-in parameterized types (`Maybe`, `List`, `First`, `One`).
 
 ### 2.3 Keywords
 
@@ -56,15 +56,19 @@ IDENT_CONT  = IDENT_START | "0".."9" ;
 break    continue  else      enum      false     fn
 for      if        import    in        let       match
 mod      modify    query     rel       return    schema
-struct   true      type      typeof    unknown   var
-while
+struct   suite     true      type      typeof    unknown
+var      while
 ```
 
-**Contextual keywords** (valid as `IDENT` elsewhere; carry special meaning only in `sort_key`):
+**Contextual keywords** (valid as `IDENT` elsewhere; carry special meaning only in the listed positions):
 
-```text
-asc   desc   unknowns_first   unknowns_last
-```
+| Position | Contextual keywords |
+| --- | --- |
+| `import_decl` / `suite` `db` import | `as` |
+| `sort_key` | `asc`, `desc`, `unknowns_first`, `unknowns_last` |
+| `window(...)` clauses | `partition`, `sort`, `rows`, `range` |
+| `lock_for_update` / `lock_for_share` | `nowait`, `skip_locked` |
+| `suite` blocks & `test` bodies | `db`, `from`, `test`, `using`, `params`, `seed` |
 
 ### 2.4 Literals
 
@@ -89,7 +93,7 @@ The unit literal is written `()`.
 
 ### 2.5 Field Selectors
 
-Field selectors name a record field in dedicated relational-operation positions (`group_by` and `sort`). They are **syntax-only** and cannot appear as general script or query expressions.
+Field selectors name a record field in dedicated relational- and modification-operation positions (`group_by`, `sort`, `window` `partition`/`sort`, and `on_conflict`). They are **syntax-only** and cannot appear as general script or query expressions.
 
 ```ebnf
 field_selector = ":" IDENT ;
@@ -100,7 +104,7 @@ No whitespace is permitted between `:` and `IDENT`.
 ### 2.6 Punctuation and Operators
 
 ```text
-(  )  {  }  [  ]  ,  ;  :  ::  .  ..  \  |  ->  =>  =
+(  )  {  }  [  ]  ,  ;  :  ::  .  ..  ..=  @  \  |  ->  =>  =
 +  -  *  /  %  !  &  &&  ||  ??
 ==  !=  <  <=  >  >=
 ```
@@ -120,7 +124,8 @@ item           = import_decl
                | DOC_COMMENT* enum_decl
                | DOC_COMMENT* fn_decl
                | DOC_COMMENT* query_decl
-               | DOC_COMMENT* modify_decl ;
+               | DOC_COMMENT* modify_decl
+               | DOC_COMMENT* suite_decl ;
 ```
 
 ### 3.1 Imports
@@ -177,12 +182,32 @@ param          = pattern ":" type_expr ;
 ```
 
 - `fn` defines a script helper function. If `-> type_expr` is omitted, the return type is inferred from the body (a block with no trailing expression and no value-bearing `return` infers `()`).
-- `query` defines a read-only RPC query entry point. Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a relation type `rel R`.
-- `modify` defines a write RPC entry point (`insert` or `update`). Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a modification type `mod int` (affected-row count) or `mod rel R` (when `.returning(...)` is attached).
+- `query` defines an RPC query entry point. Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. It may resolve to `rel R`, `First<R>`, `One<R>`, or any RPC-serializable script value containing zero or more staged relation/row values (see [SEMANTICS.md](./SEMANTICS.md) §2.4).
+- `modify` defines a write RPC entry point (`insert`, `update`, `update_from_join`, or `delete`). Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a modification type `mod int` (affected-row count) or `mod rel R` (when `.returning(...)` is attached).
 - Functions always conceptually take a **single parameter**:
   - `fn f() -> T` desugars to a single parameter of type `()`.
   - `fn f(a: A, b: B) -> T` desugars to a single tuple parameter `(a, b): (A, B)`.
   - `fn f(a: A) -> T` takes a single parameter of type `A`.
+
+### 3.4 Test Suites (`suite`)
+
+```ebnf
+suite_decl     = "suite" IDENT "{" suite_item* "}" ;
+
+suite_item     = "import" type_path ( "as" IDENT )? ";"
+               | db_decl
+               | test_decl ;
+
+db_decl        = "db" IDENT ( "from" type_path )? "{" seed_table* "}" ;
+seed_table     = IDENT "{" ( seed_row ( "," seed_row )* ","? )? "}" ;
+seed_row       = "{" ( IDENT ":" expr ( "," IDENT ":" expr )* ","? )? "}" ;
+
+test_decl      = "test" IDENT "(" param_list? ")" ( "using" type_path )? block
+                 ( "params" "{" ( test_case ( "," test_case )* ","? )? "}" )? ;
+test_case      = STRING_LIT ":" expr ;
+```
+
+`suite` blocks are compiled only when running `rpcql test` / `rpcqlc test` (they are omitted from production `CompiledModule` output). Inside a `suite`, `import` resolves a named `db` fixture (`<mod...>::<suite>::<db>`), `db` declares a seed fixture (optionally extending another via `from`), and `test` declares an isolated test case (optionally parameterized via `params { "case label": expr, ... }`).
 
 ---
 
@@ -211,7 +236,7 @@ primary_type       = named_type
 
 typeof_type        = "typeof" "(" expr ")" ;
 
-named_type         = IDENT type_args? ;
+named_type         = type_path type_args? ;
 type_args          = "<" type_expr ( "," type_expr )* ","? ">" ;
 
 record_type        = "{" ( record_type_field ( "," record_type_field )* ","? )? "}" ;
@@ -236,7 +261,7 @@ type_list          = type_expr ( "," type_expr )* ","? ;
 - `fn(A, B) -> C` desugars to `fn((A, B)) -> C`; `fn() -> C` desugars to `fn(()) -> C`.
 - Multi-parameter relation callbacks use a tuple type: `\(R1, R2) -> bool`.
 - `->` is right-associative: `fn(A) -> fn(B) -> C` parses as `fn(A) -> (fn(B) -> C)`.
-- `Maybe<T>` and `List<T>` use standard `named_type` syntax.
+- `Maybe<T>`, `List<T>`, `First<R>`, and `One<R>` use standard `named_type` syntax.
 
 ---
 
@@ -295,6 +320,7 @@ block          = "{" stmt* expr? "}" ;
 
 stmt           = ";"
                | import_decl
+               | seed_stmt
                | let_stmt
                | var_stmt
                | assign_stmt
@@ -320,6 +346,7 @@ continue_stmt  = "continue" ";" ;
 
 block_expr_stmt = if_expr | match_expr | while_expr | for_expr | block ;
 expr_stmt      = expr ";" ;
+seed_stmt      = "seed" seed_table ";" ;
 ```
 
 - `let` introduces an immutable binding; `var` introduces a mutable binding.
@@ -332,7 +359,7 @@ expr_stmt      = expr ";" ;
 
 rpcql has two syntactic/semantic expression contexts that share core operators and literals:
 
-- **Script expressions** (`expr`): evaluated during the script phase. May contain control flow (`if`, `match`, `while`, `for`), blocks, script lambdas (`fn`), `struct` and `enum` literals, `List` literals, relation values, modification values, and relation/modification operations (`rel.op(...)`, `mod.returning(...)`). May **not** contain standalone record literals or record updates (except as the direct argument to `.insert({ ... })`).
+- **Script expressions** (`expr`): evaluated during the script phase. May contain control flow (`if`, `match`, `while`, `for`), blocks, script lambdas (`fn`), `struct` and `enum` literals, `List` literals, relation values, modification values, and relation/modification operations (`rel.op(...)`, `mod.returning(...)`). May **not** contain standalone record literals or record updates (except as the direct argument to `.insert({ ... })`, or record literals inside `suite` `db`/`seed` rows and `test` bodies).
 - **Query expressions** (`qexpr`): appear inside relation callbacks (`\r -> ...`) and compile into the database query expression. May contain literals, operators, field access, conditional `if`/`else`, host-engine function calls, record literals, and record updates. May **not** contain blocks with statements, `match`, loops (`while`, `for`), `let`/`var`, script lambdas, or `struct`/`enum` literals.
 
 ### 7.1 Operator Precedence and Associativity
@@ -429,7 +456,7 @@ literal        = INT_LIT | FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
 
 **Notes**:
 - For `script_lambda`, a single-expression body uses `->` (e.g. `fn(x) -> x + 1`). When both a return type and a single-expression body are desired, use a block: `fn(x: int) -> int { x + 1 }`. (More precisely: `fn(params) -> expr` and `fn(params) ( "->" type_expr )? block`.)
-- Methods on non-relation/non-modification values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R` (or `mod T` for `on_conflict` and `returning`).
+- Methods on non-relation/non-modification values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R` (or `First<R>` / `One<R>` for `lock_for_update` / `lock_for_share`, or `mod T` for `on_conflict` and `returning`).
 
 ### 7.4 Relation and Modification Operations
 
@@ -466,20 +493,24 @@ Standard `IDENT "(" arg_list? ")"` relation operations in v1 are:
 - `outer_join(other, pred)` and `outer_join(other, pred, proj)`
 - `cross_join(other)` and `cross_join(other, proj)`
 - `filter_join(other, pred)` and `exclude_join(other, pred)`
-- `update(updater)` and `update_from_join(source, pred, updater)`
 - `limit(n)`
 - `offset(n)`
+- `first()` and `one()`
 - `distinct()`
 - `union(other)`
 - `union_all(other)`
 - `intersect(other)`
 - `except(other)`
+- `lock_for_update()` / `lock_for_update(nowait)` / `lock_for_update(skip_locked)` (terminal, `query` only; also valid on `First<R>` / `One<R>`)
+- `lock_for_share()` / `lock_for_share(nowait)` / `lock_for_share(skip_locked)` (terminal, `query` only; also valid on `First<R>` / `One<R>`)
 
-Standard `IDENT "(" arg_list? ")"` modification operations in v1 are (in addition to `insert` above):
+Standard `IDENT "(" arg_list? ")"` modification operations in v1 are (in addition to `insert` and `on_conflict` above):
 - `update(updater)` (where `updater` is a query callback `\R -> R`)
+- `update_from_join(source, pred, updater)` (where `pred: \(R, S) -> Bool3` and `updater: \(R, S) -> R`)
+- `delete()`
 - `returning(proj)` (where `proj` is a query callback `\R -> S`)
 
-`group_by` and `aggregate` require an inline `query_callback` literal (rather than an arbitrary callback expression) so that aggregate-context rules can be checked statically against the grouping keys.
+`group_by`, `aggregate`, and `window` require an inline `query_callback` literal (rather than an arbitrary callback expression) so that aggregate/window-context rules can be checked statically.
 
 ### 7.5 Query Callbacks and Query Expressions
 
@@ -518,7 +549,7 @@ q_primary_expr = literal
 q_call         = IDENT "(" ( qexpr ( "," qexpr )* ","? )? ")" ;
 ```
 
-`q_call` invokes a built-in query-available scalar function (such as `is_unknown`), a built-in aggregate function (only valid in an aggregate context inside `group_by` or `aggregate`), a host-engine scalar function, or a captured `\T -> U` query callback bound in an enclosing script scope (where `cb(a, b)` passes the tuple `(a, b)` and `cb()` passes `()`). User-defined script `fn` calls are not permitted inside `qexpr`.
+`q_call` invokes a built-in query-available scalar function (`is_unknown`, or `cast(expr, T)` where `T` is a dialect scalar type identifier), a built-in aggregate function (only valid in an aggregate or window context), a built-in window function (only valid inside `window(...)`), a host-engine scalar function, or a captured `\T -> U` query callback bound in an enclosing script scope (where `cb(a, b)` passes the tuple `(a, b)` and `cb()` passes `()`). User-defined script `fn` calls are not permitted inside `qexpr`.
 
 ### 7.6 Record Literals and Record Updates
 

@@ -1,227 +1,238 @@
 # rpcql Architecture
 
-This document outlines the Rust workspace layout, crate boundaries, engine-plugin traits, intermediate representations, serialized artifact formats, and implementation roadmap for **rpcql**. For the language specification, see [SYNTAX.md](./SYNTAX.md) and [SEMANTICS.md](./SEMANTICS.md). For the high-level vision, see [README.md](./README.md).
+This document outlines the Rust workspace layout, crate boundaries, engine-plugin model, intermediate representations, serialized artifact formats, runtime integrations, and tooling for **rpcql**. For the language specification, see [SYNTAX.md](./SYNTAX.md) and [SEMANTICS.md](./SEMANTICS.md). For the external backend protocol, see [BACKEND_PROTOCOL.md](./BACKEND_PROTOCOL.md). For the high-level vision, see [README.md](./README.md).
 
 ---
 
 ## 1. End-to-End Pipeline
 
-rpcql separates **offline compilation** (no database connection required) from **two-stage query execution** (script phase followed by query phase):
+rpcql separates **offline compilation** (no database connection required) from **two-stage execution** (script phase followed by database phase):
 
 ```text
-  COMPILE TIME (offline, `rpcqlc`)
-  --------------------------------
-  DDL (.sql) or schema.json ──► Dialect::load_schema ──► Catalog
-                                                            │
+  PROJECT CLI (`rpcql` orchestrates `rpcqlc` + `rpcql-gen` via `rpcql.toml`)
+  --------------------------------------------------------------------------
+  rpcql init | gen | check | test | explain
+
+  COMPILE TIME (offline, `rpcqlc compile`)
+  ----------------------------------------
+  DDL (.sql) or schema.json ──► Backend / Dialect::load_schema_ddl ──► Catalog
+                                                                          │
   entry .rpcql (+ imported modules via ModuleLoader)
         ──► Lexer/Parser ──► Module Graph / Cycle Check ──► Typechecker ◄── Catalog
-                                         │
+                                         │                      (+ Capabilities)
                                          ▼
-                                    Lowering
+                              Analysis & Lowering
                         ┌────────────────┴────────────────┐
                         ▼                                 ▼
-                 interface.json                    CompiledModule
-              (for code generators)       (ScriptIr + schema + footprint)
+                 interface.json                    CompiledModule (.rpcqlc)
+         (for `rpcql-gen` / 3rd-party)       (ScriptIr + schema + footprint)
                                                           │
-                                       (optional, PG) ────┴──► generated .sql
+                                 (optional, PG) ──────────┴──► generated .sql
                                                                (rpcql.modules + wrappers)
 
-  RUNTIME (in host app / SQLite wrapper / Postgres pgrx extension)
-  ----------------------------------------------------------------
-  CompiledModule + RPC args ──► Verify schema (once per content hash)
+  RUNTIME (host app via `rpcql-sqlite` / `rpcql-mysql` / `rpcql-pg-ext` or C ABI)
+  -------------------------------------------------------------------------------
+  CompiledModule + RPC args ──► Verify referenced_schema (once per content hash)
                                      │
                                      ▼
                           Interpreter<R: HostRuntime>
                                      │
+                  ┌──────────────────┼──────────────────┐
+                  ▼                  ▼                  ▼
+           RelGraph (rel)    EvalValueOutput        ModPlan
+          (single query)    (ResultTemplate +    (insert/update/
+                             0..N RelGraphs)    update_from_join/delete)
+                  └──────────────────┼──────────────────┘
                                      ▼
-                          (RelIr, Vec<R::Scalar>)
-                                     │
-                                     ▼
-                  Column pruning + Dialect::lower_to_sql
+                  Column pruning + Dialect::lower_*_to_sql
                                      │
                                      ▼
                    Parameterized SQL + bound params ──► DB Engine
 ```
 
 **Key properties**:
-- The compiler never requires a live database connection.
-- Runtime crates (`rpcql-sqlite`, `rpcql-pg-ext`) do **not** need to re-parse `.rpcql`, re-run typechecking, or re-parse DDL at query time.
+- Compilation never requires a live database connection.
+- Runtime crates (`rpcql-sqlite`, `rpcql-mysql`, `rpcql-pg-ext`) do **not** re-parse `.rpcql`, re-run typechecking, or re-parse DDL at query time.
 - Cross-stage captured values (`S`, `Maybe<S>`, `List<S>`, `List<Maybe<S>>`) remain structured `R::Scalar` parameters all the way to the database driver/SPI — never interpolated into SQL text.
-- Captured `\T -> U` callbacks are eliminated via capture-avoiding AST substitution during the script phase, so `RelIr` contains **no** callbacks when handed to a SQL/relational-algebra backend.
+- Captured `\T -> U` callbacks are eliminated via capture-avoiding AST substitution during the script phase, so `RelGraph` and `ModPlan` contain **no** callbacks when handed to a SQL backend.
+- `suite` test blocks are excluded from production `CompiledModule` output and do not affect `content_hash`.
 
 ---
 
-## 2. Cargo Workspace Layout
+## 2. Repository & Workspace Layout
 
 ```text
 rpcql/
-├── Cargo.toml                  # workspace root (excludes `fuzz` and `rpcql-pg-ext`)
-├── README.md
-├── SYNTAX.md
-├── SEMANTICS.md
-├── ARCHITECTURE.md
-├── TESTING.md
-├── rpcql-core/                 # Shared types, Catalog & schema diff, Dialect & HostRuntime traits,
-│                               #   RelIr, column pruning, SHA-256 hashing (`sha2`),
-│                               #   ScriptIr / CompiledModule, InterfaceSchema (serde)
-├── rpcql-compiler/             # Lexer, parser, AST, pretty-printer, HM typechecker,
-│                               #   projection/footprint analysis, lowering, interface.json emitter
+├── Cargo.toml                  # workspace root (edition 2024)
+├── README.md                   # high-level overview (human-authored)
+├── SYNTAX.md                   # lexical & EBNF grammar
+├── SEMANTICS.md                # staging, type system, operations, and test suites
+├── ARCHITECTURE.md             # this file
+├── BACKEND_PROTOCOL.md         # JSONL subprocess protocol for external backends
+├── TESTING.md                  # local PG/MariaDB/SQLite test setup
+├── rpcql-core/                 # Shared types, Catalog & schema diff, Dialect, Capabilities,
+│                               #   HostRuntime, Backend & BackendRegistry, SubprocessBackend,
+│                               #   ScriptIr, RelGraph, ModPlan, CompiledModule, CompiledTestPlan,
+│                               #   InterfaceSchema, column pruning, SHA-256 hashing (`sha2`)
+├── rpcql-compiler/             # Lexer, parser, AST, pretty-printer, ModuleLoader, HM typechecker,
+│                               #   exhaustiveness, projection/footprint analysis, SemanticIndex,
+│                               #   lowering, interface.json emitter, suite compilation
 ├── rpcql-interp/               # Generic script-phase interpreter: Interpreter<R: HostRuntime>
-├── rpcql-sqlite/               # SQLite Dialect + SQL emitter + rusqlite runtime wrapper
-├── rpcql-pg/                   # Pure-Rust Postgres Dialect + DDL loader + SQL emitter + codegen
-├── rpcql-pg-ext/               # pgrx Postgres extension (thin shell over rpcql-pg + rpcql-interp)
-├── rpcqlc/                     # `rpcqlc` offline compiler binary
-└── fuzz/                       # Standalone `cargo-fuzz` package (AST round-trip fuzzing)
+├── rpcql-sqlite/               # SQLite Dialect + SQL emitter + rusqlite runner + C ABI + test runner
+├── rpcql-pg/                   # Pure-Rust Postgres Dialect + DDL loader + SQL emitter + wrapper codegen
+├── rpcql-pg-ext/               # pgrx Postgres extension (excluded from workspace; own Cargo.lock)
+├── rpcql-mysql/                # Pure-Rust MySQL & MariaDB Dialects + DDL loader + SQL emitter +
+│                               #   MysqlPlanner + C ABI (no TCP client dependency)
+├── rpcqlc/                     # Offline compiler, `suite` test runner (PG/MySQL/SQLite), & `explain` CLI
+├── rpcql-gen/                  # Standalone code generator (zero `rpcql-*` deps; 6 languages)
+├── rpcql/                      # Top-level project CLI (`rpcql.toml` orchestrator; zero `rpcql-*` deps)
+├── rpcql-lsp/                  # Language server (`lsp-server` / `lsp-types`)
+├── {go,java,node,python}/      # Thin FFI wrappers (`rpcqlsqlite` and `rpcqlmysql`) over the C ABIs
+├── examples/                   # 18 car-dealership RPC microservice examples (6 langs × 3 dialects)
+└── fuzz/                       # Standalone `cargo-fuzz` package (excluded from workspace)
 ```
 
-### Crate Dependency Graph
+Each crate also has its own `README.md` describing its responsibilities and interactions with sibling crates.
 
-```text
-                  ┌──────────────┐
-                  │  rpcql-core  │
-                  └──────▲───────┘
-        ┌────────────────┼────────────────┐
-        │                │                │
-┌───────┴───────┐ ┌──────┴───────┐        │
-│rpcql-compiler │ │ rpcql-interp │        │
-└───────▲───────┘ └──▲────────▲──┘        │
-        │            │        │           │
-        │   ┌────────┴───┐    │     ┌─────┴──────┐
-        │   │rpcql-sqlite│    │     │  rpcql-pg  │
-        │   └──────▲─────┘    │     └──▲──────▲──┘
-        │          │          │        │      │
-        └──────────┼──────────┼────────┘      │
-                   │          │               │
-            ┌──────┴──────┐ ┌─┴───────────────┴─┐
-            │   rpcqlc    │ │   rpcql-pg-ext    │
-            │  (rpcqlc)   │ │  (pgrx, SPI)      │
-            └─────────────┘ └───────────────────┘
-```
+### Key Dependency Boundaries
 
-- **`rpcql-interp` depends only on `rpcql-core`**, keeping runtime embeddings small (no parser/typechecker dependency unless a host explicitly adds `rpcql-compiler` for runtime compilation).
-- **`rpcql-pg` is pure Rust** with no `pgrx` dependency, so `rpcqlc` never requires PostgreSQL headers or `cargo-pgrx` to build. (If a client-side Postgres runtime using `tokio-postgres`/`sqlx` is added later — e.g. for managed Postgres services that restrict custom extensions — it can reuse `rpcql-pg` and `rpcql-interp` directly.)
-- **`rpcql-pg-ext` is in `workspace.exclude`** (with its own `Cargo.lock`) so plain `cargo build` and `cargo test` succeed without `cargo-pgrx` or a local PostgreSQL toolchain. See [TESTING.md](./TESTING.md) for extension setup.
+- **`rpcql-interp` depends only on `rpcql-core`**, keeping runtime embeddings small (no parser or typechecker).
+- **`rpcql-pg` is pure Rust** with no `pgrx` or TCP client dependency, so `rpcqlc` and `rpcql-lsp` never require PostgreSQL headers or `cargo-pgrx` to build.
+- **`rpcql-mysql` is pure Rust** with no TCP client dependency — it compiles DDL offline, lowers SQL for both `mysql` and `mariadb`, and acts as a client-side SQL planner (`MysqlPlanner`) paired with whatever MySQL/MariaDB driver the host application uses.
+- **`rpcql-gen` has zero `rpcql-*` dependencies**: it shells out to `rpcqlc` to produce `interface.json` (and `.rpcqlc` for client-side dialects) so third-party code generators have the exact same capabilities as the built-in one.
+- **`rpcql` has zero `rpcql-*` dependencies**: it reads `rpcql.toml` and orchestrates `rpcqlc` and `rpcql-gen` as subprocesses.
+- **`rpcql-pg-ext`, `fuzz`, and `examples/rust/*/car-dealership` are excluded from the workspace** so plain `cargo build` and `cargo test` work without `cargo-pgrx` or example dependencies.
 
 ---
 
 ## 3. Engine Extension Model
 
-Engine "plugins" are **compile-time Rust crates** wired in via traits and Cargo feature flags (rather than runtime `.so` dynamic loading), avoiding Rust's unstable ABI.
+Backends are registered in a **string-keyed `BackendRegistry`** in `rpcql-core` behind the `Backend` trait:
 
-To cleanly separate offline compilation from script-phase execution, the host contract is split into two traits in `rpcql-core`:
+- **In-process built-ins**: `sqlite` (`SqliteDialect`), `postgres` (`PgDialect`), `mysql` (`MysqlDialect`), and `mariadb` (`MariadbDialect`) implement `Backend` directly in Rust.
+- **External backends**: `SubprocessBackend` implements the same `Backend` trait by spawning a configured executable (`backend = "<path>"` in `rpcql.toml` or `--backend <path>`) and speaking **JSONL RPC (protocol version `1`)** over `stdin`/`stdout`. This avoids Rust's unstable ABI and `.so`/DLL loading headaches; see [BACKEND_PROTOCOL.md](./BACKEND_PROTOCOL.md).
 
-### 3.1 `Dialect` (Compile-Time, Pure)
+The compile-time and script-execution contract is split into two traits in `rpcql-core`:
 
-Implemented by each backend (`rpcql-sqlite`, `rpcql-pg`, and a tiny mock dialect for compiler unit tests). Requires no database connection.
+### 3.1 `Dialect` & `Capabilities` (Compile-Time, Pure)
 
-- **Scalar types**: Catalog of supported scalar type names (lowercase, including required `bool` and `int`), literal compatibility rules, `==`/orderability support, numeric/arithmetic operator signatures, and the result type of `avg`.
-- **Schema loading**: Converts backend DDL scripts into a canonical `Catalog` (mapping table names to structural `RecordType`s with nullable columns represented as `Maybe<T>`).
-- **Host functions**: Type signatures of engine-provided scalar functions (e.g. `lower`, `like`, `coalesce`, `now`) and any engine-specific aggregate functions.
-- **SQL lowering**: Lowers `(RelIr, param_metadata)` into parameterized SQL matching the target dialect (placeholder syntax, `NULLS FIRST`/`NULLS LAST`, `IN (...)` vs. `= ANY(...)`, `FALSE` for empty `in []`, `WITH` CTEs, identifier quoting, etc.).
+Requires no database connection. Supplies:
+- **Scalar types**: Lowercase type names (including required `bool` and `int`), literal compatibility, `==`/orderability, numeric/arithmetic operator signatures, `avg` return type, and `can_cast(from, to)`.
+- **`Capabilities`**: Compile-time feature flags checked by both `rpcql-compiler` and `rpcql-lsp` (all default to `true`): `returning`, `full_outer_join`, `targeted_on_conflict`, `framed_ranking_windows`, `row_locking`, and `row_lock_share_modifiers`.
+- **Schema loading**: Converts backend DDL into a canonical `Catalog` (mapping tables to `RecordType`s with nullable columns as `Maybe<T>`, `DEFAULT` and `GENERATED ALWAYS` flags, and custom type names such as PostgreSQL `ENUM`s).
+- **Host functions**: Type signatures for engine-provided scalar functions and custom aggregates.
+- **SQL lowering**: Lowers `RelGraph` and `ModPlan` into parameterized `SqlQuery` strings matching the target dialect (placeholder syntax, `NULLS FIRST`/`NULLS LAST`, `IN (...)` vs. `= ANY(...)`, `WITH` CTEs, identifier quoting, row locking clauses, etc.).
 
 ### 3.2 `HostRuntime` (Script-Phase Execution)
 
-Parameterizes the generic interpreter `Interpreter<R: HostRuntime>` in `rpcql-interp`.
-
-- **`type Scalar: Clone + PartialEq`**: Represents non-`unknown` scalar values for the host engine (core `bool`, `int`, `float`, `string`, plus engine-specific or opaque types such as `uuid`, `timestamp`, `numeric`, `jsonb`).
-- **Literal conversion**: Converts typed literal IR values into `Self::Scalar`.
-- **Scalar operations**: Evaluates unary/binary operators (`+`, `-`, `*`, `/`, `%`, unary `-`, `cmp`) on non-`unknown` `Self::Scalar` values. Opaque types (e.g. `uuid`, `jsonb`) that scripts only pass through as parameters simply don't register script-side arithmetic/ordering in `Dialect` and travel untouched to bound query parameters.
-- **Centralized language semantics**: `Maybe<T>` flattening, Kleene 3-valued logic (`&&`, `||`, `!`, `??`, `is_unknown`, `in`), `struct`/`enum`/`List`/`tuple`, non-null arena pointers (`*T`, `&e`, `*e`), `match` + guards, `if let`, `let ... else`, control flow, callback beta-reduction, and execution budgets are all implemented **once** in `rpcql-interp`. Backends never reimplement 3VL or staging.
+Parameterizes `Interpreter<R: HostRuntime>` in `rpcql-interp`:
+- **`type Scalar: Clone + PartialEq`**: Non-`unknown` scalar values (core primitives plus engine-specific/opaque types such as `uuid`, `timestamptz`, `numeric`, `jsonb`).
+- **Literal conversion, scalar ops, and `eval_cast`**: Evaluates literals, unary/binary operators, comparisons, and `cast(expr, T)` on non-`unknown` scalars.
+- **Centralized language semantics**: `Maybe<T>` flattening, Kleene 3VL (`&&`, `||`, `!`, `??`, `is_unknown`, `in`), `struct`/`enum`/`List`/tuple, non-null arena pointers (`*T`, `&e`, `*e`), `match` + guards, `if let`, `let ... else`, control flow, callback beta-reduction, and execution budgets are implemented **once** in `rpcql-interp`.
 
 ---
 
 ## 4. Core Intermediate Representations
 
-### 4.1 `ScriptIr` and `CompiledModule`
+### 4.1 `ScriptIr`, `CompiledModule`, and `CompiledTestPlan`
 
-- `rpcql-compiler` lowers the typechecked AST into a **typed, name-resolved `ScriptIr`** (local bindings resolved to numeric IDs, patterns checked for exhaustiveness, `Maybe<T>` flattening applied, `typeof(e)` resolved, doc comments extracted).
-- `rpcql-interp` initially executes `ScriptIr` via a **tree-walking evaluator**. Scripts are short-lived and tiny relative to database queries, so tree-walking minimizes complexity; `ScriptIr` can later be swapped for a bytecode VM behind `CompiledModule` without changing any other crate.
-- `CompiledModule` bundles the lowered `ScriptIr` for all `fn` and `query` items, referenced `struct`/`enum` metadata, the resolved dialect identifier, the **full** compile-time `schema` (`Catalog`), and the **`referenced_schema`** footprint (only tables and columns reachable from the module's queries). `CompiledModule::content_hash()` computes a deterministic SHA-256 hex digest over its canonical JSON serialization using the `sha2` crate.
-- **Explicit top-level projections**: `rpcql-compiler` enforces that every top-level `query` returns an explicitly projected column list (constructed via a record literal in `map`, `group_by`, `aggregate`, or a projecting `join`, optionally followed by projection-preserving ops). Unprojected table scans (`SELECT *`) are allowed in intermediate expressions and helper `fn`s, but rejected at top-level query entry points.
+- `rpcql-compiler` loads root-relative multi-file modules via `ModuleLoader` (`FsModuleLoader` or `MemoryModuleLoader`), rejects cycles, and lowers the typechecked AST into a **typed, name-resolved `ScriptIr`**.
+- `CompiledModule` bundles all `ScriptFn`, `ScriptQuery` (including `uses_row_locking: bool`), and `ScriptMod` items, referenced `struct`/`enum` metadata, the resolved dialect name, the **full** compile-time `schema`, and the **`referenced_schema`** footprint. `CompiledModule::content_hash()` computes a deterministic SHA-256 hex digest over canonical JSON serialization (`sha2`).
+- `CompiledTestPlan` (produced by `compile_for_tests`) wraps the `CompiledModule` alongside compiled `suite` declarations (`db` seed fixtures and `test` cases). Production modules never include `suite` code.
+- `SemanticIndex` (populated by `analyze_with_loader`) records resolved symbols, expression types, references, and recovered dot-completion targets for `rpcql-lsp`.
+- `InfType::Materialized` is a compiler-only wrapper used when calling entry points inside `suite` `test` blocks so nominal `struct`/`enum` fields containing `rel`/`First`/`One`/`mod` expose their materialized types (`List`/`Maybe`/record) without altering production `Type` encodings or allowing materialized values to be passed back to helpers expecting raw `rel` fields.
 
-### 4.2 `RelIr` (Query IR)
+### 4.2 `RelGraph` (Query IR) & `EvalValueOutput`
 
-`RelIr` is the canonical, callback-free relational algebra DAG produced by `Interpreter<R>`:
-- **Nodes**: `Scan(table)`, `Filter`, `Map`, `Join` (`Inner`, `Left`, `Right`, `Outer`, `Cross`), `GroupBy`, `Aggregate`, `Sort`, `Limit`, `Offset`, `Distinct`, `SetOp` (`Union`, `UnionAll`, `Intersect`, `Except`).
-- **Expressions (`ScalarIr`)**: Column references (tagged with fresh internal row/binding IDs to avoid capture/name collisions), `Param(usize)` (indexing into the companion `Vec<ParamValue<R::Scalar>>`, covering single scalars, `unknown`, and scalar lists for `in`), literals, `If` (`CASE WHEN`), `Coalesce` (`??`), `In`, `IsUnknown`, operators, scalar function calls, and aggregate calls.
-- **Hygiene & beta-reduction**: Each `\p -> qexpr` assigns fresh internal IDs to its parameters. Calling `cb(arg)` substitutes `arg`'s `ScalarIr` for `cb`'s parameter IDs during the script phase (inlining / call-by-name).
-- **Variable reuse / CTEs**: `RelIr` is stored as a DAG (or arena of nodes indexed by `RelId`), so repeated references to the same `rel` variable share a node ID. The SQL emitter may inline the node or emit a `WITH` CTE.
-- **Column pruning**: Before lowering to SQL, `rpcql_core::compute_needed_cols` walks `RelIr` backwards from the root to drop unreferenced columns from `Scan` and intermediate subqueries (preserving all columns across `Distinct` and deduplicating set ops). Both `rpcql-sqlite` and `rpcql-pg` use this pass so dropping an unused column on a live database does not break SQL execution.
-- **Budgets**: `Interpreter<R>` enforces configurable **step**, **recursion-depth**, **`RelIr`/`ScalarIr` node-count**, and **pointer-arena-cell** budgets, returning a script-phase runtime error before touching the database if any limit is exceeded.
+`RelGraph` is the callback-free relational algebra DAG produced by `Interpreter<R>` (carrying `nodes: Vec<RelNode>`, `root: RelId`, and optional `row_lock: Option<RowLock>`):
+- **Nodes**: `Scan(table)`, `Filter`, `Map`, `Join` (`Inner`, `Left`, `Right`, `Outer`, `Cross`, `Filter`, `Exclude`), `GroupBy`, `Aggregate`, `Window` (with optional `partition_by`, `order_by`, and `WindowFrame`), `Sort`, `Limit`, `Offset`, `Distinct`, `SetOp` (`Union`, `UnionAll`, `Intersect`, `Except`).
+- **Expressions (`ScalarIr`)**: Column references tagged with fresh `RowId`s, `Param(usize)`, literals, `Cast`, `If` (`CASE WHEN`), `Coalesce` (`??`), `In`, `IsUnknown`, operators, scalar function calls, aggregate calls, and window calls.
+- **Composite & single-row returns (`EvalValueOutput`)**: Non-`rel` query returns (including `First<R>`, `One<R>`, and arbitrary structs/enums/tuples/lists/Maybes containing staged queries) evaluate into a `ResultTemplate` paired with an ordered `Vec<PlannedQuerySlot>` (each carrying a `RelGraph`, `RowCardinality`, and row type) and shared `params`. Runtimes execute each slot sequentially in declaration order and splice the materialized results back into the template.
+- **Variable reuse / CTEs**: Repeated references to a `rel` variable share a `RelId`; SQL emitters turn shared non-`Scan` nodes (refcount ≥ 2) into `WITH` CTEs.
+- **Column pruning**: `rpcql_core::compute_needed_cols` walks `RelGraph` backwards from the root to drop unreferenced columns from scans and intermediate subqueries (preserving all columns across `Distinct` and deduplicating set ops).
+- **Budgets**: `Interpreter<R>` enforces configurable **step**, **recursion-depth**, **AST-node**, **arena-cell**, and **`max_queries`** (default `128`) budgets.
+
+### 4.3 `ModPlan` (Modification IR)
+
+`ModPlan` represents a single pending modification against `table`:
+- `InsertValues` (single row literal), `InsertMany` (bulk `List<Struct>`; empty list lowers to `None` / no SQL), `InsertRel` (`INSERT ... SELECT` from a `RelGraph`) — each with an optional `OnConflictClause` (`DoNothing` or `DoUpdate`).
+- `Update` — `predicates`, `exists_filters: Vec<ModExistsFilter>` (from `.filter_join` / `.exclude_join`), optional `from: Option<Box<ModUpdateFrom>>` (from `.update_from_join`), `assignments` (empty dynamic updater lowers to `None` / no SQL), and target `row: RowId`.
+- `Delete` — `predicates` and `exists_filters: Vec<ModExistsFilter>`.
+- Optional `ReturningClause` (`row`, `proj`, `row_type`).
+- `Value::Mod` stores `Box<ModPlan>` to keep `Value<S>` compact on the interpreter stack.
 
 ---
 
 ## 5. Offline Schema Loading & Runtime Verification
 
-`rpcqlc` accepts schema definitions via:
+`rpcqlc` and `rpcql-lsp` load schema definitions without a live server via:
 
-1. **SQLite DDL**: Using `rusqlite` (bundled), executes the DDL script against `Connection::open_in_memory()` and calls `introspect_connection` (`sqlite_master` + `PRAGMA table_info(...)`). This stays completely offline, matches SQLite's exact DDL semantics, and is reused at runtime for live schema verification.
-2. **Postgres DDL**: Pure-Rust offline DDL interpreter using `sqlparser-rs` (`PostgreSqlDialect`) that replays `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, and `CREATE TYPE ... AS ENUM` (mapped to `text`) into a `Catalog` without a database connection. It shares its type-name mapping with live `pg_catalog` introspection (`PG_INTROSPECT_SQL`). Schema qualifiers are currently normalized to unqualified table names (e.g. `public.users` → `users`), and same-name collisions across schemas within the same DDL are rejected.
-3. **Canonical `schema.json`**: A dialect-independent JSON representation of `Catalog`, validated against `FORMAT_VERSION` on load.
+1. **SQLite DDL**: Executes DDL against an in-memory `rusqlite::Connection` and introspects `sqlite_master` + `PRAGMA table_info(...)` / `table_xinfo(...)`.
+2. **PostgreSQL DDL**: Pure-Rust `sqlparser-rs` (`PostgreSqlDialect`) interpreter handling `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `DEFAULT`, `GENERATED ALWAYS`, and `CREATE TYPE ... AS ENUM` (mapped to `text` with `custom_types` recorded). Shares type mappings with live `pg_catalog` introspection.
+3. **MySQL / MariaDB DDL**: Pure-Rust `sqlparser-rs` (`MySqlDialect`) interpreter handling `CREATE TABLE`, `AUTO_INCREMENT`, `ENUM`, generated columns, `ALTER TABLE`, and backtick-quoted identifiers. Shared between `MysqlDialect` and `MariadbDialect`.
+4. **Canonical `schema.json`**: Dialect-independent JSON representation of `Catalog`, validated against `FORMAT_VERSION`.
+5. **External backend `load_ddl`**: Delegated over the JSONL protocol when `backend` is configured.
 
 ### Runtime Schema Verification
 
-To catch schema drift without breaking rolling deployments, runtimes verify `module.referenced_schema` against the live database using a single compatibility check (`Catalog::verify_against`):
-
-- **Allowed**: Extra tables in the database, extra columns on existing tables (`ALTER TABLE ... ADD COLUMN`), changes to unreferenced tables/columns, and safe nullability narrowing (`Maybe<T>` → `T`, e.g. `SET NOT NULL`).
-- **Rejected (fail-fast)**: Missing tables, missing referenced columns, incompatible base types, and unsafe nullability widening (`T` → `Maybe<T>`).
-- **Full-schema diagnostic hint**: On PostgreSQL mismatch, the error path also diffs the full `module.schema` against `pg_catalog` and notes any additional differences to help spot offline DDL-interpreter misalignment (with zero extra work on the happy path).
+Runtimes verify `module.referenced_schema` against the live database once per `content_hash` via `Catalog::verify_against`:
+- **Allowed**: Extra tables, extra columns, changes to unreferenced tables/columns, and safe nullability narrowing (`Maybe<T>` → `T`).
+- **Rejected**: Missing tables, missing referenced columns, incompatible base types, and unsafe nullability widening (`T` → `Maybe<T>`).
+- On PostgreSQL mismatch, the error path also diffs the full `module.schema` against `pg_catalog` for additional diagnostic context.
 
 ---
 
 ## 6. Serialized Artifacts & Versioning
 
-Every serialized artifact includes a top-level integer `format_version` field from day one.
-
-> **Versioning policy**: All formats start at **`format_version: 0`**. While in version 0 (pre-release), schemas and encodings may break freely without backwards compatibility or migration paths. Strict backwards-compatibility guarantees begin at version 1.
+Every serialized artifact includes a top-level integer `format_version` (currently **`0`**, pre-release — formats may break freely until `1`).
 
 | Artifact | Producer → Consumer | Purpose |
 | --- | --- | --- |
-| `schema.json` | User/tooling → `rpcqlc` | Optional canonical table catalog input |
-| `interface.json` | `rpcqlc` → code generators | Resolved public interface: every `query` (name, `///` docs, params, concrete return `rel R`) plus all referenced `struct`s and `enum`s (including field/variant types and `///` docs) |
-| `CompiledModule` | `rpcqlc` → `rpcql-sqlite` / `rpcql-pg-ext` | Serialized, pre-typechecked `ScriptIr`, dialect tag, full `schema`, and `referenced_schema` (identified by SHA-256 `content_hash()`) |
-| `*.sql` (optional, PG) | `rpcqlc` → Postgres database | Inserts the module into `rpcql.modules (name, content_hash, format_version, payload)` and emits typed `CREATE OR REPLACE FUNCTION ... RETURNS TABLE(...)` wrappers referencing `rpcql._exec` (in `rpcql` or, with `--pg-versioned`, `rpcql_<hash12>`) |
-
-*(For `CompiledModule`, `serde` with JSON is convenient during early debugging, and a compact binary encoding like `postcard` can be added once stabilized.)*
+| `schema.json` | User/tooling → `rpcqlc` | Optional canonical `Catalog` input |
+| `interface.json` | `rpcqlc` → `rpcql-gen` / 3rd-party generators | Resolved public interface: all exported `query` and `modify` entry points (with module path, `///` docs, params, return type) plus transitively referenced `struct`s and `enum`s |
+| `*.rpcqlc` (`CompiledModule`) | `rpcqlc` → `rpcql-sqlite` / `rpcql-mysql` | Pre-typechecked `ScriptIr`, dialect tag, full `schema`, and `referenced_schema` (identified by `content_hash()`) |
+| `*.sql` (PG) | `rpcqlc` → Postgres database | Inserts the module into `rpcql.modules` and emits typed `CREATE OR REPLACE FUNCTION` wrappers (in `rpcql` or, with `--pg-versioned`, `rpcql_<hash12>`) |
 
 ---
 
 ## 7. Engine Integrations
 
-### 7.1 `rpcql-sqlite` (Embedded Rust Library)
+### 7.1 `rpcql-sqlite`
 
-- Exposes `SqliteRunner` wrapping `rusqlite::Connection` that executes named `query` entry points from a `CompiledModule`.
-- Checks `format_version`, `dialect == "sqlite"`, and `referenced_schema` against the open connection once per module `content_hash` (with an explicit `verify_schema` method).
-- Prunes unread columns via `compute_needed_cols` and emits `?1, ?2, ...` positional parameters, `IN (?1, ?2, ...)` (`0` for empty `in []`), `LIMIT -1 OFFSET` for bare `offset`, `NULLS FIRST`/`NULLS LAST`, and `WITH` CTEs.
-- Since SQLite does not have stored procedures, applications invoke queries directly through the Rust crate (or generated typed wrappers backed by it).
+- Exposes `SqliteRunner` wrapping `rusqlite::Connection` for executing queries (flat or composite `EvalValueOutput`), modifications, `explain`, and `suite` tests, plus a C ABI (`librpcql_sqlite`) wrapped by `go/rpcqlsqlite`, `java/rpcqlsqlite`, `node/rpcqlsqlite`, and `python/rpcqlsqlite`.
+- Emits `?1, ?2, ...` positional parameters, `IN (...)` (`0` for empty `in []`), `LIMIT -1 OFFSET`, `NULLS FIRST`/`NULLS LAST`, `UPDATE ... SET ... FROM (...)`, `RETURNING`, and `WITH` CTEs. Rejects row locking at compile time.
 
-### 7.2 `rpcql-pg` + `rpcql-pg-ext` (PostgreSQL Extension)
+### 7.2 `rpcql-pg` + `rpcql-pg-ext`
 
-- Built on **[`pgrx`](https://github.com/pgcentralfoundation/pgrx)** (pinned to `0.20.1`, `pg15`–`pg19` features, default `pg19`).
-- Stores compiled modules in `rpcql.modules (name, content_hash, format_version, payload)` with `PRIMARY KEY (name, content_hash)` (`ON CONFLICT DO NOTHING`) so older module versions remain intact during rollouts.
-- Exposes `rpcql._exec(module_name, content_hash, query_name, args)` and `rpcql.check_schema(module_name, content_hash)` (which forces a live re-check and updates/evicts the cache).
-- **Transaction-safe per-backend cache**: `rpcql-pg-ext` caches verified, deserialized `Rc<CompiledModule>` entries in a `thread_local!` keyed by `(name, content_hash)` lazily on first use (not in `_PG_init()`, which has no database connection under `shared_preload_libraries`). Entries stay in `pending` until `PgXactCallbackEvent::Commit` and are discarded on `Abort` so rolled-back transactions cannot poison the cache.
-- **Typed parameter binding & budgets**: `rpcql-pg` prunes unread columns, emits `$1, $2, ...` placeholders with `CAST($k AS <PG_TYPE>)` for non-primitive scalars and `Maybe<T>` parameters, `CAST($k AS <PG_TYPE>[])` for `= ANY(...)` (`FALSE` for empty `in []`), casts `text`-mapped columns (including PostgreSQL `ENUM`s and `varchar`) to `TEXT` at scan time so `TEXTOID` SPI bindings work uniformly with no `unsafe`, and decodes PostgreSQL `\x...` `bytea` hex strings. `_PG_init()` registers `Userset` GUCs (`rpcql.max_steps`, `rpcql.max_call_depth`, `rpcql.max_ast_nodes`, `rpcql.max_arena_cells`).
-- **Generated wrappers & rollout versioning**: Because `rpcql` scripts can produce dynamic query shapes (loops/branches), `rpcqlc --pg-sql-out` generates `.sql` `CREATE OR REPLACE FUNCTION` wrappers delegating to `rpcql._exec` and returning typed rows matching `RETURNS TABLE(...)`. Passing `--pg-versioned` places wrappers in a content-hash schema `rpcql_<hash12>` so old and new return shapes can coexist side-by-side without `DROP FUNCTION` downtime.
+- Built on **`pgrx`** (`pg15`–`pg19` features). Stores compiled modules in `rpcql.modules (name, content_hash, format_version, payload)` (`ON CONFLICT DO NOTHING`).
+- Exposes `rpcql._exec` / `rpcql._exec_value` (`STABLE`, read-only `Spi::connect`) and `rpcql._exec_volatile` / `rpcql._exec_value_volatile` (`VOLATILE`, mutable `Spi::connect_mut`, used for queries containing `.lock_for_update` / `.lock_for_share`), plus `rpcql._exec_mod` / `rpcql._exec_mod_count` / `rpcql.check_schema`.
+- **Transaction-safe per-backend cache**: Lazily caches verified `Rc<CompiledModule>` entries per `(name, content_hash)` in a `thread_local!`; entries remain `pending` until `PgXactCallbackEvent::Commit` and are discarded on `Abort`.
+- **Typed parameters & `ENUM`s**: Emits `$1, $2, ...` with `CAST($k AS <PG_TYPE>)` for non-primitives/`Maybe<T>`, `= ANY(CAST($k AS <PG_TYPE>[]))` (`FALSE` for empty `in []`), `CAST(... AS TEXT)` on text/enum scan reads, and `CAST(... AS "<enum>")` on write assignments via `lower_mod_with_catalog` (used by `rpcql-pg-ext`, `rpcqlc test`, and `rpcqlc explain`). Decodes `\x...` `bytea` hex strings and registers `Userset` GUCs for interpreter budgets.
+- **Versioned wrappers**: `--pg-versioned` places `CREATE OR REPLACE FUNCTION` wrappers in `rpcql_<hash12>` so old and new return shapes coexist during rolling deploys.
+
+### 7.3 `rpcql-mysql` (MySQL 8+ & MariaDB 10.6+)
+
+- Pure-Rust client-side SQL planner (`MysqlPlanner`) exposing `plan_query_json`, `plan_query_value_json`, and `plan_mod_json`, plus a C ABI (`librpcql_mysql`) wrapped by `go/rpcqlmysql`, `java/rpcqlmysql`, `node/rpcqlmysql`, and `python/rpcqlmysql`. Applications execute the emitted SQL directly on their chosen driver (and handle transactions directly on their connection/pool).
+- Houses both **`MysqlDialect`** (`"mysql"`, MySQL 8+) and **`MariadbDialect`** (`"mariadb"`, MariaDB 10.6+). `MysqlPlanner` selects the flavor automatically from `module.dialect`, so both share the DDL parser, C ABI, FFI wrappers, and `rpcql-gen` client templates.
+- Both set `returning = false`, `full_outer_join = false`, `targeted_on_conflict = false`, `framed_ranking_windows = false`, and `row_locking = true`. They differ on `row_lock_share_modifiers`: `mysql` (`true`) emits `FOR SHARE [NOWAIT | SKIP LOCKED]`, while `mariadb` (`false`) emits `LOCK IN SHARE MODE` for bare `lock_for_share()` and rejects `nowait`/`skip_locked` on `lock_for_share` at compile time. Both emit `UPDATE t INNER JOIN (...) ON (...) SET t.col = ...` for `update_from_join` with parameters ordered to match `?` placeholders.
 
 ---
 
-## 8. Implementation Status
+## 8. Tooling & Code Generation
 
-All four initial roadmap stages are implemented:
-
-1. **Stage 1 — `rpcql-core` + `rpcql-compiler` (done)**: Types, `Catalog` + compatibility diffing, `Dialect`, `HostRuntime`, `RelIr`, column pruning, SHA-256 hashing (`sha2`), `ScriptIr`, `InterfaceSchema` (`format_version: 0`), lexer/parser/AST/pretty-printer (with `proptest` and `cargo-fuzz` round-trip targets), HM typechecker, explicit top-level projection enforcement, `referenced_schema` collection, lowering, and `interface.json` emission.
-2. **Stage 2 — `rpcql-interp` (done)**: Generic `Interpreter<R: HostRuntime>` with Kleene 3VL, `in`, non-null arena pointers, `match` + guards, `if let`, `let ... else`, capture-avoiding callback beta-reduction, and step/recursion/AST-node/arena-cell budgets.
-3. **Stage 3 — `rpcql-sqlite` + `rpcqlc` (done)**: SQLite `Dialect`, shared column pruning, `SqliteRunner` with live schema verification, and `rpcqlc` CLI (`--dialect sqlite|postgres`, `--ddl`, `--schema-json`, `--interface-out`, `--module-out`, `--pg-sql-out`, `--pg-versioned`).
-4. **Stage 4 — `rpcql-pg` + `rpcql-pg-ext` (done)**: Pure-Rust Postgres `Dialect` (`sqlparser-rs` DDL interpreter, typed SQL lowering, `bytea` hex decoding, `pg_catalog` verification, versioned wrapper codegen) and `pgrx 0.20.1` extension verified against PostgreSQL 19.
+- **`rpcqlc`**: Low-level CLI with `compile`, `test` (runs `suite` tests against SQLite, PostgreSQL, MySQL/MariaDB, or external backends), and `explain` (prints lowered SQL, bound params, and optional live `EXPLAIN` output; supports `--sql-only`, `--args`, `--args-file`, `--db-url`).
+- **`rpcql-gen`**: Standalone code generator with zero `rpcql-*` dependencies. Generates minimal, idiomatic typed RPC client stubs (no dynamic parameter binding) for **Rust**, **Go**, **Python**, **Java**, **Kotlin**, and **TypeScript** across `sqlite`, `postgres`, `mysql`, and `mariadb` (with `"mariadb"` sharing the MySQL emitters). Supports modular output matching `interface.json` module paths, composite/single-row query returns, and custom scalar type mappings.
+- **`rpcql`**: Top-level project CLI driven by `rpcql.toml` (single `entry = "rpcql/queries.rpcql"`, `dialect`, optional `backend`, `schema`, `[codegen]`, `[postgres]`). Provides `init`, `gen` (with `--check` and safe staging/stale-file cleanup), `check`, `test`, and `explain`.
+- **`rpcql-lsp`**: Batch language server built on `lsp-server` and `lsp-types`, supporting diagnostics, semantic tokens (including contextual `suite` keywords), hover, completions (including `rel`/record/struct fields and materialized test structs), goto definition, cross-file find references and rename, inlay hints, document symbols, and signature help. Automatically discovers `rpcql.toml` and resolves built-in dialects or external `SubprocessBackend`s.
 
 ---
 
 ## 9. Deferred Implementation Decisions
 
-- Final binary wire format for `CompiledModule` (currently `serde_json` for inspectability; evaluate `postcard` later).
-- Exact CTE materialization heuristic for shared `RelIr` nodes (currently every shared non-`Scan` node with refcount ≥ 2 becomes a `WITH` CTE).
-- Straight-line `LANGUAGE SQL` fast-path emission for non-dynamic Postgres queries.
-- Optional client-side Postgres runtime crate (`tokio-postgres`/`sqlx`) for managed Postgres deployments without custom extensions.
-- Schema-qualified `import schema::<ns>::<table>;` syntax for disambiguating identically named tables across Postgres schemas.
-- Code generators consuming `interface.json` (e.g. Rust/TypeScript/Go client stubs).
+- Compact binary wire format for `CompiledModule` (currently `serde_json` for inspectability; evaluate `postcard` later).
+- Straight-line `LANGUAGE SQL` fast-path emission for non-dynamic PostgreSQL queries.
+- Optional client-side PostgreSQL runtime crate (for managed Postgres environments that disallow custom extensions).
+- MySQL 8 automatic double-wrapping for self-referencing `UPDATE`/`DELETE` subqueries (`ERROR 1093`).
+- `rpcql fmt` CLI wrapping the existing pretty-printer, and a TextMate grammar for non-LSP editors.
+- Tighter per-dialect `Dialect::can_cast` matrices (and scalar `type` alias resolution in `cast`).
+- Schema-qualified `import schema::<ns>::<table>;` syntax for disambiguating identically named tables across schemas.
