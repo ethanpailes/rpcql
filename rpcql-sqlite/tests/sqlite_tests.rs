@@ -1235,3 +1235,167 @@ fn sqlite_rejects_row_locking_at_compile_time() {
         "{errs:?}"
     );
 }
+
+#[test]
+fn suite_tests_materialize_composite_struct_and_enum_query_returns() {
+    let ddl = r#"
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL);
+"#;
+    let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+struct Tag {
+    label: text,
+}
+
+struct Inner {
+    rows: rel { id: int, amount: int },
+}
+
+enum Outcome {
+    Empty,
+    Found(rel { id: int }),
+    Detailed { pick: First<{ id: int }> },
+}
+
+struct Dashboard {
+    owner: One<{ id: int, name: text }>,
+    orders: rel { id: int, amount: int },
+    top_order: First<{ id: int }>,
+    nested: Inner,
+    tag: Tag,
+}
+
+query get_dashboard(uid: int) -> Dashboard {
+    Dashboard {
+        owner: schema::users.filter(\u -> u.id == uid).map(\u -> { id: u.id, name: u.name }).one(),
+        orders: schema::orders.filter(\o -> o.user_id == uid).sort(:id asc).map(\o -> { id: o.id, amount: o.amount }),
+        top_order: schema::orders.filter(\o -> o.user_id == uid).sort(:amount desc).map(\o -> { id: o.id }).first(),
+        nested: Inner {
+            rows: schema::orders.filter(\o -> o.user_id == uid).sort(:id asc).map(\o -> { id: o.id, amount: o.amount }),
+        },
+        tag: Tag { label: "ok" },
+    }
+}
+
+query get_outcome(kind: int) -> Outcome {
+    if kind == 0 {
+        Outcome::Empty
+    } else if kind == 1 {
+        Outcome::Found(schema::orders.sort(:id asc).map(\o -> { id: o.id }))
+    } else {
+        Outcome::Detailed {
+            pick: schema::orders.sort(:amount desc).map(\o -> { id: o.id }).first(),
+        }
+    }
+}
+
+query get_pair() -> (rel { id: int }, First<{ id: int }>) {
+    (
+        schema::users.sort(:id asc).map(\u -> { id: u.id }),
+        schema::orders.sort(:amount desc).map(\o -> { id: o.id }).first(),
+    )
+}
+
+query get_tag() -> Tag {
+    Tag { label: "plain" }
+}
+
+suite composite_tests {
+    db base {
+        users {
+            { id: 1, name: "alice" },
+            { id: 2, name: "bob" },
+        }
+        orders {
+            { id: 10, user_id: 1, amount: 50 },
+            { id: 11, user_id: 1, amount: 120 },
+        }
+    }
+
+    test struct_fields_and_destructuring() using base {
+        let dash = get_dashboard(1);
+        assert_eq(dash.owner.name, "alice");
+        assert_eq(dash.orders, [{ id: 10, amount: 50 }, { id: 11, amount: 120 }]);
+        assert_eq(dash.top_order, { id: 11 });
+        assert_eq(dash.nested.rows, [{ id: 10, amount: 50 }, { id: 11, amount: 120 }]);
+        assert_eq(dash.tag, Tag { label: "ok" });
+
+        // `First<R>` materialized as `Maybe<R>` supports `if let` and `unknown`.
+        if let pick = dash.top_order {
+            assert_eq(pick.id, 11);
+        } else {
+            assert(false, "expected top order");
+        }
+        let bob = get_dashboard(2);
+        assert_eq(bob.orders, []);
+        assert_eq(bob.top_order, unknown);
+
+        // Struct destructuring binds materialized field types.
+        let Dashboard { orders, top_order, .. } = dash;
+        assert_eq(len(orders), 2);
+        assert_ne(top_order, unknown);
+
+        // Struct literal expected-type materialization works in `assert_eq`.
+        assert_eq(bob, Dashboard {
+            owner: { id: 2, name: "bob" },
+            orders: [],
+            top_order: unknown,
+            nested: Inner { rows: [] },
+            tag: Tag { label: "ok" },
+        });
+    }
+
+    test enum_record_and_plain_struct() using base {
+        assert_eq(get_outcome(0), Outcome::Empty);
+        assert_eq(get_outcome(1), Outcome::Found([{ id: 10 }, { id: 11 }]));
+        assert_eq(get_outcome(2), Outcome::Detailed { pick: { id: 11 } });
+
+        match get_outcome(1) {
+            Outcome::Empty => assert(false),
+            Outcome::Found(rows) => assert_eq(len(rows), 2),
+            Outcome::Detailed { pick } => assert_eq(pick, unknown),
+        }
+
+        let (ids, top) = get_pair();
+        assert_eq(ids, [{ id: 1 }, { id: 2 }]);
+        assert_eq(top, { id: 11 });
+        assert_eq(get_tag(), Tag { label: "plain" });
+
+        // Exhaustive match on a `First<R>` field inside a materialized struct.
+        match get_dashboard(2) {
+            Dashboard { top_order: unknown, .. } => {}
+            Dashboard { top_order: _, .. } => assert(false),
+        }
+    }
+}
+"#;
+    let loader = rpcql_compiler::MemoryModuleLoader::new();
+    let plan = rpcql_compiler::compile_for_tests(src, vec![], &loader, &cat, &SqliteDialect)
+        .unwrap_or_else(|errs| {
+            panic!(
+                "compile_for_tests failed:\n{}",
+                errs.iter().map(|e| e.format(src)).collect::<Vec<_>>().join("\n")
+            )
+        });
+    let summary = rpcql_sqlite::run_test_plan(&plan, ddl, None).unwrap();
+    assert_eq!(summary.passed, 2, "{:#?}", summary.outcomes);
+    assert_eq!(summary.failed, 0, "{:#?}", summary.outcomes);
+
+    // Passing a materialized struct to a helper expecting a raw `rel` struct is rejected,
+    // and calling `.filter` on a materialized `rel` field is rejected.
+    for (bad_body, needle) in [
+        ("let _ = consume_raw(get_dashboard(1));", "type mismatch"),
+        ("let _ = get_dashboard(1).orders.filter(\\o -> o.id == 10);", "requires a relation"),
+    ] {
+        let bad = format!(
+            "{src}\nfn consume_raw(d: Dashboard) -> int {{ 0 }}\nsuite bad_s {{ test t() {{ {bad_body} }} }}\n"
+        );
+        let errs = rpcql_compiler::compile_for_tests(&bad, vec![], &loader, &cat, &SqliteDialect)
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains(needle)),
+            "expected `{needle}` for `{bad_body}`, got: {errs:?}"
+        );
+    }
+}

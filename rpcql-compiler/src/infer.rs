@@ -26,6 +26,10 @@ pub enum InfType {
     First(Box<InfType>),
     One(Box<InfType>),
     Mod(Box<InfType>),
+    /// Nominal `Struct` or `Enum` whose query-typed fields (`rel`, `First`, `One`, `mod`) have
+    /// been materialized to `List` / `Maybe` / record values after executing an entry point in a
+    /// `suite` test.
+    Materialized(Box<InfType>),
     Ptr(Box<InfType>),
     Fn {
         param: Box<InfType>,
@@ -80,6 +84,13 @@ impl InfType {
 
     pub fn mod_ty(inner: InfType) -> Self {
         InfType::Mod(Box::new(inner))
+    }
+
+    pub fn materialized(inner: InfType) -> Self {
+        match inner {
+            InfType::Materialized(_) | InfType::Error => inner,
+            other => InfType::Materialized(Box::new(other)),
+        }
     }
 
     pub fn from_core(ty: &Type) -> Self {
@@ -138,6 +149,7 @@ impl InfType {
             InfType::First(t) => InfType::first(t.substitute_params(args)),
             InfType::One(t) => InfType::one(t.substitute_params(args)),
             InfType::Mod(t) => InfType::mod_ty(t.substitute_params(args)),
+            InfType::Materialized(t) => InfType::materialized(t.substitute_params(args)),
             InfType::Ptr(t) => InfType::Ptr(Box::new(t.substitute_params(args))),
             InfType::Tuple(ts) => {
                 InfType::Tuple(ts.iter().map(|t| t.substitute_params(args)).collect())
@@ -218,6 +230,7 @@ impl TypeCtx {
             InfType::First(t) => InfType::first(self.deep_resolve(&t)),
             InfType::One(t) => InfType::one(self.deep_resolve(&t)),
             InfType::Mod(t) => InfType::mod_ty(self.deep_resolve(&t)),
+            InfType::Materialized(t) => InfType::materialized(self.deep_resolve(&t)),
             InfType::Ptr(t) => InfType::Ptr(Box::new(self.deep_resolve(&t))),
             InfType::Tuple(ts) => {
                 InfType::Tuple(ts.iter().map(|t| self.deep_resolve(t)).collect())
@@ -259,6 +272,7 @@ impl TypeCtx {
             | InfType::First(t)
             | InfType::One(t)
             | InfType::Mod(t)
+            | InfType::Materialized(t)
             | InfType::Ptr(t) => self.occurs(var, &t),
             InfType::Tuple(ts) => ts.iter().any(|t| self.occurs(var, t)),
             InfType::Struct { args, .. } | InfType::Enum { args, .. } => {
@@ -301,6 +315,7 @@ impl TypeCtx {
             (InfType::First(x), InfType::First(y)) => self.unify(&x, &y),
             (InfType::One(x), InfType::One(y)) => self.unify(&x, &y),
             (InfType::Mod(x), InfType::Mod(y)) => self.unify(&x, &y),
+            (InfType::Materialized(x), InfType::Materialized(y)) => self.unify(&x, &y),
             (InfType::Ptr(x), InfType::Ptr(y)) => self.unify(&x, &y),
             (InfType::Tuple(xs), InfType::Tuple(ys)) if xs.len() == ys.len() => {
                 for (x, y) in xs.iter().zip(ys.iter()) {
@@ -513,6 +528,7 @@ impl TypeCtx {
             }
             InfType::Rel(r) => Ok(Type::rel(self.to_core_inner(r)?)),
             InfType::First(r) => Ok(Type::first(self.to_core_inner(r)?)),
+            InfType::Materialized(t) => self.to_core_inner(t),
             InfType::One(r) => Ok(Type::one(self.to_core_inner(r)?)),
             InfType::Mod(t) => Ok(Type::mod_ty(self.to_core_inner(t)?)),
             InfType::Ptr(t) => Ok(Type::Ptr(Box::new(self.to_core_inner(t)?))),
@@ -543,6 +559,7 @@ impl TypeCtx {
             InfType::First(t) => InfType::first(self.peek_deep_resolve(t)),
             InfType::One(t) => InfType::one(self.peek_deep_resolve(t)),
             InfType::Mod(t) => InfType::mod_ty(self.peek_deep_resolve(t)),
+            InfType::Materialized(t) => InfType::materialized(self.peek_deep_resolve(t)),
             InfType::Ptr(t) => InfType::Ptr(Box::new(self.peek_deep_resolve(t))),
             InfType::Tuple(ts) => {
                 InfType::Tuple(ts.iter().map(|t| self.peek_deep_resolve(t)).collect())
@@ -629,6 +646,7 @@ impl fmt::Display for InfType {
             InfType::First(r) => write!(f, "First<{r}>"),
             InfType::One(r) => write!(f, "One<{r}>"),
             InfType::Mod(t) => write!(f, "mod {t}"),
+            InfType::Materialized(t) => write!(f, "materialized {t}"),
             InfType::Ptr(t) => write!(f, "*{t}"),
             InfType::Fn { param, ret } => write!(f, "fn({param}) -> {ret}"),
             InfType::Callback { param, ret } => write!(f, "\\{param} -> {ret}"),

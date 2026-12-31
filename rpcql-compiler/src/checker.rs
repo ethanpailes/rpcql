@@ -653,6 +653,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             InfType::First(r) => Type::first(self.encode_resolved(r, span)),
             InfType::One(r) => Type::one(self.encode_resolved(r, span)),
             InfType::Mod(t) => Type::mod_ty(self.encode_resolved(t, span)),
+            InfType::Materialized(t) => self.encode_resolved(t, span),
             InfType::Ptr(t) => Type::Ptr(Box::new(self.encode_resolved(t, span))),
             InfType::Fn { param, ret } => Type::Fn {
                 param: Box::new(self.encode_resolved(param, span)),
@@ -3406,7 +3407,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
                 let prefix = &path.segments[..path.segments.len() - 1];
                 let member = path.last();
-                let Some((eid, def, args, enum_span)) =
+                let Some((eid, def, args, enum_span, _is_mat)) =
                     self.resolve_enum_for_pattern(prefix, &resolved, pat.span)
                 else {
                     return PatternIr::Wildcard;
@@ -3433,7 +3434,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
                 let prefix = &path.segments[..path.segments.len() - 1];
                 let member = path.last();
-                let Some((eid, def, args, enum_span)) =
+                let Some((eid, def, args, enum_span, is_mat)) =
                     self.resolve_enum_for_pattern(prefix, &resolved, pat.span)
                 else {
                     return PatternIr::Wildcard;
@@ -3461,7 +3462,10 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
                 let mut irs = Vec::new();
                 for (e, vt) in elems.iter().zip(vtys.iter()) {
-                    let it = InfType::from_core(vt).substitute_params(&args);
+                    let mut it = InfType::from_core(vt).substitute_params(&args);
+                    if is_mat {
+                        it = self.materialize_inf_type(it);
+                    }
                     irs.push(self.check_pattern(e, &it, mutable, bindings, reuse_ids));
                 }
                 PatternIr::EnumVariant {
@@ -3511,9 +3515,13 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         name: def.name.clone(),
                         args: args.clone(),
                     };
-                    let target = match &resolved {
-                        InfType::Maybe(inner) => self.tctx.resolve(inner),
-                        other => other.clone(),
+                    let (target, is_mat) = match &resolved {
+                        InfType::Maybe(inner) => match self.tctx.resolve(inner) {
+                            InfType::Materialized(m) => (self.tctx.resolve(&m), true),
+                            other => (other, false),
+                        },
+                        InfType::Materialized(m) => (self.tctx.resolve(m), true),
+                        other => (other.clone(), false),
                     };
                     if let Err(msg) = self.tctx.unify(&sty, &target) {
                         self.error(pat.span, msg);
@@ -3522,6 +3530,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         &def.name,
                         &def.fields,
                         &args,
+                        is_mat,
                         fields,
                         *rest,
                         mutable,
@@ -3536,7 +3545,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 } else if path.segments.len() >= 2 {
                     let prefix = &path.segments[..path.segments.len() - 1];
                     let member = path.last();
-                    let Some((eid, def, args, enum_span)) =
+                    let Some((eid, def, args, enum_span, is_mat)) =
                         self.resolve_enum_for_pattern(prefix, &resolved, pat.span)
                     else {
                         return PatternIr::Wildcard;
@@ -3554,6 +3563,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         &format!("{}::{}", def.name, member.node),
                         &vfields,
                         &args,
+                        is_mat,
                         fields,
                         *rest,
                         mutable,
@@ -3579,7 +3589,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         prefix: &[Ident],
         scrutinee_ty: &InfType,
         span: Span,
-    ) -> Option<(EnumId, EnumDef, Vec<InfType>, Span)> {
+    ) -> Option<(EnumId, EnumDef, Vec<InfType>, Span, bool)> {
         let Some((eid, enum_span)) = self.resolve_enum_prefix(prefix) else {
             let label = prefix
                 .iter()
@@ -3597,14 +3607,18 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             name: def.name.clone(),
             args: args.clone(),
         };
-        let target = match scrutinee_ty {
-            InfType::Maybe(inner) => self.tctx.resolve(inner),
-            other => other.clone(),
+        let (target, is_mat) = match scrutinee_ty {
+            InfType::Maybe(inner) => match self.tctx.resolve(inner) {
+                InfType::Materialized(m) => (self.tctx.resolve(&m), true),
+                other => (other, false),
+            },
+            InfType::Materialized(m) => (self.tctx.resolve(m), true),
+            other => (other.clone(), false),
         };
         if let Err(msg) = self.tctx.unify(&ety, &target) {
             self.error(span, msg);
         }
-        Some((eid, def, args, enum_span))
+        Some((eid, def, args, enum_span, is_mat))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3613,6 +3627,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         owner: &str,
         def_fields: &[StructFieldDef],
         args: &[InfType],
+        materialized: bool,
         fields: &[ast::StructPatternField],
         rest: bool,
         mutable: bool,
@@ -3631,7 +3646,10 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 self.error(f.name.span, format!("unknown field `{}` on `{owner}`", f.name.node));
                 continue;
             };
-            let fty = InfType::from_core(&sf.ty).substitute_params(args);
+            let mut fty = InfType::from_core(&sf.ty).substitute_params(args);
+            if materialized {
+                fty = self.materialize_inf_type(fty);
+            }
             let sub_ir = if let Some(sub) = &f.pattern {
                 self.check_pattern(sub, &fty, mutable, bindings, reuse_ids)
             } else {
@@ -3805,11 +3823,18 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             }
             return InfType::Error;
         }
+        let (r, is_mat) = match r {
+            InfType::Materialized(inner) => (self.tctx.resolve(&inner), true),
+            other => (other, false),
+        };
         match r {
             InfType::Struct { id, args, name } => {
                 if let Some(def) = self.structs.get(&id).cloned() {
                     if let Some(sf) = def.fields.iter().find(|f| f.name == field.node) {
-                        let fty = InfType::from_core(&sf.ty).substitute_params(&args);
+                        let mut fty = InfType::from_core(&sf.ty).substitute_params(&args);
+                        if is_mat {
+                            fty = self.materialize_inf_type(fty);
+                        }
                         if let Some(sem) = &mut self.semantics {
                             let def_span =
                                 self.struct_field_spans.get(&(id, sf.name.clone())).copied();
@@ -3914,26 +3939,49 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         };
                         let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
                         self.record_enum_variant_ref(eid, &def, &var, enum_span, member.span);
-                        let ety = InfType::Enum {
+                        let raw_ety = InfType::Enum {
                             id: eid,
                             name: def.name.clone(),
                             args: args.clone(),
                         };
                         return match var.kind {
-                            EnumVariantKind::Unit => self.make_expr(
-                                ExprIrKind::EnumVariant {
-                                    enum_id: eid,
-                                    variant: member.node.clone(),
-                                    fields: EnumVariantInitIr::Unit,
-                                },
-                                ety,
-                                span,
-                            ),
+                            EnumVariantKind::Unit => {
+                                let is_mat = self.expects_materialized_enum(expected, eid);
+                                let ety = if is_mat {
+                                    InfType::materialized(raw_ety)
+                                } else {
+                                    raw_ety
+                                };
+                                self.make_expr(
+                                    ExprIrKind::EnumVariant {
+                                        enum_id: eid,
+                                        variant: member.node.clone(),
+                                        fields: EnumVariantInitIr::Unit,
+                                    },
+                                    ety,
+                                    span,
+                                )
+                            }
                             EnumVariantKind::Tuple(vtys) => {
+                                let is_mat = expected.is_some_and(|e| {
+                                    matches!(self.tctx.resolve(e), InfType::Fn { ret, .. } if self.expects_materialized_enum(Some(&ret), eid))
+                                });
                                 let ptys: Vec<InfType> = vtys
                                     .iter()
-                                    .map(|t| InfType::from_core(t).substitute_params(&args))
+                                    .map(|t| {
+                                        let it = InfType::from_core(t).substitute_params(&args);
+                                        if is_mat {
+                                            self.materialize_inf_type(it)
+                                        } else {
+                                            it
+                                        }
+                                    })
                                     .collect();
+                                let ety = if is_mat {
+                                    InfType::materialized(raw_ety)
+                                } else {
+                                    raw_ety
+                                };
                                 let fty = InfType::Fn {
                                     param: Box::new(pack_param_types(&ptys)),
                                     ret: Box::new(ety),
@@ -4164,12 +4212,18 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                             }
                         }
                     }
+                    let is_mat = self.expects_materialized_struct(expected, sid);
                     let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
-                    let inits = self.check_struct_lit_fields(&def.name, &def.fields, &args, fields, span);
-                    let sty = InfType::Struct {
+                    let inits = self.check_struct_lit_fields(&def.name, &def.fields, &args, is_mat, fields, span);
+                    let raw_sty = InfType::Struct {
                         id: sid,
                         name: def.name.clone(),
                         args,
+                    };
+                    let sty = if is_mat {
+                        InfType::materialized(raw_sty)
+                    } else {
+                        raw_sty
                     };
                     self.make_expr(
                         ExprIrKind::StructLit {
@@ -4196,18 +4250,25 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     };
                     self.record_enum_variant_ref(eid, &def, &var, enum_span, member.span);
+                    let is_mat = self.expects_materialized_enum(expected, eid);
                     let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
                     let inits = self.check_struct_lit_fields(
                         &format!("{}::{}", def.name, member.node),
                         &vfields,
                         &args,
+                        is_mat,
                         fields,
                         span,
                     );
-                    let ety = InfType::Enum {
+                    let raw_ety = InfType::Enum {
                         id: eid,
                         name: def.name.clone(),
                         args,
+                    };
+                    let ety = if is_mat {
+                        InfType::materialized(raw_ety)
+                    } else {
+                        raw_ety
                     };
                     self.make_expr(
                         ExprIrKind::EnumVariant {
@@ -4381,7 +4442,25 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 {
                     return res;
                 }
-                let (cir, cty) = self.check_expr(callee, None);
+                let callee_exp = if self.in_test
+                    && let Some(exp) = expected
+                {
+                    let inner = match self.tctx.resolve(exp) {
+                        InfType::Maybe(m) => self.tctx.resolve(&m),
+                        other => other,
+                    };
+                    if matches!(inner, InfType::Materialized(_)) {
+                        Some(InfType::Fn {
+                            param: Box::new(self.tctx.fresh_var()),
+                            ret: Box::new(inner),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (cir, cty) = self.check_expr(callee, callee_exp.as_ref());
                 let resolved_c = self.tctx.resolve(&cty);
                 let (param_ty, ret_ty) = match resolved_c {
                     InfType::Fn { param, ret } => (*param, *ret),
@@ -4757,6 +4836,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         owner: &str,
         def_fields: &[StructFieldDef],
         args: &[InfType],
+        materialized: bool,
         fields: &[ast::StructLitField],
         span: Span,
     ) -> Vec<(String, ExprIr)> {
@@ -4771,7 +4851,10 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 self.error(f.name.span, format!("unknown field `{}` on `{owner}`", f.name.node));
                 continue;
             };
-            let expected = InfType::from_core(&sf.ty).substitute_params(args);
+            let mut expected = InfType::from_core(&sf.ty).substitute_params(args);
+            if materialized {
+                expected = self.materialize_inf_type(expected);
+            }
             let val_expr = match &f.value {
                 Some(v) => v.clone(),
                 None => ast::Expr {
@@ -8299,7 +8382,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
                 ir_args.push(air);
             }
-            let mat_ty = materialize_entry_type(&ret_ty);
+            let mat_ty = self.materialize_entry_type(&ret_ty);
             let kind = if is_query {
                 ExprIrKind::ExecQuery {
                     query: runtime_name,
@@ -8367,6 +8450,157 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         }
         lookup_in(&prefix.to_vec(), member)
     }
+
+    fn materialize_entry_type(&self, ty: &Type) -> InfType {
+        self.materialize_inf_type(InfType::from_core(ty))
+    }
+
+    fn materialize_inf_type(&self, ty: InfType) -> InfType {
+        match ty {
+            InfType::Rel(inner) => InfType::list(self.materialize_inf_type(*inner)),
+            InfType::First(inner) => InfType::maybe(self.materialize_inf_type(*inner)),
+            InfType::One(inner) => self.materialize_inf_type(*inner),
+            InfType::Mod(inner) => match *inner {
+                InfType::Rel(row) => InfType::list(self.materialize_inf_type(*row)),
+                other => self.materialize_inf_type(other),
+            },
+            InfType::Maybe(inner) => InfType::maybe(self.materialize_inf_type(*inner)),
+            InfType::List(inner) => InfType::list(self.materialize_inf_type(*inner)),
+            InfType::Tuple(items) => {
+                InfType::Tuple(items.into_iter().map(|t| self.materialize_inf_type(t)).collect())
+            }
+            InfType::Record(fields) => InfType::Record(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.materialize_inf_type(v)))
+                    .collect(),
+            ),
+            InfType::Struct { id, name, args } => {
+                let args = args.into_iter().map(|a| self.materialize_inf_type(a)).collect();
+                let s = InfType::Struct { id, name, args };
+                let mut seen_s = HashSet::new();
+                let mut seen_e = HashSet::new();
+                if self.struct_has_query_type(id, &mut seen_s, &mut seen_e) {
+                    InfType::materialized(s)
+                } else {
+                    s
+                }
+            }
+            InfType::Enum { id, name, args } => {
+                let args = args.into_iter().map(|a| self.materialize_inf_type(a)).collect();
+                let e = InfType::Enum { id, name, args };
+                let mut seen_s = HashSet::new();
+                let mut seen_e = HashSet::new();
+                if self.enum_has_query_type(id, &mut seen_s, &mut seen_e) {
+                    InfType::materialized(e)
+                } else {
+                    e
+                }
+            }
+            InfType::Materialized(inner) => InfType::materialized(*inner),
+            other => other,
+        }
+    }
+
+    fn struct_has_query_type(
+        &self,
+        id: StructId,
+        seen_s: &mut HashSet<StructId>,
+        seen_e: &mut HashSet<EnumId>,
+    ) -> bool {
+        if !seen_s.insert(id) {
+            return false;
+        }
+        self.structs.get(&id).is_some_and(|def| {
+            def.fields
+                .iter()
+                .any(|f| self.type_has_query_type(&f.ty, seen_s, seen_e))
+        })
+    }
+
+    fn enum_has_query_type(
+        &self,
+        id: EnumId,
+        seen_s: &mut HashSet<StructId>,
+        seen_e: &mut HashSet<EnumId>,
+    ) -> bool {
+        if !seen_e.insert(id) {
+            return false;
+        }
+        self.enums.get(&id).is_some_and(|def| {
+            def.variants.iter().any(|v| match &v.kind {
+                EnumVariantKind::Unit => false,
+                EnumVariantKind::Tuple(ts) => {
+                    ts.iter().any(|t| self.type_has_query_type(t, seen_s, seen_e))
+                }
+                EnumVariantKind::Struct(fs) => fs
+                    .iter()
+                    .any(|f| self.type_has_query_type(&f.ty, seen_s, seen_e)),
+            })
+        })
+    }
+
+    fn type_has_query_type(
+        &self,
+        ty: &Type,
+        seen_s: &mut HashSet<StructId>,
+        seen_e: &mut HashSet<EnumId>,
+    ) -> bool {
+        match ty {
+            Type::Rel(_) | Type::First(_) | Type::One(_) | Type::Mod(_) => true,
+            Type::Maybe(inner) | Type::List(inner) | Type::Ptr(inner) => {
+                self.type_has_query_type(inner, seen_s, seen_e)
+            }
+            Type::Tuple(ts) => ts.iter().any(|t| self.type_has_query_type(t, seen_s, seen_e)),
+            Type::Record(rec) => rec
+                .fields
+                .values()
+                .any(|t| self.type_has_query_type(t, seen_s, seen_e)),
+            Type::Struct { id, args, .. } => {
+                args.iter().any(|a| self.type_has_query_type(a, seen_s, seen_e))
+                    || self.struct_has_query_type(*id, seen_s, seen_e)
+            }
+            Type::Enum { id, args, .. } => {
+                args.iter().any(|a| self.type_has_query_type(a, seen_s, seen_e))
+                    || self.enum_has_query_type(*id, seen_s, seen_e)
+            }
+            _ => false,
+        }
+    }
+
+    fn expects_materialized_struct(&mut self, expected: Option<&InfType>, sid: StructId) -> bool {
+        if !self.in_test {
+            return false;
+        }
+        let Some(exp) = expected else {
+            return false;
+        };
+        let inner = match self.tctx.resolve(exp) {
+            InfType::Maybe(m) => self.tctx.resolve(&m),
+            other => other,
+        };
+        matches!(
+            inner,
+            InfType::Materialized(m) if matches!(self.tctx.resolve(&m), InfType::Struct { id, .. } if id == sid)
+        )
+    }
+
+    fn expects_materialized_enum(&mut self, expected: Option<&InfType>, eid: EnumId) -> bool {
+        if !self.in_test {
+            return false;
+        }
+        let Some(exp) = expected else {
+            return false;
+        };
+        let inner = match self.tctx.resolve(exp) {
+            InfType::Maybe(m) => self.tctx.resolve(&m),
+            other => other,
+        };
+        matches!(
+            inner,
+            InfType::Materialized(m) if matches!(self.tctx.resolve(&m), InfType::Enum { id, .. } if id == eid)
+        )
+    }
 }
 
 fn resolve_db_path(
@@ -8400,22 +8634,6 @@ fn resolve_db_path(
         }
     }
     None
-}
-
-fn materialize_entry_type(ty: &Type) -> InfType {
-    match ty {
-        Type::Rel(inner) => InfType::List(Box::new(materialize_entry_type(inner))),
-        Type::First(inner) => InfType::maybe(materialize_entry_type(inner)),
-        Type::One(inner) => materialize_entry_type(inner),
-        Type::Mod(inner) => match inner.as_ref() {
-            Type::Rel(row) => InfType::List(Box::new(materialize_entry_type(row))),
-            other => materialize_entry_type(other),
-        },
-        Type::Maybe(inner) => InfType::maybe(materialize_entry_type(inner)),
-        Type::List(inner) => InfType::List(Box::new(materialize_entry_type(inner))),
-        Type::Tuple(items) => InfType::Tuple(items.iter().map(materialize_entry_type).collect()),
-        other => InfType::from_core(other),
-    }
 }
 
 fn contains_enum_variant(pat: &PatternIr) -> bool {

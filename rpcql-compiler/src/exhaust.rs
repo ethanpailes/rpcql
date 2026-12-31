@@ -65,7 +65,10 @@ fn lower_pat(
     enums: &HashMap<EnumId, EnumDef>,
     tctx: &mut TypeCtx,
 ) -> Pat {
-    let ty = tctx.deep_resolve(ty);
+    let (ty, is_mat) = match tctx.deep_resolve(ty) {
+        InfType::Materialized(inner) => (unwrap_materialized(*inner), true),
+        other => (other, false),
+    };
     match &ty {
         InfType::Error | InfType::Var(_) => return Pat::Wild,
         InfType::Maybe(inner) => match &pat.kind {
@@ -139,7 +142,10 @@ fn lower_pat(
                                     .iter()
                                     .zip(vtys.iter())
                                     .map(|(p, t)| {
-                                        let it = InfType::from_core(t).substitute_params(args);
+                                        let mut it = InfType::from_core(t).substitute_params(args);
+                                        if is_mat {
+                                            it = InfType::materialized(it);
+                                        }
                                         lower_pat(p, &it, structs, enums, tctx)
                                     })
                                     .collect();
@@ -163,7 +169,10 @@ fn lower_pat(
                             .fields
                             .iter()
                             .map(|sf| {
-                                let it = InfType::from_core(&sf.ty).substitute_params(args);
+                                let mut it = InfType::from_core(&sf.ty).substitute_params(args);
+                                if is_mat {
+                                    it = InfType::materialized(it);
+                                }
                                 match field_map.get(sf.name.as_str()) {
                                     Some(Some(sub)) => lower_pat(sub, &it, structs, enums, tctx),
                                     _ => Pat::Wild,
@@ -181,7 +190,11 @@ fn lower_pat(
                                 let subs = vfields
                                     .iter()
                                     .map(|sf| {
-                                        let it = InfType::from_core(&sf.ty).substitute_params(args);
+                                        let mut it =
+                                            InfType::from_core(&sf.ty).substitute_params(args);
+                                        if is_mat {
+                                            it = InfType::materialized(it);
+                                        }
                                         match field_map.get(sf.name.as_str()) {
                                             Some(Some(sub)) => {
                                                 lower_pat(sub, &it, structs, enums, tctx)
@@ -323,6 +336,20 @@ fn default_row(row: &[Pat], out: &mut Vec<Vec<Pat>>) {
     }
 }
 
+fn unwrap_materialized(ty: InfType) -> InfType {
+    match ty {
+        InfType::Materialized(inner) => unwrap_materialized(*inner),
+        InfType::First(inner) => InfType::maybe(unwrap_materialized(*inner)),
+        InfType::One(inner) => unwrap_materialized(*inner),
+        InfType::Rel(inner) => InfType::list(unwrap_materialized(*inner)),
+        InfType::Mod(inner) => match *inner {
+            InfType::Rel(row) => InfType::list(unwrap_materialized(*row)),
+            other => unwrap_materialized(other),
+        },
+        other => other,
+    }
+}
+
 /// Returns `Some(ctors)` for closed/finite-constructor types, `None` for open scalar types.
 fn all_ctors(
     ty: &InfType,
@@ -330,6 +357,9 @@ fn all_ctors(
     enums: &HashMap<EnumId, EnumDef>,
 ) -> Option<Vec<Ctor>> {
     match ty {
+        InfType::Materialized(inner) => {
+            all_ctors(&unwrap_materialized((**inner).clone()), structs, enums)
+        }
         InfType::Unit => Some(vec![Ctor::Unit]),
         InfType::Scalar(s) if s.as_str() == "bool" => {
             Some(vec![Ctor::Bool(true), Ctor::Bool(false)])
@@ -359,6 +389,12 @@ fn ctor_arg_types(
     enums: &HashMap<EnumId, EnumDef>,
 ) -> Vec<InfType> {
     match (ty, ctor) {
+        (InfType::Materialized(inner), _) => {
+            ctor_arg_types(&unwrap_materialized((**inner).clone()), ctor, structs, enums)
+                .into_iter()
+                .map(InfType::materialized)
+                .collect()
+        }
         (InfType::Maybe(inner), Ctor::Present) => vec![(**inner).clone()],
         (InfType::Tuple(ts), Ctor::Tuple(_)) => ts.clone(),
         (InfType::Struct { id, args, .. }, Ctor::Struct(_)) => structs

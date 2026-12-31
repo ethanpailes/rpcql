@@ -1265,7 +1265,11 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
     // Dot completion from recovered incomplete `foo.`.
     if let Some(dc) = doc.analysis.semantics.dot_completion_at(offset) {
         let mut items = Vec::new();
-        match &dc.receiver_type {
+        let receiver = match &dc.receiver_type {
+            InfType::Materialized(inner) => inner.as_ref(),
+            other => other,
+        };
+        match receiver {
             InfType::Struct { name, .. } => {
                 if let Some(sd) = doc.analysis.program.items.iter().find_map(|it| match it {
                     Item::Struct(s) if s.name.node == *name => Some(s),
