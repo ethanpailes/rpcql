@@ -29,6 +29,8 @@ pub enum Value<S> {
         struct_id: StructId,
         fields: BTreeMap<String, Value<S>>,
     },
+    /// Anonymous record value (produced by materialized queries and `{ k: v }` in `test` blocks).
+    Record(BTreeMap<String, Value<S>>),
     Enum {
         enum_id: EnumId,
         variant: String,

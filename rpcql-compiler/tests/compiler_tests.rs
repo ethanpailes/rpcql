@@ -1540,3 +1540,96 @@ query range_offset() {
         "explicit",
     );
 }
+
+#[test]
+fn suite_does_not_affect_production_module_hash_and_validates_errors() {
+    let base_src = r#"
+query list_users() {
+    schema::users.map(\u -> { id: u.id, name: u.name })
+}
+"#;
+    let with_suite_src = r#"
+query list_users() {
+    schema::users.map(\u -> { id: u.id, name: u.name })
+}
+
+suite user_tests {
+    db seed {
+        users {
+            { id: 1, user_id: 1, name: "fred", active: true, meta: "m" },
+        }
+    }
+
+    test basic() using seed {
+        let rows = list_users();
+        assert_eq(len(rows), 1);
+    }
+}
+"#;
+    let cat = test_catalog();
+    let out_base = compile(base_src, &cat, &MockDialect).unwrap();
+    let out_suite = compile(with_suite_src, &cat, &MockDialect).unwrap();
+    assert_eq!(out_base.interface.content_hash, out_suite.interface.content_hash);
+    assert_eq!(out_base.module, out_suite.module);
+
+    let check_test_err = |src: &str, needle: &str| {
+        let errs = rpcql_compiler::compile_for_tests(
+            src,
+            Vec::new(),
+            &rpcql_compiler::NoopModuleLoader,
+            &cat,
+            &MockDialect,
+        )
+        .expect_err(&format!("expected error containing `{needle}`"));
+        let msg = errs.iter().map(|e| e.format(src)).collect::<Vec<_>>().join("\n");
+        assert!(msg.contains(needle), "expected `{needle}`, got:\n{msg}");
+    };
+
+    // Parameterized test missing `params { ... }`.
+    check_test_err(
+        "suite s { test t(x: int) { assert(x == 1); } }",
+        "requires a `params { ... }` block",
+    );
+    // Non-parameterized test with `params { ... }`.
+    check_test_err(
+        "suite s { test t() { assert(true); } params { \"a\": 1 } }",
+        "cannot have a `params { ... }` block",
+    );
+    // Duplicate case labels.
+    check_test_err(
+        "suite s { test t(x: int) { assert(x == 1); } params { \"a\": 1, \"a\": 2 } }",
+        "duplicate case label",
+    );
+    // Cyclic `db ... from`.
+    check_test_err(
+        "suite s { db a from b {} db b from a {} }",
+        "cyclic `db ... from`",
+    );
+    // Missing required non-nullable column in seed.
+    check_test_err(
+        "suite s { db a { users { { id: 1 } } } }",
+        "missing required column",
+    );
+    // `seed` and anonymous record literal rejected outside `test`.
+    assert_err_contains(
+        "fn f() { seed users { { id: 1 } }; }",
+        "only allowed inside `suite` `test` blocks",
+    );
+    assert_err_contains(
+        "fn f() { { id: 1 } }",
+        "only allowed inside query expressions and `suite` `test` blocks",
+    );
+    // `db` cannot be imported at module top level.
+    let mut loader = rpcql_compiler::MemoryModuleLoader::new();
+    loader.insert(
+        vec!["fix".to_string()],
+        "suite s { db base {} }".to_string(),
+    );
+    assert!(rpcql_compiler::compile_with_loader(
+        "import fix::s::base;",
+        &loader,
+        &cat,
+        &MockDialect
+    )
+    .is_err());
+}

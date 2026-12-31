@@ -181,12 +181,13 @@ impl Parser {
                 TokenKind::Fn => self.parse_fn(doc).map(Item::Fn),
                 TokenKind::Query => self.parse_query(doc).map(Item::Query),
                 TokenKind::Modify => self.parse_modify(doc).map(Item::Modify),
+                TokenKind::Suite => self.parse_suite(doc).map(Item::Suite),
                 _ => {
                     let tok = self.bump();
                     self.error(
                         tok.span,
                         format!(
-                            "expected top-level declaration (`import`, `type`, `struct`, `enum`, `fn`, `query`, or `modify`), found {}",
+                            "expected top-level declaration (`import`, `type`, `struct`, `enum`, `fn`, `query`, `modify`, or `suite`), found {}",
                             tok.kind.describe()
                         ),
                     );
@@ -215,6 +216,7 @@ impl Parser {
                     | TokenKind::Fn
                     | TokenKind::Query
                     | TokenKind::Modify
+                    | TokenKind::Suite
                     | TokenKind::DocComment(_)
             )
         {
@@ -981,6 +983,20 @@ impl Parser {
                         self.sync_stmt();
                     }
                 }
+                TokenKind::Ident(s)
+                    if s == "seed"
+                        && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                        && matches!(self.peek_at(2).kind, TokenKind::LBrace) =>
+                {
+                    let seed_start = self.bump().span;
+                    if let Some(mut seed) = self.parse_seed_table_block() {
+                        let end = self.eat(&TokenKind::Semi).map_or(seed.span, |t| t.span);
+                        seed.span = seed_start.merge(end);
+                        stmts.push(Stmt::Seed(seed));
+                    } else {
+                        self.sync_stmt();
+                    }
+                }
                 TokenKind::Let | TokenKind::Var => {
                     if let Some(stmt) = self.parse_let_or_var() {
                         stmts.push(stmt);
@@ -1129,6 +1145,16 @@ impl Parser {
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::While => self.parse_while_expr(),
             TokenKind::For => self.parse_for_expr(),
+            TokenKind::LBrace
+                if matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                    && matches!(self.peek_at(2).kind, TokenKind::Colon) =>
+            {
+                let (fields, span) = self.parse_record_lit_expr()?;
+                Some(Expr {
+                    kind: ExprKind::RecordLit(fields),
+                    span,
+                })
+            }
             TokenKind::LBrace => {
                 let block = self.parse_block()?;
                 let span = block.span;
@@ -2463,6 +2489,174 @@ impl Parser {
         }
         let end = self.expect(&TokenKind::RBrace)?.span;
         Some((clauses, end))
+    }
+
+    fn parse_suite(&mut self, doc: Option<String>) -> Option<SuiteDecl> {
+        let start = self.expect(&TokenKind::Suite)?.span;
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut items = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            self.reject_stray_doc_comments();
+            if self.at(&TokenKind::RBrace) {
+                break;
+            }
+            match self.peek_kind().clone() {
+                TokenKind::Import => {
+                    let istart = self.bump().span;
+                    let path = self.parse_type_path()?;
+                    let alias = if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "as") {
+                        self.bump();
+                        Some(self.expect_ident()?)
+                    } else {
+                        None
+                    };
+                    let iend = self.expect(&TokenKind::Semi)?.span;
+                    items.push(SuiteItem::ImportDb {
+                        path,
+                        alias,
+                        span: istart.merge(iend),
+                    });
+                }
+                TokenKind::Ident(s) if s == "db" => {
+                    let dstart = self.bump().span;
+                    let dname = self.expect_ident()?;
+                    let parent =
+                        if matches!(self.peek_kind(), TokenKind::Ident(p) if p == "from") {
+                            self.bump();
+                            Some(self.parse_type_path()?)
+                        } else {
+                            None
+                        };
+                    self.expect(&TokenKind::LBrace)?;
+                    let mut tables = Vec::new();
+                    while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+                        tables.push(self.parse_seed_table_block()?);
+                        self.eat(&TokenKind::Comma);
+                    }
+                    let dend = self.expect(&TokenKind::RBrace)?.span;
+                    items.push(SuiteItem::Db(TestDbDecl {
+                        name: dname,
+                        parent,
+                        tables,
+                        span: dstart.merge(dend),
+                    }));
+                }
+                TokenKind::Ident(s) if s == "test" => {
+                    let tstart = self.bump().span;
+                    let tname = self.expect_ident()?;
+                    let params = self.parse_param_list()?;
+                    let using_db =
+                        if matches!(self.peek_kind(), TokenKind::Ident(u) if u == "using") {
+                            self.bump();
+                            Some(self.parse_type_path()?)
+                        } else {
+                            None
+                        };
+                    let body = self.parse_block()?;
+                    let mut tend = body.span;
+                    let cases =
+                        if matches!(self.peek_kind(), TokenKind::Ident(p) if p == "params") {
+                            let pstart = self.bump().span;
+                            self.expect(&TokenKind::LBrace)?;
+                            let mut case_list = Vec::new();
+                            while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+                                let tok = self.peek().clone();
+                                let label = match tok.kind {
+                                    TokenKind::StringLit(val) => {
+                                        self.bump();
+                                        Spanned::new(val, tok.span)
+                                    }
+                                    _ => {
+                                        self.error(
+                                            tok.span,
+                                            format!(
+                                                "expected string case label in `params`, found {}",
+                                                tok.kind.describe()
+                                            ),
+                                        );
+                                        return None;
+                                    }
+                                };
+                                self.expect(&TokenKind::Colon)?;
+                                let value = self.parse_expr(false)?;
+                                let cspan = label.span.merge(value.span);
+                                case_list.push(TestParamCase {
+                                    label,
+                                    value,
+                                    span: cspan,
+                                });
+                                if self.eat(&TokenKind::Comma).is_none() {
+                                    break;
+                                }
+                            }
+                            let pend = self.expect(&TokenKind::RBrace)?.span;
+                            tend = pend;
+                            Some(Spanned::new(case_list, pstart.merge(pend)))
+                        } else {
+                            None
+                        };
+                    items.push(SuiteItem::Test(TestDecl {
+                        name: tname,
+                        params,
+                        using_db,
+                        body,
+                        cases,
+                        span: tstart.merge(tend),
+                    }));
+                }
+                _ => {
+                    let tok = self.bump();
+                    self.error(
+                        tok.span,
+                        format!(
+                            "expected `import`, `db`, or `test` inside `suite`, found {}",
+                            tok.kind.describe()
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Some(SuiteDecl {
+            doc,
+            name,
+            items,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_seed_table_block(&mut self) -> Option<SeedTableBlock> {
+        let table = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut rows = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            let (fields, rspan) = self.parse_record_lit_expr()?;
+            rows.push(Spanned::new(fields, rspan));
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        let span = table.span.merge(end);
+        Some(SeedTableBlock { table, rows, span })
+    }
+
+    fn parse_record_lit_expr(&mut self) -> Option<(Vec<(Ident, Expr)>, Span)> {
+        let start = self.expect(&TokenKind::LBrace)?.span;
+        let mut fields = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            let fname = self.expect_ident()?;
+            self.expect(&TokenKind::Colon)?;
+            let val = self.parse_expr(false)?;
+            fields.push((fname, val));
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Some((fields, start.merge(end)))
     }
 
     fn parse_sort_keys_inner(&mut self) -> Option<Vec<SortKey>> {

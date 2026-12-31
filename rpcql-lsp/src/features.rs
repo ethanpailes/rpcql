@@ -160,6 +160,7 @@ fn classify_token(
         | TokenKind::Return
         | TokenKind::Schema
         | TokenKind::Struct
+        | TokenKind::Suite
         | TokenKind::True
         | TokenKind::Type
         | TokenKind::Typeof
@@ -976,6 +977,48 @@ pub fn document_symbols(doc: &Document) -> DocumentSymbolResponse {
                 selection_range: span_to_range(&doc.line_index, &doc.text, md.name.span),
                 children: None,
             }),
+            Item::Suite(sd) => {
+                let mut children = Vec::new();
+                for item in &sd.items {
+                    match item {
+                        ast::SuiteItem::Db(db) => children.push(DocumentSymbol {
+                            name: db.name.node.clone(),
+                            detail: db
+                                .parent
+                                .as_ref()
+                                .map(|p| format!("db from {}", p.display()))
+                                .or_else(|| Some("db".to_string())),
+                            kind: LspSymbolKind::OBJECT,
+                            tags: None,
+                            deprecated: None,
+                            range: span_to_range(&doc.line_index, &doc.text, db.span),
+                            selection_range: span_to_range(&doc.line_index, &doc.text, db.name.span),
+                            children: None,
+                        }),
+                        ast::SuiteItem::Test(t) => children.push(DocumentSymbol {
+                            name: t.name.node.clone(),
+                            detail: t.using_db.as_ref().map(|u| format!("using {}", u.display())),
+                            kind: LspSymbolKind::FUNCTION,
+                            tags: None,
+                            deprecated: None,
+                            range: span_to_range(&doc.line_index, &doc.text, t.span),
+                            selection_range: span_to_range(&doc.line_index, &doc.text, t.name.span),
+                            children: None,
+                        }),
+                        ast::SuiteItem::ImportDb { .. } => {}
+                    }
+                }
+                symbols.push(DocumentSymbol {
+                    name: sd.name.node.clone(),
+                    detail: Some("suite".to_string()),
+                    kind: LspSymbolKind::NAMESPACE,
+                    tags: None,
+                    deprecated: None,
+                    range: span_to_range(&doc.line_index, &doc.text, sd.span),
+                    selection_range: span_to_range(&doc.line_index, &doc.text, sd.name.span),
+                    children: Some(children),
+                });
+            }
         }
     }
     DocumentSymbolResponse::Nested(symbols)

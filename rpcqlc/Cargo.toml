@@ -9,8 +9,11 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+mysql = { version = "25", default-features = false, features = ["minimal"] }
+postgres = "0.19"
 rpcql-compiler = { path = "../rpcql-compiler" }
 rpcql-core = { path = "../rpcql-core" }
+rpcql-interp = { path = "../rpcql-interp" }
 rpcql-mysql = { path = "../rpcql-mysql" }
 rpcql-pg = { path = "../rpcql-pg" }
 rpcql-sqlite = { path = "../rpcql-sqlite" }

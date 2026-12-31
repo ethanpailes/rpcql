@@ -198,6 +198,64 @@ impl Printer<'_> {
                 self.print_block(&md.body);
                 self.out.push('\n');
             }
+            Item::Suite(sd) => {
+                self.write_doc(&sd.doc);
+                self.out.push_str("suite ");
+                self.out.push_str(&sd.name.node);
+                self.out.push_str(" {\n");
+                for item in &sd.items {
+                    match item {
+                        SuiteItem::ImportDb { path, alias, .. } => {
+                            self.out.push_str("    import ");
+                            self.print_type_path(path);
+                            if let Some(a) = alias {
+                                self.out.push_str(" as ");
+                                self.out.push_str(&a.node);
+                            }
+                            self.out.push_str(";\n");
+                        }
+                        SuiteItem::Db(db) => {
+                            self.out.push_str("    db ");
+                            self.out.push_str(&db.name.node);
+                            if let Some(parent) = &db.parent {
+                                self.out.push_str(" from ");
+                                self.print_type_path(parent);
+                            }
+                            self.out.push_str(" {\n");
+                            for tbl in &db.tables {
+                                self.out.push_str("        ");
+                                self.print_seed_table_block(tbl);
+                                self.out.push('\n');
+                            }
+                            self.out.push_str("    }\n");
+                        }
+                        SuiteItem::Test(t) => {
+                            self.out.push_str("    test ");
+                            self.out.push_str(&t.name.node);
+                            self.print_params(&t.params);
+                            if let Some(u) = &t.using_db {
+                                self.out.push_str(" using ");
+                                self.print_type_path(u);
+                            }
+                            self.out.push(' ');
+                            self.print_block(&t.body);
+                            if let Some(cases) = &t.cases {
+                                self.out.push_str(" params {\n");
+                                for c in &cases.node {
+                                    self.out.push_str("        ");
+                                    self.print_literal(&Literal::String(c.label.node.clone()));
+                                    self.out.push_str(": ");
+                                    self.print_expr(&c.value, false);
+                                    self.out.push_str(",\n");
+                                }
+                                self.out.push_str("    }");
+                            }
+                            self.out.push('\n');
+                        }
+                    }
+                }
+                self.out.push_str("}\n");
+            }
         }
     }
 
@@ -521,6 +579,11 @@ impl Printer<'_> {
         match stmt {
             Stmt::Empty(_) => self.out.push(';'),
             Stmt::Import(imp) => self.print_import(imp),
+            Stmt::Seed(seed) => {
+                self.out.push_str("seed ");
+                self.print_seed_table_block(seed);
+                self.out.push(';');
+            }
             Stmt::Let {
                 pattern,
                 ty,
@@ -648,6 +711,18 @@ impl Printer<'_> {
         match &expr.kind {
             ExprKind::Literal(lit) => self.print_literal(lit),
             ExprKind::Path(path) => self.print_type_path(path),
+            ExprKind::RecordLit(fields) => {
+                self.out.push_str("{ ");
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&k.node);
+                    self.out.push_str(": ");
+                    self.print_expr(v, false);
+                }
+                self.out.push_str(" }");
+            }
             ExprKind::StructLit { path, fields } => {
                 if no_brace {
                     self.out.push('(');
@@ -1100,6 +1175,27 @@ impl Printer<'_> {
         }
     }
 
+    fn print_seed_table_block(&mut self, tbl: &SeedTableBlock) {
+        self.out.push_str(&tbl.table.node);
+        self.out.push_str(" { ");
+        for (i, row) in tbl.rows.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push_str("{ ");
+            for (j, (k, v)) in row.node.iter().enumerate() {
+                if j > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(&k.node);
+                self.out.push_str(": ");
+                self.print_expr(v, false);
+            }
+            self.out.push_str(" }");
+        }
+        self.out.push_str(" }");
+    }
+
     fn print_query_callback(&mut self, cb: &QueryCallback) {
         self.out.push('\\');
         self.print_pattern(&cb.pattern);
@@ -1485,8 +1581,66 @@ fn zero_program(p: &mut Program) {
                 zero_block(&mut md.body);
                 md.span = z();
             }
+            Item::Suite(sd) => {
+                zero_ident(&mut sd.name);
+                for item in &mut sd.items {
+                    match item {
+                        SuiteItem::ImportDb { path, alias, span } => {
+                            zero_path(path);
+                            if let Some(a) = alias {
+                                zero_ident(a);
+                            }
+                            *span = z();
+                        }
+                        SuiteItem::Db(db) => {
+                            zero_ident(&mut db.name);
+                            if let Some(p) = &mut db.parent {
+                                zero_path(p);
+                            }
+                            for tbl in &mut db.tables {
+                                zero_seed_table_block(tbl);
+                            }
+                            db.span = z();
+                        }
+                        SuiteItem::Test(t) => {
+                            zero_ident(&mut t.name);
+                            for pm in &mut t.params {
+                                zero_pat(&mut pm.pattern);
+                                zero_type(&mut pm.ty);
+                                pm.span = z();
+                            }
+                            if let Some(u) = &mut t.using_db {
+                                zero_path(u);
+                            }
+                            zero_block(&mut t.body);
+                            if let Some(cases) = &mut t.cases {
+                                cases.span = z();
+                                for c in &mut cases.node {
+                                    c.label.span = z();
+                                    zero_expr(&mut c.value);
+                                    c.span = z();
+                                }
+                            }
+                            t.span = z();
+                        }
+                    }
+                }
+                sd.span = z();
+            }
         }
     }
+}
+
+fn zero_seed_table_block(tbl: &mut SeedTableBlock) {
+    zero_ident(&mut tbl.table);
+    for row in &mut tbl.rows {
+        row.span = z();
+        for (k, v) in &mut row.node {
+            zero_ident(k);
+            zero_expr(v);
+        }
+    }
+    tbl.span = z();
 }
 
 fn zero_import(imp: &mut ImportDecl) {
@@ -1581,6 +1735,7 @@ fn zero_block(b: &mut Block) {
         match s {
             Stmt::Empty(sp) | Stmt::Break(sp) | Stmt::Continue(sp) => *sp = z(),
             Stmt::Import(imp) => zero_import(imp),
+            Stmt::Seed(seed) => zero_seed_table_block(seed),
             Stmt::Let {
                 pattern,
                 ty,
@@ -1652,6 +1807,12 @@ fn zero_expr(e: &mut Expr) {
     match &mut e.kind {
         ExprKind::Literal(l) => zero_lit(l),
         ExprKind::Path(p) => zero_path(p),
+        ExprKind::RecordLit(fields) => {
+            for (k, v) in fields {
+                zero_ident(k);
+                zero_expr(v);
+            }
+        }
         ExprKind::StructLit { path, fields } => {
             zero_path(path);
             for f in fields {

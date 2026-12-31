@@ -746,3 +746,49 @@ fn config_library_discovers_project_from_nested_file_or_dir() {
     assert_eq!(loaded.config.dialect, rpcql::config::Dialect::Postgres);
     assert_eq!(loaded.resolve(&loaded.config.schema), dir.path().join("db/schema.sql"));
 }
+
+#[test]
+fn rpcql_test_runs_sqlite_suites_including_standalone_test_file() {
+    ensure_sibling_tools();
+    let dir = TempDir::new("run_tests");
+    write_file(
+        &dir.path().join("rpcql.toml"),
+        "dialect = \"sqlite\"\nschema = \"schema.sql\"\nentry = \"rpcql/queries.rpcql\"\n",
+    );
+    write_file(
+        &dir.path().join("schema.sql"),
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n",
+    );
+    write_file(
+        &dir.path().join("rpcql/inventory.rpcql"),
+        "query list_items() { schema::items.sort(:id asc).map(\\i -> { id: i.id, name: i.name }) }\n",
+    );
+    write_file(
+        &dir.path().join("rpcql/queries.rpcql"),
+        "import inventory::list_items;\n",
+    );
+    write_file(
+        &dir.path().join("rpcql/items_test.rpcql"),
+        r#"
+import inventory::list_items;
+suite items_suite {
+    db seed {
+        items { { id: 1, name: "bolt" }, { id: 2, name: "nut" } }
+    }
+    test lists_all() using seed {
+        assert_eq(list_items(), [{ id: 1, name: "bolt" }, { id: 2, name: "nut" }]);
+    }
+}
+"#,
+    );
+
+    let out = Command::new(rpcql_bin())
+        .current_dir(dir.path())
+        .args(["test"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("1 passed; 0 failed"), "stdout:\n{stdout}");
+}

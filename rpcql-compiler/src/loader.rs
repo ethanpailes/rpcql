@@ -149,6 +149,17 @@ pub fn load_graph_for(
     root_source: &str,
     loader: &dyn ModuleLoader,
 ) -> ModuleGraph {
+    load_graph_with_extras(root_path, root_source, Vec::new(), loader)
+}
+
+/// Loads the module graph plus any additional root files (e.g. `*_test.rpcql` files discovered by
+/// `rpcql test`) and their transitive dependencies (including `suite` imports).
+pub fn load_graph_with_extras(
+    root_path: ModulePath,
+    root_source: &str,
+    extras: Vec<(ModulePath, String)>,
+    loader: &dyn ModuleLoader,
+) -> ModuleGraph {
     let mut ctx = GraphBuilder {
         root_path: root_path.clone(),
         loader,
@@ -172,7 +183,20 @@ pub fn load_graph_for(
     let root_mod = parse_module(root_path.clone(), root_source.to_string());
     ctx.diagnostics.extend(root_mod.diagnostics.clone());
     ctx.modules.insert(root_path.clone(), root_mod);
-    ctx.visit(&root_path);
+    let mut to_visit = vec![root_path.clone()];
+    for (mpath, msrc) in extras {
+        if !ctx.modules.contains_key(&mpath) {
+            let parsed = parse_module(mpath.clone(), msrc);
+            ctx.diagnostics.extend(parsed.diagnostics.clone());
+            ctx.modules.insert(mpath.clone(), parsed);
+            to_visit.push(mpath);
+        }
+    }
+    for mpath in to_visit {
+        if !ctx.state.contains_key(&mpath) {
+            ctx.visit(&mpath);
+        }
+    }
 
     ModuleGraph {
         root: root_path,
@@ -458,6 +482,40 @@ fn collect_program_paths<'a>(program: &'a Program, out: &mut Vec<&'a TypePath>) 
                 }
                 collect_block_paths(&d.body, out);
             }
+            Item::Suite(s) => {
+                for item in &s.items {
+                    match item {
+                        SuiteItem::ImportDb { path, .. } => out.push(path),
+                        SuiteItem::Db(db) => {
+                            if let Some(p) = &db.parent {
+                                out.push(p);
+                            }
+                            for tbl in &db.tables {
+                                for row in &tbl.rows {
+                                    for (_, v) in &row.node {
+                                        collect_expr_paths(v, out);
+                                    }
+                                }
+                            }
+                        }
+                        SuiteItem::Test(t) => {
+                            for p in &t.params {
+                                collect_pat_paths(&p.pattern, out);
+                                collect_type_paths(&p.ty, out);
+                            }
+                            if let Some(u) = &t.using_db {
+                                out.push(u);
+                            }
+                            collect_block_paths(&t.body, out);
+                            if let Some(cases) = &t.cases {
+                                for c in &cases.node {
+                                    collect_expr_paths(&c.value, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -546,6 +604,13 @@ fn collect_block_paths<'a>(block: &'a Block, out: &mut Vec<&'a TypePath>) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Empty(_) | Stmt::Import(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Seed(seed) => {
+                for row in &seed.rows {
+                    for (_, v) in &row.node {
+                        collect_expr_paths(v, out);
+                    }
+                }
+            }
             Stmt::Let {
                 pattern, ty, value, ..
             } => {
@@ -589,6 +654,11 @@ fn collect_expr_paths<'a>(expr: &'a Expr, out: &mut Vec<&'a TypePath>) {
         ExprKind::Path(path) => {
             if path.segments.len() >= 2 {
                 out.push(path);
+            }
+        }
+        ExprKind::RecordLit(fields) => {
+            for (_, v) in fields {
+                collect_expr_paths(v, out);
             }
         }
         ExprKind::StructLit { path, fields } => {

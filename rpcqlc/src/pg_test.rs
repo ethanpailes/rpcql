@@ -1,0 +1,605 @@
+use postgres::types::{Format, IsNull, ToSql, Type as PgType};
+use rpcql_core::{
+    CompiledModule, CompiledTestPlan, Dialect, ParamBinding, ParamShape, ParamValue,
+    RowCardinality, SqlQuery, Type,
+};
+use rpcql_interp::{
+    EnumPayload, EnumTemplatePayload, Interpreter, ResultTemplate, TestDbHost, Value,
+};
+use rpcql_pg::{PgDialect, PgRuntime, PgScalar, decode_value, pg_sql_type};
+use rpcql_sqlite::{TestCaseOutcome, TestSummary};
+use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct PgAnyNull;
+
+impl std::fmt::Debug for PgAnyNull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NULL")
+    }
+}
+
+impl ToSql for PgAnyNull {
+    fn to_sql(
+        &self,
+        _ty: &PgType,
+        _out: &mut postgres::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        Ok(IsNull::Yes)
+    }
+
+    fn accepts(_ty: &PgType) -> bool {
+        true
+    }
+
+    postgres::types::to_sql_checked!();
+}
+
+/// Sends a string value using PostgreSQL's text wire format so Postgres parses `uuid`, `numeric`,
+/// `jsonb`, `timestamptz`, `date`, `time`, `interval`, `inet`, and user `ENUM` types natively.
+#[derive(Debug)]
+struct PgTextParam(String);
+
+impl ToSql for PgTextParam {
+    fn to_sql(
+        &self,
+        _ty: &PgType,
+        out: &mut postgres::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(_ty: &PgType) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _ty: &PgType) -> Format {
+        Format::Text
+    }
+
+    postgres::types::to_sql_checked!();
+}
+
+#[derive(Debug)]
+enum PgParam {
+    Null(PgAnyNull),
+    Bool(bool),
+    Int(i64),
+    Float8(f64),
+    Bytea(Vec<u8>),
+    Text(PgTextParam),
+}
+
+impl PgParam {
+    fn from_scalar(s: &PgScalar) -> Self {
+        match s {
+            PgScalar::Bool(b) => Self::Bool(*b),
+            PgScalar::Int(i) => Self::Int(*i),
+            PgScalar::Float8(f) => Self::Float8(*f),
+            PgScalar::Bytea(b) => Self::Bytea(b.clone()),
+            PgScalar::Numeric(t)
+            | PgScalar::Text(t)
+            | PgScalar::Uuid(t)
+            | PgScalar::Timestamp(t)
+            | PgScalar::Timestamptz(t)
+            | PgScalar::Date(t)
+            | PgScalar::Time(t)
+            | PgScalar::Interval(t)
+            | PgScalar::Json(t)
+            | PgScalar::Jsonb(t)
+            | PgScalar::Inet(t)
+            | PgScalar::Opaque { value: t, .. } => Self::Text(PgTextParam(t.clone())),
+        }
+    }
+
+    fn as_to_sql(&self) -> &(dyn ToSql + Sync) {
+        match self {
+            Self::Null(n) => n,
+            Self::Bool(b) => b,
+            Self::Int(i) => i,
+            Self::Float8(f) => f,
+            Self::Bytea(b) => b,
+            Self::Text(t) => t,
+        }
+    }
+}
+
+fn bind_pg_params(
+    eval_params: &[ParamValue<PgScalar>],
+    bindings: &[ParamBinding],
+) -> Result<Vec<PgParam>, String> {
+    let mut out = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        match binding {
+            ParamBinding::Whole(idx) => match &eval_params[*idx] {
+                ParamValue::Scalar(s) => out.push(PgParam::from_scalar(s)),
+                ParamValue::Unknown => out.push(PgParam::Null(PgAnyNull)),
+                ParamValue::List(_) => {
+                    return Err("unexpected whole list param in PostgreSQL test runner".to_string());
+                }
+            },
+            ParamBinding::ListElem { param, index } => match &eval_params[*param] {
+                ParamValue::List(items) => match &items[*index] {
+                    Some(s) => out.push(PgParam::from_scalar(s)),
+                    None => out.push(PgParam::Null(PgAnyNull)),
+                },
+                _ => return Err("expected list param for ListElem binding".to_string()),
+            },
+        }
+    }
+    Ok(out)
+}
+
+fn quote_pg_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn decode_pg_json_row(
+    module: &CompiledModule,
+    row_fields: &BTreeMap<String, Type>,
+    json_text: &str,
+) -> Result<Value<PgScalar>, String> {
+    let jv: serde_json::Value = serde_json::from_str(json_text)
+        .map_err(|e| format!("failed to parse PostgreSQL row_to_json output: {e}"))?;
+    let obj = jv
+        .as_object()
+        .ok_or_else(|| format!("expected JSON object from row_to_json, got {jv}"))?;
+    let mut map = BTreeMap::new();
+    for (col, ty) in row_fields {
+        let cell = obj.get(col).unwrap_or(&serde_json::Value::Null);
+        let decoded = decode_value(module, ty, cell)?;
+        map.insert(col.clone(), decoded);
+    }
+    Ok(Value::Record(map))
+}
+
+fn render_pg_value_template(
+    tpl: &ResultTemplate<PgScalar>,
+    slots: &[Value<PgScalar>],
+) -> Result<Value<PgScalar>, String> {
+    match tpl {
+        ResultTemplate::Scalar(s) => Ok(Value::Scalar(s.clone())),
+        ResultTemplate::Unknown => Ok(Value::Unknown),
+        ResultTemplate::Unit => Ok(Value::Unit),
+        ResultTemplate::Tuple(items) => items
+            .iter()
+            .map(|it| render_pg_value_template(it, slots))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Tuple),
+        ResultTemplate::List(items) => items
+            .iter()
+            .map(|it| render_pg_value_template(it, slots))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::List),
+        ResultTemplate::Struct { struct_id, fields } => {
+            let mut map = BTreeMap::new();
+            for (k, v) in fields {
+                map.insert(k.clone(), render_pg_value_template(v, slots)?);
+            }
+            Ok(Value::Struct {
+                struct_id: *struct_id,
+                fields: map,
+            })
+        }
+        ResultTemplate::Enum {
+            enum_id,
+            variant,
+            payload,
+        } => {
+            let p = match payload {
+                EnumTemplatePayload::Unit => EnumPayload::Unit,
+                EnumTemplatePayload::Tuple(items) => EnumPayload::Tuple(
+                    items
+                        .iter()
+                        .map(|it| render_pg_value_template(it, slots))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                EnumTemplatePayload::Struct(fields) => {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in fields {
+                        map.insert(k.clone(), render_pg_value_template(v, slots)?);
+                    }
+                    EnumPayload::Struct(map)
+                }
+            };
+            Ok(Value::Enum {
+                enum_id: *enum_id,
+                variant: variant.clone(),
+                payload: p,
+            })
+        }
+        ResultTemplate::Query(idx) => slots
+            .get(*idx)
+            .cloned()
+            .ok_or_else(|| format!("missing materialized result for query slot {idx}")),
+    }
+}
+
+fn seed_pg_rows(
+    client: &mut postgres::Client,
+    module: &CompiledModule,
+    table: &str,
+    rows: &[Vec<(String, Value<PgScalar>)>],
+) -> Result<(), String> {
+    let ts = module
+        .schema
+        .get(table)
+        .ok_or_else(|| format!("unknown table `{table}` in schema"))?;
+    let tbl_sql = quote_pg_ident(table);
+    for row in rows {
+        if row.is_empty() {
+            client
+                .execute(&format!("INSERT INTO {tbl_sql} DEFAULT VALUES"), &[])
+                .map_err(|e| format!("failed to seed `{table}`: {e}"))?;
+            continue;
+        }
+        let mut cols = Vec::with_capacity(row.len());
+        let mut placeholders = Vec::with_capacity(row.len());
+        let mut params = Vec::with_capacity(row.len());
+        for (i, (col, val)) in row.iter().enumerate() {
+            cols.push(quote_pg_ident(col));
+            let col_ty = ts
+                .columns
+                .get(col)
+                .ok_or_else(|| format!("unknown column `{col}` on table `{table}`"))?;
+            let sql_ty = pg_sql_type(col_ty);
+            placeholders.push(format!("${}::{sql_ty}", i + 1));
+            let p = match val {
+                Value::Scalar(s) => PgParam::from_scalar(s),
+                Value::Unknown | Value::Unit => PgParam::Null(PgAnyNull),
+                other => {
+                    return Err(format!(
+                        "cannot bind non-scalar value `{}` in seed row",
+                        rpcql_interp::format_value(other)
+                    ));
+                }
+            };
+            params.push(p);
+        }
+        let sql = format!(
+            "INSERT INTO {tbl_sql} ({}) VALUES ({})",
+            cols.join(", "),
+            placeholders.join(", ")
+        );
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(PgParam::as_to_sql).collect();
+        client
+            .execute(&sql, &refs)
+            .map_err(|e| format!("failed to seed `{table}`: {e}"))?;
+    }
+    Ok(())
+}
+
+struct PgTestHost<'a> {
+    client: &'a mut postgres::Client,
+    schema_module: &'a CompiledModule,
+}
+
+fn with_stmt_savepoint<T>(
+    client: &mut postgres::Client,
+    f: impl FnOnce(&mut postgres::Client) -> Result<T, String>,
+) -> Result<T, String> {
+    client
+        .batch_execute("SAVEPOINT rpcql_stmt;")
+        .map_err(|e| format!("PostgreSQL savepoint error: {e}"))?;
+    match f(client) {
+        Ok(val) => {
+            client
+                .batch_execute("RELEASE SAVEPOINT rpcql_stmt;")
+                .map_err(|e| format!("PostgreSQL release savepoint error: {e}"))?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = client.batch_execute(
+                "ROLLBACK TO SAVEPOINT rpcql_stmt; RELEASE SAVEPOINT rpcql_stmt;",
+            );
+            Err(err)
+        }
+    }
+}
+
+impl TestDbHost<PgScalar> for PgTestHost<'_> {
+    fn exec_query(
+        &mut self,
+        module: &CompiledModule,
+        query_name: &str,
+        args: Vec<Value<PgScalar>>,
+    ) -> Result<Value<PgScalar>, String> {
+        let interp = Interpreter::new(module, &PgRuntime);
+        let eval_out = interp
+            .eval_query_value(query_name, args)
+            .map_err(|e| e.to_string())?;
+        let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+
+        let mut slot_results = Vec::with_capacity(eval_out.queries.len());
+        for slot in &eval_out.queries {
+            let SqlQuery {
+                sql,
+                param_bindings,
+            } = PgDialect
+                .lower_to_sql(&slot.graph, &shapes)
+                .map_err(|e| e.to_string())?;
+            let params = bind_pg_params(&eval_out.params, &param_bindings)?;
+            let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(PgParam::as_to_sql).collect();
+            let wrapped = format!("SELECT row_to_json(_q)::text FROM ({sql}) AS _q");
+            let pg_rows = with_stmt_savepoint(self.client, |c| {
+                c.query(&wrapped, &refs)
+                    .map_err(|e| format!("PostgreSQL error in query `{query_name}`: {e}"))
+            })?;
+            let mut decoded_rows = Vec::with_capacity(pg_rows.len());
+            for row in pg_rows {
+                let text: String = row.get(0);
+                decoded_rows.push(decode_pg_json_row(module, &slot.row_type.fields, &text)?);
+            }
+            let mat = match slot.cardinality {
+                RowCardinality::Many => Value::List(decoded_rows),
+                RowCardinality::Optional => decoded_rows.into_iter().next().unwrap_or(Value::Unknown),
+                RowCardinality::One => match decoded_rows.len() {
+                    0 => {
+                        return Err(format!(
+                            "query `{query_name}`: `one()` expected exactly 1 row, got 0"
+                        ));
+                    }
+                    1 => decoded_rows.into_iter().next().unwrap(),
+                    _ => {
+                        return Err(format!(
+                            "query `{query_name}`: `one()` expected exactly 1 row, got more than 1"
+                        ));
+                    }
+                },
+            };
+            slot_results.push(mat);
+        }
+        render_pg_value_template(&eval_out.template, &slot_results)
+    }
+
+    fn exec_modify(
+        &mut self,
+        module: &CompiledModule,
+        mod_name: &str,
+        args: Vec<Value<PgScalar>>,
+    ) -> Result<Value<PgScalar>, String> {
+        let interp = Interpreter::new(module, &PgRuntime);
+        let eval_out = interp
+            .eval_modify(mod_name, args)
+            .map_err(|e| e.to_string())?;
+        let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+        let lowered = PgDialect
+            .lower_mod_to_sql(&eval_out.plan, &shapes)
+            .map_err(|e| e.to_string())?;
+        let row_type = match &eval_out.return_type {
+            Type::Mod(inner) => match inner.as_ref() {
+                Type::Rel(r) => match r.as_ref() {
+                    Type::Record(rec) => Some(&rec.fields),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(SqlQuery {
+            sql,
+            param_bindings,
+        }) = lowered
+        else {
+            return Ok(if row_type.is_some() {
+                Value::List(Vec::new())
+            } else {
+                Value::Scalar(PgScalar::Int(0))
+            });
+        };
+        let params = bind_pg_params(&eval_out.params, &param_bindings)?;
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(PgParam::as_to_sql).collect();
+        if let Some(fields) = row_type {
+            let wrapped = format!("WITH _m AS ({sql}) SELECT row_to_json(_m)::text FROM _m");
+            let pg_rows = with_stmt_savepoint(self.client, |c| {
+                c.query(&wrapped, &refs)
+                    .map_err(|e| format!("PostgreSQL error in modify `{mod_name}`: {e}"))
+            })?;
+            let mut out = Vec::with_capacity(pg_rows.len());
+            for row in pg_rows {
+                let text: String = row.get(0);
+                out.push(decode_pg_json_row(module, fields, &text)?);
+            }
+            Ok(Value::List(out))
+        } else {
+            let affected = with_stmt_savepoint(self.client, |c| {
+                c.execute(&sql, &refs)
+                    .map_err(|e| format!("PostgreSQL error in modify `{mod_name}`: {e}"))
+            })?;
+            Ok(Value::Scalar(PgScalar::Int(affected as i64)))
+        }
+    }
+
+    fn seed_rows(
+        &mut self,
+        table: &str,
+        rows: Vec<Vec<(String, Value<PgScalar>)>>,
+    ) -> Result<(), String> {
+        let schema_module = self.schema_module;
+        with_stmt_savepoint(self.client, |c| seed_pg_rows(c, schema_module, table, &rows))
+    }
+}
+
+fn apply_pg_db_chain(
+    client: &mut postgres::Client,
+    plan: &CompiledTestPlan,
+    db_id: usize,
+    interp: &Interpreter<'_, PgRuntime>,
+) -> Result<(), String> {
+    let mut chain = Vec::new();
+    let mut cur = Some(db_id);
+    while let Some(id) = cur {
+        chain.push(id);
+        cur = plan.dbs[id].parent;
+    }
+    chain.reverse();
+    for id in chain {
+        for seed in &plan.dbs[id].seeds {
+            let mut eval_rows = Vec::with_capacity(seed.rows.len());
+            for row in &seed.rows {
+                let mut cols = Vec::with_capacity(row.len());
+                for (k, e) in row {
+                    let v = interp.eval_expr_standalone(e).map_err(|err| {
+                        format!(
+                            "failed to evaluate seed expression in db `{}` table `{}`: {err}",
+                            plan.dbs[id].name, seed.table
+                        )
+                    })?;
+                    cols.push((k.clone(), v));
+                }
+                eval_rows.push(cols);
+            }
+            seed_pg_rows(client, &plan.module, &seed.table, &eval_rows)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn run_test_plan(
+    plan: &CompiledTestPlan,
+    ddl_sql: &str,
+    db_url: &str,
+    filter: Option<&str>,
+) -> Result<TestSummary, String> {
+    let interp = Interpreter::new(&plan.module, &PgRuntime);
+    let mut planned_cases = Vec::new();
+    for suite in &plan.suites {
+        let suite_prefix = if suite.module.is_empty() {
+            suite.name.clone()
+        } else {
+            format!("{}::{}", suite.module.join("::"), suite.name)
+        };
+        for test in &suite.tests {
+            let cases: Vec<(Option<String>, Vec<Value<PgScalar>>)> = if test.cases.is_empty() {
+                vec![(None, Vec::new())]
+            } else {
+                let mut out = Vec::with_capacity(test.cases.len());
+                for c in &test.cases {
+                    let mut vals = Vec::with_capacity(c.args.len());
+                    for a in &c.args {
+                        let v = interp.eval_expr_standalone(a).map_err(|e| {
+                            format!(
+                                "failed to evaluate param case `{}` of `{suite_prefix}::{}`: {e}",
+                                c.label, test.name
+                            )
+                        })?;
+                        vals.push(v);
+                    }
+                    out.push((Some(c.label.clone()), vals));
+                }
+                out
+            };
+            for (label, args) in cases {
+                let full_name = match label {
+                    Some(l) => format!("{suite_prefix}::{} [{l}]", test.name),
+                    None => format!("{suite_prefix}::{}", test.name),
+                };
+                if let Some(f) = filter
+                    && !full_name.contains(f)
+                {
+                    continue;
+                }
+                planned_cases.push((planned_cases.len(), test.db, test, full_name, args));
+            }
+        }
+    }
+
+    if planned_cases.is_empty() {
+        return Ok(TestSummary::default());
+    }
+
+    let mut client = postgres::Client::connect(db_url, postgres::NoTls)
+        .map_err(|e| format!("failed to connect to PostgreSQL: {e}"))?;
+    let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_schema = format!("rpcql_test_{}_{seq}", std::process::id());
+    let temp_schema_sql = quote_pg_ident(&temp_schema);
+
+    client
+        .batch_execute(&format!(
+            "BEGIN; CREATE SCHEMA {temp_schema_sql}; SET LOCAL search_path TO {temp_schema_sql}, public;"
+        ))
+        .map_err(|e| format!("failed to create temporary PostgreSQL schema: {e}"))?;
+
+    let ddl_res = client
+        .batch_execute(ddl_sql)
+        .map_err(|e| format!("failed to apply schema DDL on PostgreSQL: {e}"));
+    if let Err(err) = ddl_res {
+        let _ = client.batch_execute("ROLLBACK;");
+        return Err(err);
+    }
+
+    // Group cases by `db` fixture so each fixture is seeded once behind a SAVEPOINT.
+    let mut by_db: BTreeMap<Option<usize>, Vec<usize>> = BTreeMap::new();
+    for (idx, db_id, _, _, _) in &planned_cases {
+        by_db.entry(*db_id).or_default().push(*idx);
+    }
+    let mut outcomes_by_idx: HashMap<usize, TestCaseOutcome> = HashMap::new();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for (db_id, indices) in by_db {
+        if let Err(e) = client.batch_execute("SAVEPOINT rpcql_db;") {
+            let _ = client.batch_execute("ROLLBACK;");
+            return Err(format!("failed to start db savepoint: {e}"));
+        }
+        if let Some(id) = db_id
+            && let Err(e) = apply_pg_db_chain(&mut client, plan, id, &interp)
+        {
+            let _ = client.batch_execute("ROLLBACK;");
+            return Err(e);
+        }
+        for idx in indices {
+            let (_, _, test, ref full_name, ref args) = planned_cases[idx];
+            if let Err(e) = client.batch_execute("SAVEPOINT rpcql_case;") {
+                let _ = client.batch_execute("ROLLBACK;");
+                return Err(format!("failed to start case savepoint: {e}"));
+            }
+            let mut host = PgTestHost {
+                client: &mut client,
+                schema_module: &plan.module,
+            };
+            let res = interp.eval_test(test, args.clone(), &mut host);
+            let _ = client.batch_execute("ROLLBACK TO SAVEPOINT rpcql_case; RELEASE SAVEPOINT rpcql_case;");
+            match res {
+                Ok(()) => {
+                    passed += 1;
+                    outcomes_by_idx.insert(
+                        idx,
+                        TestCaseOutcome {
+                            full_name: full_name.clone(),
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    failed += 1;
+                    outcomes_by_idx.insert(
+                        idx,
+                        TestCaseOutcome {
+                            full_name: full_name.clone(),
+                            error: Some(err.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+        let _ = client.batch_execute("ROLLBACK TO SAVEPOINT rpcql_db; RELEASE SAVEPOINT rpcql_db;");
+    }
+
+    let _ = client.batch_execute("ROLLBACK;");
+    let mut outcomes = Vec::with_capacity(planned_cases.len());
+    for i in 0..planned_cases.len() {
+        if let Some(o) = outcomes_by_idx.remove(&i) {
+            outcomes.push(o);
+        }
+    }
+    Ok(TestSummary {
+        passed,
+        failed,
+        outcomes,
+    })
+}

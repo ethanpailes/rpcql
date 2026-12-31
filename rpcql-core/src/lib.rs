@@ -23,7 +23,9 @@ pub use interface::{
     InterfaceVariantKind,
 };
 pub use ir::{
-    BlockIr, BuiltinFn, CaptureIr, CaptureKind, CompiledModule, EnumVariantInitIr,
+    AssertKind, BlockIr, BuiltinFn, CaptureIr, CaptureKind, CompiledModule, CompiledSeedTable,
+    CompiledTest, CompiledTestCase, CompiledTestDb, CompiledTestPlan, CompiledTestSuite,
+    EnumVariantInitIr,
     EnumVariantPatternIr, ExprIr, ExprIrKind, InsertSourceIr, LValueIr, LocalDef, MatchArmIr,
     ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamValue, PathStep, PatternIr,
     QueryCallbackIr, QueryParamIr, RelGraph,

@@ -63,6 +63,7 @@ pub enum Item {
     Fn(FnDecl),
     Query(QueryDecl),
     Modify(ModifyDecl),
+    Suite(SuiteDecl),
 }
 
 impl Item {
@@ -75,8 +76,60 @@ impl Item {
             Item::Fn(fd) => fd.span,
             Item::Query(qd) => qd.span,
             Item::Modify(md) => md.span,
+            Item::Suite(sd) => sd.span,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuiteDecl {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub items: Vec<SuiteItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SuiteItem {
+    ImportDb {
+        path: TypePath,
+        alias: Option<Ident>,
+        span: Span,
+    },
+    Db(TestDbDecl),
+    Test(TestDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedTableBlock {
+    pub table: Ident,
+    pub rows: Vec<Spanned<Vec<(Ident, Expr)>>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDbDecl {
+    pub name: Ident,
+    pub parent: Option<TypePath>,
+    pub tables: Vec<SeedTableBlock>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestParamCase {
+    pub label: Spanned<String>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub using_db: Option<TypePath>,
+    pub body: Block,
+    pub cases: Option<Spanned<Vec<TestParamCase>>>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +348,7 @@ pub struct Block {
 pub enum Stmt {
     Empty(Span),
     Import(ImportDecl),
+    Seed(SeedTableBlock),
     Let {
         pattern: Pattern,
         ty: Option<TypeExpr>,
@@ -339,6 +393,7 @@ impl Stmt {
             | Stmt::Return { span, .. }
             | Stmt::Expr { span, .. } => *span,
             Stmt::Import(imp) => imp.span(),
+            Stmt::Seed(seed) => seed.span,
         }
     }
 }
@@ -393,6 +448,7 @@ pub enum ExprKind {
         path: TypePath,
         fields: Vec<StructLitField>,
     },
+    RecordLit(Vec<(Ident, Expr)>),
     ListLit(Vec<Expr>),
     TupleLit(Vec<Expr>),
     Ascribe {

@@ -50,6 +50,18 @@ enum SubcommandKind {
     Gen(GenArgs),
     /// Type-check and compile all queries without writing generated files.
     Check,
+    /// Run all `suite` query tests in the project.
+    Test(TestArgs),
+}
+
+#[derive(Args)]
+struct TestArgs {
+    /// Optional substring filter applied to `<suite>::<test> [case]` names.
+    filter: Option<String>,
+
+    /// Database connection URL for `postgres` or `mysql` (also reads `RPCQL_TEST_DB_URL`).
+    #[arg(long = "db-url")]
+    db_url: Option<String>,
 }
 
 #[derive(Args)]
@@ -93,6 +105,7 @@ fn main() -> ExitCode {
             cli.rpcql_gen.as_deref(),
         ),
         SubcommandKind::Check => run_check(cli.config.as_deref(), cli.rpcqlc.as_deref()),
+        SubcommandKind::Test(args) => run_test(args, cli.config.as_deref(), cli.rpcqlc.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -177,6 +190,40 @@ fn run_check(explicit_config: Option<&Path>, rpcqlc_override: Option<&Path>) -> 
     }
 
     println!("checked {rel}: ok");
+    Ok(())
+}
+
+fn run_test(
+    args: TestArgs,
+    explicit_config: Option<&Path>,
+    rpcqlc_override: Option<&Path>,
+) -> Result<(), String> {
+    let project = load_project(explicit_config)?;
+    let schema_path = resolve_schema(&project)?;
+    let entry_path = resolve_entry_file(&project)?;
+    let rpcqlc = resolve_tool("rpcqlc", rpcqlc_override);
+
+    let mut cmd = Command::new(&rpcqlc);
+    cmd.arg("test")
+        .arg(&entry_path)
+        .args(["--dialect", project.config.dialect.as_str()])
+        .arg("--ddl")
+        .arg(&schema_path);
+    if let Some(filter) = &args.filter {
+        cmd.arg("--filter").arg(filter);
+    }
+    if let Some(db_url) = &args.db_url {
+        cmd.arg("--db-url").arg(db_url);
+    }
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "failed to invoke `{}`: {e} (ensure `rpcqlc` is installed next to `rpcql` or on PATH, or pass `--rpcqlc`)",
+            rpcqlc.display()
+        )
+    })?;
+    if !status.success() {
+        return Err("one or more tests failed".to_string());
+    }
     Ok(())
 }
 

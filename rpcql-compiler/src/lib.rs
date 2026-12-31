@@ -62,6 +62,23 @@ pub fn compile_with_loader<D: Dialect>(
     Ok(CompileOutput { module, interface })
 }
 
+/// Compiles `entry_source`, optional additional test files (`extras`), and all transitive
+/// dependencies into a standalone [`rpcql_core::CompiledTestPlan`] (leaving production
+/// [`CompiledModule`] and `content_hash` unaffected).
+pub fn compile_for_tests<D: Dialect>(
+    entry_source: &str,
+    extras: Vec<(ModulePath, String)>,
+    loader: &dyn ModuleLoader,
+    catalog: &Catalog,
+    dialect: &D,
+) -> CompileResult<rpcql_core::CompiledTestPlan> {
+    let graph = loader::load_graph_with_extras(Vec::new(), entry_source, extras, loader);
+    if !graph.diagnostics.is_empty() {
+        return Err(graph.diagnostics);
+    }
+    checker::check_graph_for_tests(&graph, catalog, dialect)
+}
+
 /// Lossy analysis entrypoint for editor / LSP tooling. Runs lexing, parsing, and typechecking
 /// end-to-end while retaining partial results and an opt-in [`SemanticIndex`].
 pub fn analyze<D: Dialect>(source: &str, catalog: &Catalog, dialect: &D) -> AnalysisOutput {

@@ -1052,3 +1052,132 @@ query grand_total_no_sort() {
         serde_json::json!([{ "id": 1, "total": 210 }])
     );
 }
+
+#[test]
+fn sqlite_test_harness_runs_suites_inheritance_isolation_and_assertions() {
+    let ddl = r#"
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    bio TEXT
+);
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    amount INTEGER NOT NULL
+);
+"#;
+    let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();
+
+    let fixtures_src = r#"
+suite shared {
+    db base {
+        users {
+            { id: 1, name: "fred" },
+            { id: 2, name: "alice", bio: "engineer" },
+        }
+        orders {
+            { id: 10, user_id: 1, amount: 100 },
+        }
+    }
+}
+"#;
+    let entry_src = r#"
+query get_user(id: int) -> First<{ id: int, name: text, bio: Maybe<text> }> {
+    schema::users.filter(\u -> u.id == id).map(\u -> { id: u.id, name: u.name, bio: u.bio }).first()
+}
+
+query require_user(id: int) -> One<{ id: int, name: text }> {
+    schema::users.filter(\u -> u.id == id).map(\u -> { id: u.id, name: u.name }).one()
+}
+
+query all_user_ids() {
+    schema::users.map(\u -> { id: u.id })
+}
+
+modify add_order(id: int, user_id: int, amount: int) {
+    schema::orders.insert({ id: id, user_id: user_id, amount: amount })
+}
+
+query count_orders_for(user_id: int) {
+    schema::orders.filter(\o -> o.user_id == user_id).aggregate(\_ -> { c: count() }).one()
+}
+
+suite app_tests {
+    import fixtures::shared::base;
+
+    db with_vip from base {
+        users {
+            { id: 3, name: "vip" },
+        }
+    }
+
+    test lookup_cases(id: int, expected: Maybe<{ id: int, name: text, bio: Maybe<text> }>) using with_vip {
+        assert_eq(get_user(id), expected);
+    } params {
+        "fred omitted nullable bio": (1, { id: 1, name: "fred", bio: unknown }),
+        "alice with bio": (2, { id: 2, name: "alice", bio: "engineer" }),
+        "vip inherited": (3, { id: 3, name: "vip", bio: unknown }),
+        "missing": (99, unknown),
+    }
+
+    test single_param_require(id: int) using with_vip {
+        let u = require_user(id);
+        assert_eq(u.id, id);
+    } params {
+        "fred": 1,
+        "vip": 3,
+    }
+
+    test isolation_mutates_copy() using base {
+        assert_eq(add_order(11, 2, 50), 1);
+        seed orders {
+            { id: 12, user_id: 2, amount: 25 },
+        };
+        assert_eq(count_orders_for(2).c, 2);
+    }
+
+    test isolation_sees_clean_base() using base {
+        assert_eq(count_orders_for(2).c, 0);
+        assert_bag_eq(all_user_ids(), [{ id: 2 }, { id: 1 }]);
+        assert_ne(get_user(1), unknown);
+    }
+
+    test errors_caught() using base {
+        assert_err(require_user(999));
+        // FK violation on nonexistent user_id.
+        assert_err(add_order(99, 999, 10));
+    }
+
+    test empty_db_default() {
+        assert_eq(all_user_ids(), []);
+    }
+
+    test failing_case() using base {
+        assert_eq(count_orders_for(1).c, 999, "wrong count");
+    }
+}
+"#;
+    let mut loader = rpcql_compiler::MemoryModuleLoader::new();
+    loader.insert(vec!["fixtures".to_string()], fixtures_src.to_string());
+    let plan = rpcql_compiler::compile_for_tests(
+        entry_src,
+        vec![(vec!["fixtures".to_string()], fixtures_src.to_string())],
+        &loader,
+        &cat,
+        &SqliteDialect,
+    )
+    .unwrap_or_else(|errs| {
+        panic!(
+            "compile_for_tests failed:\n{}",
+            errs.iter().map(|e| e.format(entry_src)).collect::<Vec<_>>().join("\n")
+        )
+    });
+
+    let summary = rpcql_sqlite::run_test_plan(&plan, ddl, None).unwrap();
+    assert_eq!(summary.passed, 10, "{:#?}", summary.outcomes);
+    assert_eq!(summary.failed, 1, "{:#?}", summary.outcomes);
+    let fail = summary.outcomes.iter().find(|o| o.error.is_some()).unwrap();
+    assert_eq!(fail.full_name, "app_tests::failing_case");
+    assert!(fail.error.as_deref().unwrap().contains("wrong count"));
+}

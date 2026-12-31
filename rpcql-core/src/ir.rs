@@ -169,6 +169,8 @@ pub enum ExprIrKind {
         struct_id: StructId,
         fields: Vec<(String, ExprIr)>,
     },
+    /// Anonymous record literal `{ field: expr, ... }` (allowed inside `suite` `test` blocks).
+    RecordLit(Vec<(String, ExprIr)>),
     ListLit(Vec<ExprIr>),
     TupleLit(Vec<ExprIr>),
     FieldAccess {
@@ -258,6 +260,31 @@ pub enum ExprIrKind {
     Returning {
         base: Box<ExprIr>,
         proj: Box<ExprIr>,
+    },
+    /// Immediately execute a `query` against the active test DB (only emitted inside `CompiledTestSuite`).
+    ExecQuery {
+        query: String,
+        args: Vec<ExprIr>,
+    },
+    /// Immediately execute a `modify` against the active test DB (only emitted inside `CompiledTestSuite`).
+    ExecModify {
+        modify: String,
+        args: Vec<ExprIr>,
+    },
+    /// Insert seed rows into a table in the active test DB (only emitted inside `CompiledTestSuite`).
+    SeedTable {
+        table: String,
+        rows: Vec<Vec<(String, ExprIr)>>,
+    },
+    /// Test assertion (only emitted inside `CompiledTestSuite`).
+    Assert {
+        kind: AssertKind,
+        args: Vec<ExprIr>,
+        message: Option<Box<ExprIr>>,
+    },
+    /// Expect `expr` to fail with a runtime or DB error (only emitted inside `CompiledTestSuite`).
+    AssertErr {
+        expr: Box<ExprIr>,
     },
 }
 
@@ -712,6 +739,72 @@ pub struct ReturningClause {
     pub row: RowId,
     pub proj: ScalarIr,
     pub row_type: Type,
+}
+
+/// Assertion kind used in `suite` `test` blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AssertKind {
+    True,
+    Eq,
+    Ne,
+    BagEq,
+}
+
+/// Compiled test-only seed rows for one table block inside a `db` declaration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledSeedTable {
+    pub table: String,
+    pub rows: Vec<Vec<(String, ExprIr)>>,
+}
+
+/// Compiled named test database fixture (`db <name> [from <parent>] { ... }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledTestDb {
+    pub id: usize,
+    pub module: Vec<String>,
+    pub suite: String,
+    pub name: String,
+    pub parent: Option<usize>,
+    pub seeds: Vec<CompiledSeedTable>,
+}
+
+/// One labeled case inside a parameterized test's `params { ... }` block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledTestCase {
+    pub label: String,
+    pub args: Vec<ExprIr>,
+}
+
+/// Compiled `test` declaration inside a `suite`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledTest {
+    pub name: String,
+    pub db: Option<usize>,
+    pub named_params: Vec<(String, Type)>,
+    pub param: PatternIr,
+    pub param_type: Type,
+    pub body: BlockIr,
+    pub locals: Vec<LocalDef>,
+    /// Empty for non-parameterized tests (which run once with no arguments).
+    pub cases: Vec<CompiledTestCase>,
+}
+
+/// Compiled `suite` declaration. Kept separate from [`CompiledModule`] so test edits never
+/// affect production output or `content_hash`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledTestSuite {
+    pub module: Vec<String>,
+    pub name: String,
+    pub tests: Vec<CompiledTest>,
+}
+
+/// Full compiled test plan for a project. `module` contains all queries and modifications
+/// across loaded modules (including unexported ones) for in-test execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledTestPlan {
+    pub module: CompiledModule,
+    pub dbs: Vec<CompiledTestDb>,
+    pub suites: Vec<CompiledTestSuite>,
 }
 
 /// Concrete bound parameter passed alongside `RelGraph` / `ModPlan` to the DB driver/SPI.

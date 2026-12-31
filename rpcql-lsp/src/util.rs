@@ -92,7 +92,7 @@ pub fn is_valid_ident(name: &str) -> bool {
 
 pub const KEYWORDS: &[&str] = &[
     "break", "continue", "else", "enum", "false", "fn", "for", "if", "import", "in", "let",
-    "match", "mod", "modify", "query", "rel", "return", "schema", "struct", "true", "type",
+    "match", "mod", "modify", "query", "rel", "return", "schema", "struct", "suite", "true", "type",
     "typeof", "unknown", "var", "while", "Maybe", "List", "First", "One",
 ];
 
@@ -198,6 +198,11 @@ pub const BUILTINS: &[(&str, &str, &str)] = &[
     ("first_value", "first_value(expr: T) -> Maybe<T>", "Window: value of `expr` at the first row of the current frame (requires `sort`)."),
     ("last_value", "last_value(expr: T) -> Maybe<T>", "Window: value of `expr` at the last row of the current frame (requires `sort`)."),
     ("nth_value", "nth_value(expr: T, n: int) -> Maybe<T>", "Window: value of `expr` at the 1-based `n`-th row of the current frame (requires `sort`)."),
+    ("assert", "assert(cond: bool, [msg: string]) -> ()", "Test: fail the test if `cond` is not `true`."),
+    ("assert_eq", "assert_eq(actual: T, expected: T, [msg: string]) -> ()", "Test: fail the test if `actual != expected` (structural equality; `unknown == unknown`)."),
+    ("assert_ne", "assert_ne(actual: T, expected: T, [msg: string]) -> ()", "Test: fail the test if `actual == expected`."),
+    ("assert_bag_eq", "assert_bag_eq(actual: List<T>, expected: List<T>, [msg: string]) -> ()", "Test: fail the test if `actual` and `expected` differ as unordered multisets."),
+    ("assert_err", "assert_err(expr: T) -> ()", "Test: fail the test unless evaluating `expr` raises a runtime or database error."),
 ];
 
 pub fn rel_op_info(name: &str) -> Option<(&'static str, &'static str)> {

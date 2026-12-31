@@ -54,6 +54,65 @@ pub fn check_graph_and_lower<D: Dialect>(
     Ok(module)
 }
 
+/// Typechecks and lowers a pre-loaded multi-file [`ModuleGraph`] plus all `suite` blocks into a
+/// standalone [`rpcql_core::CompiledTestPlan`].
+pub fn check_graph_for_tests<D: Dialect>(
+    graph: &ModuleGraph,
+    catalog: &Catalog,
+    dialect: &D,
+) -> CompileResult<rpcql_core::CompiledTestPlan> {
+    let mut checker = Checker::new(catalog, dialect, None);
+    checker.save_module_snapshots = true;
+    let (base_module, entry_spans) = checker.run_graph(graph);
+    if !checker.errors.is_empty() {
+        return Err(checker.errors);
+    }
+    let mut all_queries = Vec::new();
+    let mut all_mods = Vec::new();
+    let mut all_entry_spans: HashMap<String, Span> = entry_spans;
+    for mod_path in &graph.topo_order {
+        if let Some(exports) = checker.module_exports.get(mod_path) {
+            for mut q in exports.queries.clone() {
+                let qname = qualify_name(mod_path, &q.name, "::");
+                let span = exports.query_spans.get(&q.name).copied().unwrap_or_default();
+                q.id = QueryId(all_queries.len() as u32);
+                q.module = mod_path.clone();
+                q.name = qname.clone();
+                all_entry_spans.entry(qname).or_insert(span);
+                all_queries.push(q);
+            }
+            for mut m in exports.modifications.clone() {
+                let mname = qualify_name(mod_path, &m.name, "::");
+                let span = exports.mod_spans.get(&m.name).copied().unwrap_or_default();
+                m.id = ModId(all_mods.len() as u32);
+                m.module = mod_path.clone();
+                m.name = mname.clone();
+                all_entry_spans.entry(mname).or_insert(span);
+                all_mods.push(m);
+            }
+        }
+    }
+    let mut test_module = CompiledModule {
+        queries: all_queries,
+        modifications: all_mods,
+        ..base_module
+    };
+    let span_refs: HashMap<&str, Span> = all_entry_spans
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    test_module.referenced_schema = crate::analysis::analyze_module(&test_module, catalog, &span_refs)?;
+    let (dbs, suites) = checker.check_all_suites(graph);
+    if !checker.errors.is_empty() {
+        return Err(checker.errors);
+    }
+    Ok(rpcql_core::CompiledTestPlan {
+        module: test_module,
+        dbs,
+        suites,
+    })
+}
+
 /// Typechecks `program` while collecting an editor-oriented [`SemanticIndex`].
 /// Partial semantic information is preserved even when `errors` is non-empty.
 pub fn check_and_analyze<D: Dialect>(
@@ -154,6 +213,14 @@ struct ResolvedAlias {
 }
 
 #[derive(Default, Clone)]
+struct ModuleScopeSnapshot {
+    type_ns: HashMap<String, TypeEntry>,
+    fns: HashMap<String, FnSigInfo>,
+    imported_modules: HashMap<String, ModulePath>,
+    imported_entries: Vec<(ModulePath, String, Option<String>, Span)>,
+}
+
+#[derive(Default, Clone)]
 struct ModuleExports {
     types: HashMap<String, TypeEntry>,
     fns: HashMap<String, FnSigInfo>,
@@ -232,6 +299,9 @@ struct Checker<'a, D: Dialect> {
     current_module: ModulePath,
     collect_semantics_for: Option<ModulePath>,
     saved_semantics: Option<SemanticIndex>,
+    save_module_snapshots: bool,
+    module_snapshots: HashMap<ModulePath, ModuleScopeSnapshot>,
+    in_test: bool,
     module_exports: HashMap<ModulePath, ModuleExports>,
     resolved_aliases: Vec<ResolvedAlias>,
     all_functions: Vec<ScriptFn>,
@@ -298,6 +368,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
             current_module: Vec::new(),
             collect_semantics_for,
             saved_semantics: None,
+            save_module_snapshots: false,
+            module_snapshots: HashMap::new(),
+            in_test: false,
             module_exports: HashMap::new(),
             resolved_aliases: Vec::new(),
             all_functions: Vec::new(),
@@ -692,7 +765,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     }
                 }
             },
-            ExprIrKind::StructLit { fields, .. } => {
+            ExprIrKind::StructLit { fields, .. } | ExprIrKind::RecordLit(fields) => {
                 for (_, e) in fields {
                     self.finalize_expr(e, span);
                 }
@@ -829,6 +902,29 @@ impl<'a, D: Dialect> Checker<'a, D> {
             ExprIrKind::Returning { base, proj } => {
                 self.finalize_expr(base, span);
                 self.finalize_expr(proj, span);
+            }
+            ExprIrKind::ExecQuery { args, .. } | ExprIrKind::ExecModify { args, .. } => {
+                for a in args {
+                    self.finalize_expr(a, span);
+                }
+            }
+            ExprIrKind::SeedTable { rows, .. } => {
+                for row in rows {
+                    for (_, e) in row {
+                        self.finalize_expr(e, span);
+                    }
+                }
+            }
+            ExprIrKind::Assert { args, message, .. } => {
+                for a in args {
+                    self.finalize_expr(a, span);
+                }
+                if let Some(m) = message {
+                    self.finalize_expr(m, span);
+                }
+            }
+            ExprIrKind::AssertErr { expr } => {
+                self.finalize_expr(expr, span);
             }
         }
     }
@@ -1293,6 +1389,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     }
                     self.modify_decls.push((mid, md.clone()));
                 }
+                ast::Item::Suite(_) => {}
             }
         }
 
@@ -1842,6 +1939,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
             sig.param_ty = self.tctx.deep_resolve(&sig.param_ty);
         }
         self.all_functions.extend(functions);
+
+        if self.save_module_snapshots {
+            self.module_snapshots.insert(
+                mod_path.clone(),
+                ModuleScopeSnapshot {
+                    type_ns: self.type_ns.clone(),
+                    fns: self.fns.clone(),
+                    imported_modules: self.imported_modules.clone(),
+                    imported_entries: self.imported_entries.clone(),
+                },
+            );
+        }
 
         ModuleExports {
             types: own_types,
@@ -2943,6 +3052,23 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.apply_import(imp, false, None);
                 None
             }
+            ast::Stmt::Seed(seed) => {
+                if !self.in_test {
+                    self.error(
+                        seed.span,
+                        "`seed` statements are only allowed inside `suite` `test` blocks",
+                    );
+                    return None;
+                }
+                let compiled = self.check_seed_table_block(seed);
+                Some(StmtIr::Expr(ExprIr {
+                    kind: ExprIrKind::SeedTable {
+                        table: compiled.table,
+                        rows: compiled.rows,
+                    },
+                    ty: Type::Unit,
+                }))
+            }
             ast::Stmt::Let {
                 pattern,
                 ty,
@@ -3674,6 +3800,17 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.error(field.span, format!("unknown field `{}` on struct `{name}`", field.node));
                 InfType::Error
             }
+            InfType::Record(fields) => {
+                if let Some(fty) = fields.get(&field.node) {
+                    fty.clone()
+                } else {
+                    self.error(
+                        field.span,
+                        format!("unknown field `{}` on record", field.node),
+                    );
+                    InfType::Error
+                }
+            }
             InfType::Error => InfType::Error,
             other => {
                 self.error(
@@ -3926,6 +4063,39 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
                 }
             }
+            ast::ExprKind::RecordLit(fields) => {
+                if !self.in_test {
+                    self.error(
+                        span,
+                        "anonymous record literals are only allowed inside query expressions and `suite` `test` blocks",
+                    );
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
+                let exp_fields = expected.and_then(|e| {
+                    let (_, inner) = unwrap_inf_maybe(&mut self.tctx, e);
+                    match inner {
+                        InfType::Record(fs) => Some(fs),
+                        _ => None,
+                    }
+                });
+                let mut map = BTreeMap::new();
+                let mut inits = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    if map.contains_key(&k.node) {
+                        self.error(k.span, format!("duplicate field `{}` in record literal", k.node));
+                    }
+                    let exp_v = exp_fields.as_ref().and_then(|fs| fs.get(&k.node));
+                    let (vir, mut vty) = self.check_expr(v, exp_v);
+                    if let Some(ev) = exp_v
+                        && self.tctx.coerce(&vty, ev).is_ok()
+                    {
+                        vty = ev.clone();
+                    }
+                    map.insert(k.node.clone(), vty);
+                    inits.push((k.node.clone(), vir));
+                }
+                self.make_expr(ExprIrKind::RecordLit(inits), InfType::Record(map), span)
+            }
             ast::ExprKind::StructLit { path, fields } => {
                 if let Some(TypeEntry::Struct(sid)) = self.resolve_type_path(path) {
                     let def = self.structs[&sid].clone();
@@ -4166,6 +4336,12 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 )
             }
             ast::ExprKind::Call { callee, args } => {
+                if self.in_test
+                    && let ast::ExprKind::Path(path) = &callee.kind
+                    && let Some(res) = self.try_check_test_call(path, args, span)
+                {
+                    return res;
+                }
                 let (cir, cty) = self.check_expr(callee, None);
                 let resolved_c = self.tctx.resolve(&cty);
                 let (param_ty, ret_ty) = match resolved_c {
@@ -7127,6 +7303,683 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
         self.error(name.span, format!("unknown function `{fname}` in query expression"));
         self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+    }
+
+    // ---- Test suite checking & lowering ----
+
+    fn check_all_suites(
+        &mut self,
+        graph: &ModuleGraph,
+    ) -> (Vec<rpcql_core::CompiledTestDb>, Vec<rpcql_core::CompiledTestSuite>) {
+        // Index all `(module, suite, db)` declarations and detect duplicate suites/dbs.
+        let mut db_index: HashMap<(ModulePath, String, String), usize> = HashMap::new();
+        let mut suite_list: Vec<(ModulePath, &ast::SuiteDecl)> = Vec::new();
+        let mut db_decls: Vec<(usize, ModulePath, String, &ast::TestDbDecl)> = Vec::new();
+        let mut seen_suites: HashSet<(ModulePath, String)> = HashSet::new();
+
+        for mod_path in &graph.topo_order {
+            let Some(loaded) = graph.modules.get(mod_path) else {
+                continue;
+            };
+            for item in &loaded.program.items {
+                if let ast::Item::Suite(sd) = item {
+                    self.current_module = mod_path.clone();
+                    if !seen_suites.insert((mod_path.clone(), sd.name.node.clone())) {
+                        self.error(
+                            sd.name.span,
+                            format!("duplicate `suite` `{}` in this module", sd.name.node),
+                        );
+                        continue;
+                    }
+                    suite_list.push((mod_path.clone(), sd));
+                    for sitem in &sd.items {
+                        if let ast::SuiteItem::Db(db) = sitem {
+                            let key = (mod_path.clone(), sd.name.node.clone(), db.name.node.clone());
+                            if db_index.contains_key(&key) {
+                                self.error(
+                                    db.name.span,
+                                    format!(
+                                        "duplicate `db` `{}` in suite `{}`",
+                                        db.name.node, sd.name.node
+                                    ),
+                                );
+                                continue;
+                            }
+                            let id = db_decls.len();
+                            db_index.insert(key, id);
+                            db_decls.push((id, mod_path.clone(), sd.name.node.clone(), db));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve per-suite `import <suite>::<db>` / `import <mod>::<suite>::<db>` declarations.
+        let mut suite_imports: HashMap<(ModulePath, String), HashMap<String, usize>> =
+            HashMap::new();
+        for (mod_path, sd) in &suite_list {
+            self.current_module = mod_path.clone();
+            let mut imports_map = HashMap::new();
+            for sitem in &sd.items {
+                if let ast::SuiteItem::ImportDb { path, alias, span } = sitem {
+                    if let Some(target_id) =
+                        resolve_db_path(mod_path, &sd.name.node, path, &imports_map, &db_index, false)
+                    {
+                        let local = alias
+                            .as_ref()
+                            .map_or_else(|| path.last().node.clone(), |a| a.node.clone());
+                        if db_index.contains_key(&(mod_path.clone(), sd.name.node.clone(), local.clone()))
+                            || imports_map.insert(local.clone(), target_id).is_some()
+                        {
+                            self.error(
+                                *span,
+                                format!("duplicate `db` name `{local}` in suite `{}`", sd.name.node),
+                            );
+                        }
+                    } else {
+                        self.error(
+                            *span,
+                            format!(
+                                "unknown test db `{}` (expected `<suite>::<db>` or `<module>::<suite>::<db>`)",
+                                path.display()
+                            ),
+                        );
+                    }
+                }
+            }
+            suite_imports.insert((mod_path.clone(), sd.name.node.clone()), imports_map);
+        }
+
+        // Resolve `db ... from <parent>` edges and check for cycles.
+        let mut parents: Vec<Option<usize>> = vec![None; db_decls.len()];
+        for (id, mod_path, suite_name, db) in &db_decls {
+            self.current_module = mod_path.clone();
+            if let Some(p_path) = &db.parent {
+                let imports_map = &suite_imports[&(mod_path.clone(), suite_name.clone())];
+                if let Some(pid) =
+                    resolve_db_path(mod_path, suite_name, p_path, imports_map, &db_index, true)
+                {
+                    parents[*id] = Some(pid);
+                } else {
+                    self.error(
+                        p_path.span(),
+                        format!("unknown parent db `{}`", p_path.display()),
+                    );
+                }
+            }
+        }
+        let mut visit_state = vec![0u8; db_decls.len()];
+        for (id, mod_path, _, db) in &db_decls {
+            let mut cur = Some(*id);
+            let mut trail = Vec::new();
+            while let Some(c) = cur {
+                if visit_state[c] == 2 {
+                    break;
+                }
+                if visit_state[c] == 1 {
+                    self.current_module = mod_path.clone();
+                    self.error(
+                        db.span,
+                        format!("cyclic `db ... from` inheritance involving `{}`", db.name.node),
+                    );
+                    parents[*id] = None;
+                    break;
+                }
+                visit_state[c] = 1;
+                trail.push(c);
+                cur = parents[c];
+            }
+            for c in trail {
+                visit_state[c] = 2;
+            }
+        }
+
+        // Typecheck `db` seed blocks.
+        let mut compiled_dbs = Vec::with_capacity(db_decls.len());
+        self.in_test = true;
+        for (id, mod_path, suite_name, db) in &db_decls {
+            self.restore_module_snapshot(mod_path);
+            self.current_locals.clear();
+            self.current_local_types.clear();
+            self.scopes = vec![Scope::default()];
+            let mut seeds = Vec::with_capacity(db.tables.len());
+            for tbl in &db.tables {
+                let mut compiled = self.check_seed_table_block(tbl);
+                for row in &mut compiled.rows {
+                    for (_, e) in row {
+                        self.finalize_expr(e, tbl.span);
+                    }
+                }
+                seeds.push(compiled);
+            }
+            compiled_dbs.push(rpcql_core::CompiledTestDb {
+                id: *id,
+                module: mod_path.clone(),
+                suite: suite_name.clone(),
+                name: db.name.node.clone(),
+                parent: parents[*id],
+                seeds,
+            });
+        }
+
+        // Typecheck `test` blocks in every suite.
+        let mut compiled_suites = Vec::with_capacity(suite_list.len());
+        for (mod_path, sd) in &suite_list {
+            self.restore_module_snapshot(mod_path);
+            let imports_map = &suite_imports[&(mod_path.clone(), sd.name.node.clone())];
+            let mut seen_tests = HashSet::new();
+            let mut compiled_tests = Vec::new();
+            for sitem in &sd.items {
+                let ast::SuiteItem::Test(t) = sitem else {
+                    continue;
+                };
+                if !seen_tests.insert(t.name.node.clone()) {
+                    self.error(
+                        t.name.span,
+                        format!("duplicate `test` `{}` in suite `{}`", t.name.node, sd.name.node),
+                    );
+                }
+                let db_id = if let Some(u_path) = &t.using_db {
+                    let resolved = resolve_db_path(
+                        mod_path,
+                        &sd.name.node,
+                        u_path,
+                        imports_map,
+                        &db_index,
+                        true,
+                    );
+                    if resolved.is_none() {
+                        self.error(u_path.span(), format!("unknown test db `{}`", u_path.display()));
+                    }
+                    resolved
+                } else {
+                    None
+                };
+
+                self.current_type_params.clear();
+                self.type_param_spans.clear();
+                let mut param_tys = Vec::with_capacity(t.params.len());
+                let mut named_params = Vec::with_capacity(t.params.len());
+                for (i, p) in t.params.iter().enumerate() {
+                    let pty = self.resolve_type_expr(&p.ty);
+                    let pname = match &p.pattern.kind {
+                        PatternKind::Binding(id) => id.node.clone(),
+                        _ => format!("arg{i}"),
+                    };
+                    param_tys.push(pty.clone());
+                    named_params.push((pname, pty));
+                }
+                let packed_param_ty = pack_param_types(&param_tys);
+
+                // Check `params { "label": expr, ... }` block.
+                self.current_locals.clear();
+                self.current_local_types.clear();
+                self.scopes = vec![Scope::default()];
+                let mut compiled_cases = Vec::new();
+                match (&t.cases, t.params.is_empty()) {
+                    (None, false) => {
+                        self.error(
+                            t.span,
+                            format!(
+                                "parameterized test `{}` requires a `params {{ ... }}` block",
+                                t.name.node
+                            ),
+                        );
+                    }
+                    (Some(cases), true) => {
+                        self.error(
+                            cases.span,
+                            format!(
+                                "non-parameterized test `{}` cannot have a `params {{ ... }}` block",
+                                t.name.node
+                            ),
+                        );
+                    }
+                    (None, true) => {}
+                    (Some(cases), false) => {
+                        if cases.node.is_empty() {
+                            self.error(
+                                cases.span,
+                                format!("`params` block in test `{}` must have at least one case", t.name.node),
+                            );
+                        }
+                        let mut seen_labels = HashSet::new();
+                        for c in &cases.node {
+                            if !seen_labels.insert(c.label.node.clone()) {
+                                self.error(
+                                    c.label.span,
+                                    format!("duplicate case label `{}` in test `{}`", c.label.node, t.name.node),
+                                );
+                            }
+                            let mut case_args = Vec::with_capacity(param_tys.len());
+                            if param_tys.len() == 1 {
+                                let (mut air, aty) = self.check_expr(&c.value, Some(&param_tys[0]));
+                                if let Err(msg) = self.tctx.coerce(&aty, &param_tys[0]) {
+                                    self.error(c.value.span, msg);
+                                }
+                                self.finalize_expr(&mut air, c.value.span);
+                                case_args.push(air);
+                            } else {
+                                match &c.value.kind {
+                                    ast::ExprKind::TupleLit(items) if items.len() == param_tys.len() => {
+                                        for (item, pty) in items.iter().zip(param_tys.iter()) {
+                                            let (mut air, aty) = self.check_expr(item, Some(pty));
+                                            if let Err(msg) = self.tctx.coerce(&aty, pty) {
+                                                self.error(item.span, msg);
+                                            }
+                                            self.finalize_expr(&mut air, item.span);
+                                            case_args.push(air);
+                                        }
+                                    }
+                                    _ => {
+                                        self.error(
+                                            c.value.span,
+                                            format!(
+                                                "expected tuple of {} argument(s) for case `{}`",
+                                                param_tys.len(),
+                                                c.label.node
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            compiled_cases.push(rpcql_core::CompiledTestCase {
+                                label: c.label.node.clone(),
+                                args: case_args,
+                            });
+                        }
+                    }
+                }
+
+                // Check test body.
+                self.current_locals.clear();
+                self.current_local_types.clear();
+                self.local_spans.clear();
+                self.local_mod_rows.clear();
+                self.current_ret_ty = Some(InfType::Unit);
+                self.loop_depth = 0;
+                self.scopes = vec![Scope::default()];
+                self.push_scope(true);
+                let param_ir = self.bind_fn_params(&t.params, &packed_param_ty, t.span);
+                let (mut body_ir, _) = self.check_block(&t.body, None);
+                self.pop_scope();
+                self.current_ret_ty = None;
+
+                let mut locals = std::mem::take(&mut self.current_locals);
+                let mut param_type = self.encode_type(&packed_param_ty, t.span);
+                self.finalize_type(&mut param_type, t.span);
+                for loc in &mut locals {
+                    self.finalize_type(&mut loc.ty, t.span);
+                }
+                let mut encoded_named: Vec<(String, Type)> = named_params
+                    .iter()
+                    .map(|(n, ty)| (n.clone(), self.encode_type(ty, t.span)))
+                    .collect();
+                for (_, ty) in &mut encoded_named {
+                    self.finalize_type(ty, t.span);
+                }
+                self.finalize_block(&mut body_ir, t.span);
+
+                compiled_tests.push(rpcql_core::CompiledTest {
+                    name: t.name.node.clone(),
+                    db: db_id,
+                    named_params: encoded_named,
+                    param: param_ir,
+                    param_type,
+                    body: body_ir,
+                    locals,
+                    cases: compiled_cases,
+                });
+            }
+            compiled_suites.push(rpcql_core::CompiledTestSuite {
+                module: mod_path.clone(),
+                name: sd.name.node.clone(),
+                tests: compiled_tests,
+            });
+        }
+        self.in_test = false;
+        (compiled_dbs, compiled_suites)
+    }
+
+    fn restore_module_snapshot(&mut self, mod_path: &ModulePath) {
+        self.current_module = mod_path.clone();
+        if let Some(snap) = self.module_snapshots.get(mod_path).cloned() {
+            self.type_ns = snap.type_ns;
+            self.fns = snap.fns;
+            self.imported_modules = snap.imported_modules;
+            self.imported_entries = snap.imported_entries;
+        }
+    }
+
+    fn check_seed_table_block(
+        &mut self,
+        tbl: &ast::SeedTableBlock,
+    ) -> rpcql_core::CompiledSeedTable {
+        let Some(ts) = self.catalog.get(&tbl.table.node).cloned() else {
+            self.error(
+                tbl.table.span,
+                format!("unknown table `{}` in database catalog", tbl.table.node),
+            );
+            return rpcql_core::CompiledSeedTable {
+                table: tbl.table.node.clone(),
+                rows: Vec::new(),
+            };
+        };
+        let mut rows = Vec::with_capacity(tbl.rows.len());
+        for row in &tbl.rows {
+            let mut supplied = HashSet::new();
+            let mut cols = Vec::with_capacity(row.node.len());
+            for (k, v) in &row.node {
+                if !supplied.insert(k.node.clone()) {
+                    self.error(k.span, format!("duplicate column `{}` in seed row", k.node));
+                    continue;
+                }
+                if ts.generated.contains(&k.node) {
+                    self.error(
+                        k.span,
+                        format!("cannot seed generated column `{}.{}`", tbl.table.node, k.node),
+                    );
+                    continue;
+                }
+                let Some(col_ty) = ts.columns.get(&k.node) else {
+                    self.error(
+                        k.span,
+                        format!("unknown column `{}` on table `{}`", k.node, tbl.table.node),
+                    );
+                    continue;
+                };
+                let expected = InfType::from_core(col_ty);
+                let (vir, vty) = self.check_expr(v, Some(&expected));
+                if let Err(msg) = self.tctx.coerce(&vty, &expected) {
+                    self.error(v.span, msg);
+                }
+                cols.push((k.node.clone(), vir));
+            }
+            for (col_name, col_ty) in &ts.columns {
+                if !supplied.contains(col_name)
+                    && !ts.defaults.contains(col_name)
+                    && !ts.generated.contains(col_name)
+                    && !matches!(col_ty, Type::Maybe(_))
+                {
+                    self.error(
+                        row.span,
+                        format!(
+                            "missing required column `{col_name}` in seed row for table `{}`",
+                            tbl.table.node
+                        ),
+                    );
+                }
+            }
+            rows.push(cols);
+        }
+        rpcql_core::CompiledSeedTable {
+            table: tbl.table.node.clone(),
+            rows,
+        }
+    }
+
+    fn try_check_test_call(
+        &mut self,
+        path: &ast::TypePath,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<(ExprIr, InfType)> {
+        if path.is_single() {
+            let name = path.first().node.as_str();
+            if let Some(kind) = match name {
+                "assert" => Some(rpcql_core::AssertKind::True),
+                "assert_eq" => Some(rpcql_core::AssertKind::Eq),
+                "assert_ne" => Some(rpcql_core::AssertKind::Ne),
+                "assert_bag_eq" => Some(rpcql_core::AssertKind::BagEq),
+                _ => None,
+            } {
+                let min_args = if kind == rpcql_core::AssertKind::True { 1 } else { 2 };
+                if args.len() < min_args || args.len() > min_args + 1 {
+                    self.error(
+                        span,
+                        format!(
+                            "`{name}` expects {min_args} or {} argument(s), found {}",
+                            min_args + 1,
+                            args.len()
+                        ),
+                    );
+                    return Some(self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Unit, span));
+                }
+                let mut ir_args = Vec::with_capacity(min_args);
+                match kind {
+                    rpcql_core::AssertKind::True => {
+                        let (cir, cty) = self.check_expr(&args[0], Some(&InfType::bool()));
+                        let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &cty);
+                        if !matches!(inner, InfType::Error)
+                            && self.tctx.unify(&inner, &InfType::bool()).is_err()
+                        {
+                            self.error(
+                                args[0].span,
+                                format!("`assert` expects `bool`, found `{}`", self.tctx.fmt(&cty)),
+                            );
+                        }
+                        ir_args.push(cir);
+                    }
+                    rpcql_core::AssertKind::Eq | rpcql_core::AssertKind::Ne => {
+                        let (air, aty) = self.check_expr(&args[0], None);
+                        let (bir, bty) = self.check_expr(&args[1], Some(&aty));
+                        let (_, ai) = unwrap_inf_maybe(&mut self.tctx, &aty);
+                        let (_, bi) = unwrap_inf_maybe(&mut self.tctx, &bty);
+                        if let Err(msg) = self.tctx.unify(&ai, &bi) {
+                            self.error(span, msg);
+                        }
+                        ir_args.push(air);
+                        ir_args.push(bir);
+                    }
+                    rpcql_core::AssertKind::BagEq => {
+                        let (air, aty) = self.check_expr(&args[0], None);
+                        let (bir, bty) = self.check_expr(&args[1], Some(&aty));
+                        let ar = self.tctx.resolve(&aty);
+                        let br = self.tctx.resolve(&bty);
+                        match (ar, br) {
+                            (InfType::List(ae), InfType::List(be)) => {
+                                if let Err(msg) = self.tctx.unify(&ae, &be) {
+                                    self.error(span, msg);
+                                }
+                            }
+                            (InfType::Error, _) | (_, InfType::Error) => {}
+                            (l, r) => {
+                                self.error(
+                                    span,
+                                    format!(
+                                        "`assert_bag_eq` expects two `List<T>` values, found `{}` and `{}`",
+                                        self.tctx.fmt(&l),
+                                        self.tctx.fmt(&r)
+                                    ),
+                                );
+                            }
+                        }
+                        ir_args.push(air);
+                        ir_args.push(bir);
+                    }
+                }
+                let message = if args.len() == min_args + 1 {
+                    let (mir, mty) = self.check_expr(&args[min_args], None);
+                    let mr = self.tctx.resolve(&mty);
+                    let is_str = matches!(&mr, InfType::Scalar(s) if *s == self.dialect.string_literal_type());
+                    if !is_str && !matches!(mr, InfType::Error) {
+                        self.error(
+                            args[min_args].span,
+                            format!("assertion message must be a string, found `{}`", self.tctx.fmt(&mr)),
+                        );
+                    }
+                    Some(Box::new(mir))
+                } else {
+                    None
+                };
+                return Some(self.make_expr(
+                    ExprIrKind::Assert {
+                        kind,
+                        args: ir_args,
+                        message,
+                    },
+                    InfType::Unit,
+                    span,
+                ));
+            }
+            if name == "assert_err" {
+                if args.len() != 1 {
+                    self.error(span, format!("`assert_err` expects 1 argument, found {}", args.len()));
+                    return Some(self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Unit, span));
+                }
+                let (eir, _) = self.check_expr(&args[0], None);
+                return Some(self.make_expr(
+                    ExprIrKind::AssertErr {
+                        expr: Box::new(eir),
+                    },
+                    InfType::Unit,
+                    span,
+                ));
+            }
+        }
+
+        // Check query / modify call (local, imported, or qualified).
+        if let Some((is_query, runtime_name, named_params, ret_ty)) =
+            self.resolve_test_entry_path(path)
+        {
+            if args.len() != named_params.len() {
+                self.error(
+                    span,
+                    format!(
+                        "{} `{runtime_name}` expects {} argument(s), found {}",
+                        if is_query { "query" } else { "modify" },
+                        named_params.len(),
+                        args.len()
+                    ),
+                );
+            }
+            let mut ir_args = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let expected = named_params.get(i).map(|(_, t)| InfType::from_core(t));
+                let (air, aty) = self.check_expr(arg, expected.as_ref());
+                if let Some(exp) = &expected
+                    && let Err(msg) = self.tctx.coerce(&aty, exp)
+                {
+                    self.error(arg.span, msg);
+                }
+                ir_args.push(air);
+            }
+            let mat_ty = materialize_entry_type(&ret_ty);
+            let kind = if is_query {
+                ExprIrKind::ExecQuery {
+                    query: runtime_name,
+                    args: ir_args,
+                }
+            } else {
+                ExprIrKind::ExecModify {
+                    modify: runtime_name,
+                    args: ir_args,
+                }
+            };
+            return Some(self.make_expr(kind, mat_ty, span));
+        }
+        None
+    }
+
+    fn resolve_test_entry_path(
+        &self,
+        path: &ast::TypePath,
+    ) -> Option<(bool, String, Vec<(String, Type)>, Type)> {
+        let lookup_in = |mod_path: &ModulePath, sym_name: &str| {
+            let exports = self.module_exports.get(mod_path)?;
+            if let Some(q) = exports.queries.iter().find(|q| q.name == sym_name) {
+                return Some((
+                    true,
+                    qualify_name(mod_path, &q.name, "::"),
+                    q.named_params.clone(),
+                    q.return_type.clone(),
+                ));
+            }
+            if let Some(m) = exports.modifications.iter().find(|m| m.name == sym_name) {
+                return Some((
+                    false,
+                    qualify_name(mod_path, &m.name, "::"),
+                    m.named_params.clone(),
+                    m.return_type.clone(),
+                ));
+            }
+            None
+        };
+
+        if path.is_single() {
+            let name = path.first().node.as_str();
+            if let Some(found) = lookup_in(&self.current_module, name) {
+                return Some(found);
+            }
+            for (src_mod, sym_name, alias, _) in &self.imported_entries {
+                let local = alias.as_deref().unwrap_or(sym_name.as_str());
+                if local == name
+                    && let Some(found) = lookup_in(src_mod, sym_name)
+                {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        let segs: Vec<String> = path.segments.iter().map(|s| s.node.clone()).collect();
+        let member = &segs[segs.len() - 1];
+        let prefix = &segs[..segs.len() - 1];
+        if prefix.len() == 1
+            && let Some(target_mod) = self.imported_modules.get(&prefix[0])
+            && let Some(found) = lookup_in(target_mod, member)
+        {
+            return Some(found);
+        }
+        lookup_in(&prefix.to_vec(), member)
+    }
+}
+
+fn resolve_db_path(
+    cur_mod: &ModulePath,
+    cur_suite: &str,
+    path: &ast::TypePath,
+    suite_imports: &HashMap<String, usize>,
+    db_index: &HashMap<(ModulePath, String, String), usize>,
+    allow_local: bool,
+) -> Option<usize> {
+    let segs: Vec<String> = path.segments.iter().map(|s| s.node.clone()).collect();
+    if segs.len() == 1 && allow_local {
+        if let Some(&id) = db_index.get(&(cur_mod.clone(), cur_suite.to_string(), segs[0].clone())) {
+            return Some(id);
+        }
+        return suite_imports.get(&segs[0]).copied();
+    }
+    if segs.len() == 2 {
+        // Same-module `<suite>::<db>`.
+        if let Some(&id) = db_index.get(&(cur_mod.clone(), segs[0].clone(), segs[1].clone())) {
+            return Some(id);
+        }
+    }
+    if segs.len() >= 3 {
+        // Cross-module `<mod...>::<suite>::<db>`.
+        let target_mod = segs[..segs.len() - 2].to_vec();
+        let target_suite = segs[segs.len() - 2].clone();
+        let target_db = segs[segs.len() - 1].clone();
+        if let Some(&id) = db_index.get(&(target_mod, target_suite, target_db)) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn materialize_entry_type(ty: &Type) -> InfType {
+    match ty {
+        Type::Rel(inner) => InfType::List(Box::new(materialize_entry_type(inner))),
+        Type::First(inner) => InfType::maybe(materialize_entry_type(inner)),
+        Type::One(inner) => materialize_entry_type(inner),
+        Type::Mod(inner) => match inner.as_ref() {
+            Type::Rel(row) => InfType::List(Box::new(materialize_entry_type(row))),
+            other => materialize_entry_type(other),
+        },
+        Type::Maybe(inner) => InfType::maybe(materialize_entry_type(inner)),
+        Type::List(inner) => InfType::List(Box::new(materialize_entry_type(inner))),
+        Type::Tuple(items) => InfType::Tuple(items.iter().map(materialize_entry_type).collect()),
+        other => InfType::from_core(other),
     }
 }
 

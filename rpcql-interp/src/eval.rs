@@ -118,6 +118,30 @@ enum Captured {
     Callback(CallbackValue),
 }
 
+/// Host callback interface implemented by `rpcql test` database runners to execute queries,
+/// modifications, and ad-hoc `seed` statements inside `suite` `test` blocks.
+pub trait TestDbHost<S> {
+    fn exec_query(
+        &mut self,
+        module: &CompiledModule,
+        query_name: &str,
+        args: Vec<Value<S>>,
+    ) -> Result<Value<S>, String>;
+
+    fn exec_modify(
+        &mut self,
+        module: &CompiledModule,
+        mod_name: &str,
+        args: Vec<Value<S>>,
+    ) -> Result<Value<S>, String>;
+
+    fn seed_rows(
+        &mut self,
+        table: &str,
+        rows: Vec<Vec<(String, Value<S>)>>,
+    ) -> Result<(), String>;
+}
+
 /// Generic script-phase interpreter parameterized by a `HostRuntime`.
 pub struct Interpreter<'a, R: HostRuntime> {
     module: &'a CompiledModule,
@@ -250,6 +274,44 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
         let mut state = ExecState::new(self.module, self.runtime, self.budgets);
         state.run_body(&func.param, arg, &func.body, &func.locals)
     }
+
+    /// Evaluates a standalone expression (e.g. a `db` seed cell or `params` case argument) with
+    /// access to the module's helper `fn`s, structs, and enums.
+    pub fn eval_expr_standalone(
+        &self,
+        expr: &ExprIr,
+    ) -> Result<Value<R::Scalar>, RuntimeError> {
+        let mut state = ExecState::new(self.module, self.runtime, self.budgets);
+        state.frames.push(Frame {
+            slots: HashMap::new(),
+            escaped: HashSet::new(),
+        });
+        match state.eval_expr(expr) {
+            Ok(v) | Err(Flow::Return(v)) => Ok(v),
+            Err(Flow::Error(e)) => Err(e),
+            Err(Flow::Break | Flow::Continue) => Err(RuntimeError::InternalTypeError(
+                "unexpected break/continue in standalone expression".to_string(),
+            )),
+        }
+    }
+
+    /// Executes a compiled `test` body against `host`.
+    pub fn eval_test(
+        &self,
+        test: &rpcql_core::CompiledTest,
+        args: Vec<Value<R::Scalar>>,
+        host: &mut dyn TestDbHost<R::Scalar>,
+    ) -> Result<(), RuntimeError> {
+        let packed = match args.len() {
+            0 => Value::Unit,
+            1 => args.into_iter().next().unwrap(),
+            _ => Value::Tuple(args),
+        };
+        let mut state = ExecState::new(self.module, self.runtime, self.budgets);
+        state.test_host = Some(host);
+        let _ = state.run_body(&test.param, packed, &test.body, &test.locals)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +342,7 @@ struct ExecState<'a, R: HostRuntime> {
     params: Vec<ParamValue<R::Scalar>>,
     arena: Vec<Value<R::Scalar>>,
     frames: Vec<Frame<R::Scalar>>,
+    test_host: Option<&'a mut dyn TestDbHost<R::Scalar>>,
 }
 
 impl<'a, R: HostRuntime> ExecState<'a, R> {
@@ -299,6 +362,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             params: Vec::new(),
             arena: Vec::new(),
             frames: Vec::new(),
+            test_host: None,
         }
     }
 
@@ -711,6 +775,13 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     fields: map,
                 })
             }
+            ExprIrKind::RecordLit(fields) => {
+                let mut map = BTreeMap::new();
+                for (k, e) in fields {
+                    map.insert(k.clone(), self.eval_expr(e)?);
+                }
+                Ok(Value::Record(map))
+            }
             ExprIrKind::ListLit(es) => {
                 let mut vs = Vec::with_capacity(es.len());
                 for e in es {
@@ -728,11 +799,13 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             ExprIrKind::FieldAccess { base, field } => {
                 let v = self.eval_expr(base)?;
                 match v {
-                    Value::Struct { mut fields, .. } => fields.remove(field).ok_or_else(|| {
-                        Flow::Error(RuntimeError::InternalTypeError(format!(
-                            "missing struct field `{field}`"
-                        )))
-                    }),
+                    Value::Struct { mut fields, .. } | Value::Record(mut fields) => {
+                        fields.remove(field).ok_or_else(|| {
+                            Flow::Error(RuntimeError::InternalTypeError(format!(
+                                "missing struct/record field `{field}`"
+                            )))
+                        })
+                    }
                     _ => Err(Flow::Error(RuntimeError::InternalTypeError(
                         "field access on non-struct".to_string(),
                     ))),
@@ -1001,6 +1074,147 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 updater,
             } => self.eval_on_conflict(base, target, updater.as_deref()),
             ExprIrKind::Returning { base, proj } => self.eval_returning(base, proj, &expr.ty),
+            ExprIrKind::ExecQuery { query, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_expr(a)?);
+                }
+                let module = self.module;
+                let host = self.test_host.as_deref_mut().ok_or_else(|| {
+                    Flow::Error(RuntimeError::InternalTypeError(
+                        "query execution is only available inside `rpcql test`".to_string(),
+                    ))
+                })?;
+                host.exec_query(module, query, vals)
+                    .map_err(|msg| Flow::Error(RuntimeError::HostError(msg)))
+            }
+            ExprIrKind::ExecModify { modify, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_expr(a)?);
+                }
+                let module = self.module;
+                let host = self.test_host.as_deref_mut().ok_or_else(|| {
+                    Flow::Error(RuntimeError::InternalTypeError(
+                        "modify execution is only available inside `rpcql test`".to_string(),
+                    ))
+                })?;
+                host.exec_modify(module, modify, vals)
+                    .map_err(|msg| Flow::Error(RuntimeError::HostError(msg)))
+            }
+            ExprIrKind::SeedTable { table, rows } => {
+                let mut eval_rows = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut cols = Vec::with_capacity(row.len());
+                    for (k, e) in row {
+                        cols.push((k.clone(), self.eval_expr(e)?));
+                    }
+                    eval_rows.push(cols);
+                }
+                let host = self.test_host.as_deref_mut().ok_or_else(|| {
+                    Flow::Error(RuntimeError::InternalTypeError(
+                        "`seed` is only available inside `rpcql test`".to_string(),
+                    ))
+                })?;
+                host.seed_rows(table, eval_rows)
+                    .map_err(|msg| Flow::Error(RuntimeError::HostError(msg)))?;
+                Ok(Value::Unit)
+            }
+            ExprIrKind::Assert {
+                kind,
+                args,
+                message,
+            } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_expr(a)?);
+                }
+                let msg_val = match message {
+                    Some(m) => Some(self.eval_expr(m)?),
+                    None => None,
+                };
+                let suffix = match &msg_val {
+                    Some(v) => format!(": {}", format_value(v)),
+                    None => String::new(),
+                };
+                match kind {
+                    rpcql_core::AssertKind::True => {
+                        let ok = match &vals[0] {
+                            Value::Scalar(s) => self.rt.as_bool(s) == Some(true),
+                            _ => false,
+                        };
+                        if !ok {
+                            return Err(Flow::Error(RuntimeError::AssertionFailed(format!(
+                                "`assert` evaluated to {}{suffix}",
+                                format_value(&vals[0])
+                            ))));
+                        }
+                    }
+                    rpcql_core::AssertKind::Eq => {
+                        if vals[0] != vals[1] {
+                            return Err(Flow::Error(RuntimeError::AssertionFailed(format!(
+                                "assert_eq failed{suffix}\n  actual:   {}\n  expected: {}",
+                                format_value(&vals[0]),
+                                format_value(&vals[1])
+                            ))));
+                        }
+                    }
+                    rpcql_core::AssertKind::Ne => {
+                        if vals[0] == vals[1] {
+                            return Err(Flow::Error(RuntimeError::AssertionFailed(format!(
+                                "assert_ne failed{suffix}\n  both equal: {}",
+                                format_value(&vals[0])
+                            ))));
+                        }
+                    }
+                    rpcql_core::AssertKind::BagEq => {
+                        let (Value::List(actual), Value::List(expected)) = (&vals[0], &vals[1]) else {
+                            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                                "assert_bag_eq requires two lists".to_string(),
+                            )));
+                        };
+                        let mut ok = actual.len() == expected.len();
+                        if ok {
+                            let mut used = vec![false; actual.len()];
+                            for exp_item in expected {
+                                if let Some(pos) = actual
+                                    .iter()
+                                    .enumerate()
+                                    .position(|(i, act)| !used[i] && act == exp_item)
+                                {
+                                    used[pos] = true;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            return Err(Flow::Error(RuntimeError::AssertionFailed(format!(
+                                "assert_bag_eq failed{suffix}\n  actual:   {}\n  expected: {}",
+                                format_value(&vals[0]),
+                                format_value(&vals[1])
+                            ))));
+                        }
+                    }
+                }
+                Ok(Value::Unit)
+            }
+            ExprIrKind::AssertErr { expr: inner } => match self.eval_expr(inner) {
+                Err(Flow::Error(
+                    RuntimeError::HostError(_)
+                    | RuntimeError::DivisionByZero
+                    | RuntimeError::NegativeLimit(_)
+                    | RuntimeError::NegativeOffset(_)
+                    | RuntimeError::WrongArgumentCount { .. }
+                    | RuntimeError::AssertionFailed(_),
+                )) => Ok(Value::Unit),
+                Err(other) => Err(other),
+                Ok(v) => Err(Flow::Error(RuntimeError::AssertionFailed(format!(
+                    "assert_err failed: expected an error, but got {}",
+                    format_value(&v)
+                )))),
+            },
         }
     }
 
@@ -2302,6 +2516,7 @@ fn extract_template<S>(
             Ok(ResultTemplate::Query(idx))
         }
         Value::Ptr(_)
+        | Value::Record(_)
         | Value::Mod(_)
         | Value::Fn(_)
         | Value::Builtin(_)
@@ -2310,5 +2525,54 @@ fn extract_template<S>(
         | Value::Callback(_) => Err(RuntimeError::InternalTypeError(
             "query returned a non-serializable value".to_string(),
         )),
+    }
+}
+
+/// Formats a runtime [`Value`] in a compact, human-readable form for test assertion messages.
+pub fn format_value<S: std::fmt::Debug>(val: &Value<S>) -> String {
+    match val {
+        Value::Scalar(s) => format!("{s:?}"),
+        Value::Unknown => "unknown".to_string(),
+        Value::Unit => "()".to_string(),
+        Value::Tuple(items) => {
+            let parts: Vec<String> = items.iter().map(format_value).collect();
+            format!("({})", parts.join(", "))
+        }
+        Value::List(items) => {
+            let parts: Vec<String> = items.iter().map(format_value).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Record(fields) | Value::Struct { fields, .. } => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_value(v)))
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Value::Enum {
+            variant, payload, ..
+        } => match payload {
+            EnumPayload::Unit => variant.clone(),
+            EnumPayload::Tuple(items) => {
+                let parts: Vec<String> = items.iter().map(format_value).collect();
+                format!("{variant}({})", parts.join(", "))
+            }
+            EnumPayload::Struct(fields) => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", format_value(v)))
+                    .collect();
+                format!("{variant} {{ {} }}", parts.join(", "))
+            }
+        },
+        Value::Ptr(_) => "<ptr>".to_string(),
+        Value::Rel(_) => "<rel>".to_string(),
+        Value::Row { .. } => "<row>".to_string(),
+        Value::Mod(_) => "<mod>".to_string(),
+        Value::Fn(_) => "<fn>".to_string(),
+        Value::Builtin(_) => "<builtin>".to_string(),
+        Value::EnumTupleCtor { variant, .. } => format!("<ctor {variant}>"),
+        Value::Closure(_) => "<closure>".to_string(),
+        Value::Callback(_) => "<callback>".to_string(),
     }
 }

@@ -8,7 +8,7 @@ use rpcql_interp::{
 };
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -373,6 +373,58 @@ impl<'a> SqliteRunner<'a> {
         Ok((executed_sql, value))
     }
 
+    /// Executes any `query` entry point and returns the typed materialized [`Value<SqliteScalar>`]
+    /// (used by `rpcql test` so assertions compare lossless runtime values).
+    pub fn execute_value_typed(
+        &self,
+        module: &CompiledModule,
+        query: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<Value<SqliteScalar>, SqliteError> {
+        self.ensure_verified(module)?;
+        let interp = Interpreter::new(module, &SqliteRuntime).with_budgets(self.budgets);
+        let eval_out = interp.eval_query_value(query, args)?;
+        let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+
+        let mut slot_results = Vec::with_capacity(eval_out.queries.len());
+        for slot in &eval_out.queries {
+            let SqlQuery {
+                sql,
+                param_bindings,
+            } = SqliteDialect.lower_to_sql(&slot.graph, &shapes)?;
+            let bound_vals = bind_params(&eval_out.params, &param_bindings)?;
+            let col_specs: Vec<(String, Type)> = slot
+                .row_type
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let rows: Vec<Value<SqliteScalar>> = query_rows(self.conn, &sql, &bound_vals, &col_specs)?
+                .into_iter()
+                .map(Value::Record)
+                .collect();
+            let materialized = match slot.cardinality {
+                RowCardinality::Many => Value::List(rows),
+                RowCardinality::Optional => rows.into_iter().next().unwrap_or(Value::Unknown),
+                RowCardinality::One => match rows.len() {
+                    0 => {
+                        return Err(SqliteError::Module(format!(
+                            "query `{query}`: `one()` expected exactly 1 row, got 0"
+                        )));
+                    }
+                    1 => rows.into_iter().next().unwrap(),
+                    _ => {
+                        return Err(SqliteError::Module(format!(
+                            "query `{query}`: `one()` expected exactly 1 row, got more than 1"
+                        )));
+                    }
+                },
+            };
+            slot_results.push(materialized);
+        }
+        render_sqlite_value_template(&eval_out.template, &slot_results)
+    }
+
     /// Executes a `modify` entry point returning the affected-row count (`mod int`).
     pub fn execute_mod_count(
         &self,
@@ -671,4 +723,288 @@ fn render_sqlite_template(
             SqliteError::Decode(format!("missing materialized result for query slot {idx}"))
         }),
     }
+}
+
+fn render_sqlite_value_template(
+    tpl: &ResultTemplate<SqliteScalar>,
+    slots: &[Value<SqliteScalar>],
+) -> Result<Value<SqliteScalar>, SqliteError> {
+    match tpl {
+        ResultTemplate::Scalar(s) => Ok(Value::Scalar(s.clone())),
+        ResultTemplate::Unknown => Ok(Value::Unknown),
+        ResultTemplate::Unit => Ok(Value::Unit),
+        ResultTemplate::Tuple(items) => items
+            .iter()
+            .map(|it| render_sqlite_value_template(it, slots))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Tuple),
+        ResultTemplate::List(items) => items
+            .iter()
+            .map(|it| render_sqlite_value_template(it, slots))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::List),
+        ResultTemplate::Struct { struct_id, fields } => {
+            let mut map = BTreeMap::new();
+            for (k, v) in fields {
+                map.insert(k.clone(), render_sqlite_value_template(v, slots)?);
+            }
+            Ok(Value::Struct {
+                struct_id: *struct_id,
+                fields: map,
+            })
+        }
+        ResultTemplate::Enum {
+            enum_id,
+            variant,
+            payload,
+        } => {
+            let p = match payload {
+                EnumTemplatePayload::Unit => rpcql_interp::EnumPayload::Unit,
+                EnumTemplatePayload::Tuple(items) => rpcql_interp::EnumPayload::Tuple(
+                    items
+                        .iter()
+                        .map(|it| render_sqlite_value_template(it, slots))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                EnumTemplatePayload::Struct(fields) => {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in fields {
+                        map.insert(k.clone(), render_sqlite_value_template(v, slots)?);
+                    }
+                    rpcql_interp::EnumPayload::Struct(map)
+                }
+            };
+            Ok(Value::Enum {
+                enum_id: *enum_id,
+                variant: variant.clone(),
+                payload: p,
+            })
+        }
+        ResultTemplate::Query(idx) => slots.get(*idx).cloned().ok_or_else(|| {
+            SqliteError::Decode(format!("missing materialized result for query slot {idx}"))
+        }),
+    }
+}
+
+/// Result of executing one test (or one labeled parameterized case).
+#[derive(Debug, Clone)]
+pub struct TestCaseOutcome {
+    pub full_name: String,
+    pub error: Option<String>,
+}
+
+/// Summary returned by [`run_test_plan`].
+#[derive(Debug, Clone, Default)]
+pub struct TestSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub outcomes: Vec<TestCaseOutcome>,
+}
+
+struct SqliteTestHost<'a> {
+    runner: SqliteRunner<'a>,
+}
+
+impl rpcql_interp::TestDbHost<SqliteScalar> for SqliteTestHost<'_> {
+    fn exec_query(
+        &mut self,
+        module: &CompiledModule,
+        query_name: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<Value<SqliteScalar>, String> {
+        self.runner
+            .execute_value_typed(module, query_name, args)
+            .map_err(|e| e.to_string())
+    }
+
+    fn exec_modify(
+        &mut self,
+        module: &CompiledModule,
+        mod_name: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<Value<SqliteScalar>, String> {
+        match self.runner.execute_mod_with_sql(module, mod_name, args) {
+            Ok(ModExecution::Count { affected, .. }) => Ok(Value::Scalar(SqliteScalar::Int(affected))),
+            Ok(ModExecution::Rows { rows, .. }) => {
+                Ok(Value::List(rows.into_iter().map(Value::Record).collect()))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn seed_rows(
+        &mut self,
+        table: &str,
+        rows: Vec<Vec<(String, Value<SqliteScalar>)>>,
+    ) -> Result<(), String> {
+        seed_sqlite_rows(self.runner.conn, table, &rows)
+    }
+}
+
+fn quote_sqlite_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn value_to_sqlite(val: &Value<SqliteScalar>) -> Result<rusqlite::types::Value, String> {
+    match val {
+        Value::Scalar(s) => Ok(rusqlite::types::Value::from(s)),
+        Value::Unknown | Value::Unit => Ok(rusqlite::types::Value::Null),
+        other => Err(format!(
+            "cannot bind non-scalar value `{}` in seed row",
+            rpcql_interp::format_value(other)
+        )),
+    }
+}
+
+fn seed_sqlite_rows(
+    conn: &rusqlite::Connection,
+    table: &str,
+    rows: &[Vec<(String, Value<SqliteScalar>)>],
+) -> Result<(), String> {
+    let tbl_sql = quote_sqlite_ident(table);
+    for row in rows {
+        if row.is_empty() {
+            conn.execute(&format!("INSERT INTO {tbl_sql} DEFAULT VALUES"), [])
+                .map_err(|e| format!("failed to seed `{table}`: {e}"))?;
+            continue;
+        }
+        let cols: Vec<String> = row.iter().map(|(c, _)| quote_sqlite_ident(c)).collect();
+        let placeholders = vec!["?"; row.len()].join(", ");
+        let mut params = Vec::with_capacity(row.len());
+        for (_, v) in row {
+            params.push(value_to_sqlite(v)?);
+        }
+        let sql = format!(
+            "INSERT INTO {tbl_sql} ({}) VALUES ({placeholders})",
+            cols.join(", ")
+        );
+        conn.execute(&sql, rusqlite::params_from_iter(params.iter()))
+            .map_err(|e| format!("failed to seed `{table}`: {e}"))?;
+    }
+    Ok(())
+}
+
+fn apply_db_chain(
+    conn: &rusqlite::Connection,
+    plan: &rpcql_core::CompiledTestPlan,
+    db_id: usize,
+    interp: &Interpreter<'_, SqliteRuntime>,
+) -> Result<(), String> {
+    let mut chain = Vec::new();
+    let mut cur = Some(db_id);
+    while let Some(id) = cur {
+        chain.push(id);
+        cur = plan.dbs[id].parent;
+    }
+    chain.reverse();
+    for id in chain {
+        for seed in &plan.dbs[id].seeds {
+            let mut eval_rows = Vec::with_capacity(seed.rows.len());
+            for row in &seed.rows {
+                let mut cols = Vec::with_capacity(row.len());
+                for (k, e) in row {
+                    let v = interp.eval_expr_standalone(e).map_err(|err| {
+                        format!(
+                            "failed to evaluate seed expression in db `{}` table `{}`: {err}",
+                            plan.dbs[id].name, seed.table
+                        )
+                    })?;
+                    cols.push((k.clone(), v));
+                }
+                eval_rows.push(cols);
+            }
+            seed_sqlite_rows(conn, &seed.table, &eval_rows)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs all compiled test suites against isolated in-memory SQLite databases initialized with
+/// `ddl_sql` (with `PRAGMA foreign_keys = ON` and a `SAVEPOINT` rollback around every test case).
+pub fn run_test_plan(
+    plan: &rpcql_core::CompiledTestPlan,
+    ddl_sql: &str,
+    filter: Option<&str>,
+) -> Result<TestSummary, String> {
+    let interp = Interpreter::new(&plan.module, &SqliteRuntime);
+    let mut db_conns: HashMap<Option<usize>, rusqlite::Connection> = HashMap::new();
+    let mut summary = TestSummary::default();
+
+    for suite in &plan.suites {
+        let suite_prefix = if suite.module.is_empty() {
+            suite.name.clone()
+        } else {
+            format!("{}::{}", suite.module.join("::"), suite.name)
+        };
+        for test in &suite.tests {
+            let cases: Vec<(Option<String>, Vec<Value<SqliteScalar>>)> = if test.cases.is_empty() {
+                vec![(None, Vec::new())]
+            } else {
+                let mut out = Vec::with_capacity(test.cases.len());
+                for c in &test.cases {
+                    let mut vals = Vec::with_capacity(c.args.len());
+                    for a in &c.args {
+                        let v = interp.eval_expr_standalone(a).map_err(|e| {
+                            format!(
+                                "failed to evaluate param case `{}` of `{suite_prefix}::{}`: {e}",
+                                c.label, test.name
+                            )
+                        })?;
+                        vals.push(v);
+                    }
+                    out.push((Some(c.label.clone()), vals));
+                }
+                out
+            };
+
+            for (label, args) in cases {
+                let full_name = match label {
+                    Some(l) => format!("{suite_prefix}::{} [{l}]", test.name),
+                    None => format!("{suite_prefix}::{}", test.name),
+                };
+                if let Some(f) = filter
+                    && !full_name.contains(f)
+                {
+                    continue;
+                }
+                if !db_conns.contains_key(&test.db) {
+                    let conn = rusqlite::Connection::open_in_memory()
+                        .map_err(|e| format!("failed to open in-memory SQLite DB: {e}"))?;
+                    conn.execute_batch("PRAGMA foreign_keys = ON;")
+                        .map_err(|e| format!("failed to enable SQLite foreign_keys: {e}"))?;
+                    conn.execute_batch(ddl_sql)
+                        .map_err(|e| format!("failed to apply schema DDL: {e}"))?;
+                    if let Some(db_id) = test.db {
+                        apply_db_chain(&conn, plan, db_id, &interp)?;
+                    }
+                    db_conns.insert(test.db, conn);
+                }
+                let conn = &db_conns[&test.db];
+                conn.execute_batch("SAVEPOINT rpcql_test;")
+                    .map_err(|e| format!("failed to start savepoint: {e}"))?;
+                let mut host = SqliteTestHost {
+                    runner: SqliteRunner::new(conn),
+                };
+                let res = interp.eval_test(test, args, &mut host);
+                let _ = conn.execute_batch("ROLLBACK TO rpcql_test; RELEASE rpcql_test;");
+                match res {
+                    Ok(()) => {
+                        summary.passed += 1;
+                        summary.outcomes.push(TestCaseOutcome {
+                            full_name,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        summary.failed += 1;
+                        summary.outcomes.push(TestCaseOutcome {
+                            full_name,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(summary)
 }

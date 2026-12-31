@@ -14,6 +14,7 @@ pub enum RuntimeError {
     DivisionByZero,
     NonExhaustiveMatch,
     HostError(String),
+    AssertionFailed(String),
     InternalTypeError(String),
 }
 
@@ -44,6 +45,7 @@ impl fmt::Display for RuntimeError {
             Self::DivisionByZero => write!(f, "division by zero"),
             Self::NonExhaustiveMatch => write!(f, "no match arm matched (internal error)"),
             Self::HostError(msg) => write!(f, "host runtime error: {msg}"),
+            Self::AssertionFailed(msg) => write!(f, "assertion failed: {msg}"),
             Self::InternalTypeError(msg) => write!(f, "internal interpreter type error: {msg}"),
         }
     }

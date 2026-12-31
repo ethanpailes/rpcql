@@ -528,7 +528,7 @@ impl<'a> Analyzer<'a> {
                     AbsVal::Composite(rels)
                 }
             }
-            ExprIrKind::StructLit { fields, .. } => {
+            ExprIrKind::StructLit { fields, .. } | ExprIrKind::RecordLit(fields) => {
                 let mut map = BTreeMap::new();
                 for (name, e) in fields {
                     let v = self.eval_expr(e, locals, escaped, return_val);
@@ -1069,6 +1069,11 @@ impl<'a> Analyzer<'a> {
                     has_returning: true,
                 }
             }
+            ExprIrKind::ExecQuery { .. }
+            | ExprIrKind::ExecModify { .. }
+            | ExprIrKind::SeedTable { .. }
+            | ExprIrKind::Assert { .. }
+            | ExprIrKind::AssertErr { .. } => AbsVal::Other,
         }
     }
 

@@ -73,3 +73,30 @@ The standalone `cargo-fuzz` package in `fuzz/` requires a nightly toolchain and 
 cargo +nightly fuzz run ast_roundtrip
 cargo +nightly fuzz run parse_no_panic
 ```
+
+## Query test suites (`rpcql test`)
+
+Projects can define query tests inside `suite <name> { ... }` blocks (inline in any `.rpcql` file
+or in standalone `*_test.rpcql` files under the entry file's directory). `suite` blocks are
+excluded from production `CompiledModule` output and `content_hash`.
+
+- Declare named seed fixtures with `db <name> [from <parent>] { table { { col: val, ... }, ... } }`
+  (omitted nullable, defaulted, and generated columns are handled automatically; generated columns
+  and missing required non-nullable columns are rejected).
+- Import fixtures strictly inside another `suite` via `import <suite>::<db>;` or
+  `import <module>::<suite>::<db> [as <alias>];`.
+- Declare tests with `test <name>(params) [using <db>] { ... }` and, for parameterized tests,
+  `params { "case label": value_or_tuple, ... }`. Each test case runs in an isolated snapshot
+  (`SAVEPOINT` rollback with `PRAGMA foreign_keys = ON` on SQLite).
+- Calling a `query` or `modify` inside `test` executes it immediately against the test DB and
+  returns the materialized value (`List<R>`, `Maybe<R>`, `R`, or `int`). Use `seed <table> { ... };`
+  for ad-hoc per-test rows, and `assert`, `assert_eq`, `assert_ne`, `assert_bag_eq`, and
+  `assert_err` for checks.
+- Run with `rpcql test [filter] [--db-url <url>]` (also reads `RPCQL_TEST_DB_URL`):
+  - **SQLite**: runs against in-memory SQLite with no external server required.
+  - **PostgreSQL**: pass `--db-url postgres://...` (runs inside a single rolled-back transaction
+    with a temporary schema `rpcql_test_<pid>_<n>` and nested `SAVEPOINT`s per fixture and test
+    case; does not require installing `rpcql-pg-ext`).
+  - **MySQL / MariaDB**: pass `--db-url mysql://...` (creates and drops a temporary database
+    `rpcql_test_<pid>_<n>` with `FOREIGN_KEY_CHECKS = 1` and rolls back a `SAVEPOINT` around each
+    test case).
