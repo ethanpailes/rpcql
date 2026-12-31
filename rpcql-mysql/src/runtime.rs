@@ -99,6 +99,10 @@ pub enum MysqlParamJson {
 /// `$` is not a valid rpcql identifier character, so it never collides with user struct fields.
 pub const REL_SLOT_KEY: &str = "$rpcql_rel";
 
+/// Internal wrapper key used to escape user `json` scalar objects that happen to collide with
+/// [`REL_SLOT_KEY`] or this key itself inside [`PlannedQueryValue::template`].
+const REL_LITERAL_KEY: &str = "$rpcql_lit";
+
 /// One planned SQL query and its expected row cardinality inside a [`PlannedQueryValue`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedQuerySlot {
@@ -188,11 +192,15 @@ impl PlannedQueryValue {
 fn splice_template(tpl: &serde_json::Value, slots: &[serde_json::Value]) -> serde_json::Value {
     match tpl {
         serde_json::Value::Object(map) => {
-            if map.len() == 1
-                && let Some(idx) = map.get(REL_SLOT_KEY).and_then(|v| v.as_u64())
-                && let Some(val) = slots.get(idx as usize)
-            {
-                return val.clone();
+            if map.len() == 1 {
+                if let Some(lit) = map.get(REL_LITERAL_KEY) {
+                    return lit.clone();
+                }
+                if let Some(idx) = map.get(REL_SLOT_KEY).and_then(|v| v.as_u64())
+                    && let Some(val) = slots.get(idx as usize)
+                {
+                    return val.clone();
+                }
             }
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
@@ -286,6 +294,11 @@ impl HostRuntime for MysqlRuntime {
                 .map(MysqlScalar::Int)
                 .ok_or_else(|| "integer overflow".to_string()),
             (UnOp::Neg, MysqlScalar::Float8(f)) => Ok(MysqlScalar::Float8(-f)),
+            (UnOp::Neg, MysqlScalar::Numeric(s)) => {
+                let mut d = parse_decimal(s)?;
+                d.neg = !d.neg && d.coeff != 0;
+                Ok(MysqlScalar::Numeric(d.format()))
+            }
             _ => Err(format!("unsupported unary op {op} on {val:?}")),
         }
     }
@@ -339,6 +352,9 @@ impl HostRuntime for MysqlRuntime {
                 };
                 Ok(MysqlScalar::Float8(r))
             }
+            (MysqlScalar::Numeric(a), MysqlScalar::Numeric(b)) => {
+                eval_numeric_binop(op, a, b).map(MysqlScalar::Numeric)
+            }
             _ => Err(format!(
                 "unsupported script-phase binop {op} on {left:?} and {right:?}"
             )),
@@ -352,6 +368,9 @@ impl HostRuntime for MysqlRuntime {
             (MysqlScalar::Float8(a), MysqlScalar::Float8(b)) => a
                 .partial_cmp(b)
                 .ok_or_else(|| "cannot compare NaN".to_string()),
+            (MysqlScalar::Numeric(a), MysqlScalar::Numeric(b)) => {
+                Ok(parse_decimal(a)?.cmp_numeric(&parse_decimal(b)?))
+            }
             (MysqlScalar::Text(a), MysqlScalar::Text(b)) => Ok(a.cmp(b)),
             (MysqlScalar::Blob(a), MysqlScalar::Blob(b)) => Ok(a.cmp(b)),
             (MysqlScalar::Datetime(a), MysqlScalar::Datetime(b)) => Ok(a.cmp(b)),
@@ -385,6 +404,12 @@ impl HostRuntime for MysqlRuntime {
             (MysqlScalar::Text(s), "date") => Ok(MysqlScalar::Date(s.clone())),
             (MysqlScalar::Text(s), "time") => Ok(MysqlScalar::Time(s.clone())),
             (MysqlScalar::Text(s), "json") => Ok(MysqlScalar::Json(s.clone())),
+            (MysqlScalar::Bool(b), "float8") => {
+                Ok(MysqlScalar::Float8(if *b { 1.0 } else { 0.0 }))
+            }
+            (MysqlScalar::Bool(b), "numeric") => {
+                Ok(MysqlScalar::Numeric(if *b { "1" } else { "0" }.to_string()))
+            }
             (MysqlScalar::Int(i), "numeric") => Ok(MysqlScalar::Numeric(i.to_string())),
             (MysqlScalar::Float8(f), "numeric") => Ok(MysqlScalar::Numeric(f.to_string())),
             (MysqlScalar::Int(i), "float8") => Ok(MysqlScalar::Float8(*i as f64)),
@@ -394,19 +419,125 @@ impl HostRuntime for MysqlRuntime {
                 .map(MysqlScalar::Float8)
                 .map_err(|e| format!("cannot cast `{s}` to `float8`: {e}")),
             (MysqlScalar::Bool(b), "int") => Ok(MysqlScalar::Int(i64::from(*b))),
-            (MysqlScalar::Float8(f), "int") => Ok(MysqlScalar::Int(*f as i64)),
-            (MysqlScalar::Numeric(s), "int") | (MysqlScalar::Text(s), "int") => s
+            (MysqlScalar::Float8(f), "int") => {
+                if !f.is_finite() {
+                    return Err(format!("cannot cast non-finite float `{f}` to `int`"));
+                }
+                let rounded = f.round();
+                // `i64::MIN as f64` is exact (-2^63); its negation is 2^63, one past `i64::MAX`.
+                if rounded < i64::MIN as f64 || rounded >= -(i64::MIN as f64) {
+                    return Err(format!("float `{f}` out of range for `int`"));
+                }
+                Ok(MysqlScalar::Int(rounded as i64))
+            }
+            (MysqlScalar::Numeric(s), "int") => {
+                parse_decimal(s)?.to_i64_rounded().map(MysqlScalar::Int)
+            }
+            (MysqlScalar::Text(s), "int") => s
                 .trim()
                 .parse::<i64>()
                 .map(MysqlScalar::Int)
                 .map_err(|e| format!("cannot cast `{s}` to `int`: {e}")),
             (MysqlScalar::Int(i), "bool") => Ok(MysqlScalar::Bool(*i != 0)),
+            (MysqlScalar::Float8(f), "bool") => {
+                if !f.is_finite() {
+                    return Err(format!("cannot cast non-finite float `{f}` to `bool`"));
+                }
+                Ok(MysqlScalar::Bool(*f != 0.0))
+            }
+            (MysqlScalar::Numeric(s), "bool") => Ok(MysqlScalar::Bool(!parse_decimal(s)?.is_zero())),
             (MysqlScalar::Text(s), "bool") => match s.trim() {
                 "true" | "1" => Ok(MysqlScalar::Bool(true)),
                 "false" | "0" => Ok(MysqlScalar::Bool(false)),
                 _ => Err(format!("cannot cast `{s}` to `bool`")),
             },
+            (MysqlScalar::Bool(b), "json") => {
+                Ok(MysqlScalar::Json(if *b { "true" } else { "false" }.to_string()))
+            }
+            (MysqlScalar::Int(i), "json") => Ok(MysqlScalar::Json(i.to_string())),
+            (MysqlScalar::Float8(f), "json") => {
+                if !f.is_finite() {
+                    return Err(format!("cannot cast non-finite float `{f}` to `json`"));
+                }
+                Ok(MysqlScalar::Json(f.to_string()))
+            }
+            (MysqlScalar::Numeric(s), "json") => Ok(MysqlScalar::Json(parse_decimal(s)?.format())),
+            (MysqlScalar::Json(s), target @ ("int" | "float8" | "numeric")) => {
+                let jv: serde_json::Value = serde_json::from_str(s)
+                    .map_err(|e| format!("cannot cast invalid json `{s}` to `{target}`: {e}"))?;
+                match jv {
+                    serde_json::Value::Number(n) => {
+                        self.eval_cast(&MysqlScalar::Numeric(n.to_string()), to)
+                    }
+                    serde_json::Value::Bool(b) => self.eval_cast(&MysqlScalar::Bool(b), to),
+                    serde_json::Value::String(inner) => {
+                        if target == "numeric" {
+                            let _ = parse_decimal(&inner)?;
+                        }
+                        self.eval_cast(&MysqlScalar::Text(inner), to)
+                    }
+                    _ => Err(format!("cannot cast json `{s}` to `{target}`")),
+                }
+            }
+            (MysqlScalar::Bool(b), "blob") => {
+                Ok(MysqlScalar::Blob(if *b { b"1" } else { b"0" }.to_vec()))
+            }
+            (MysqlScalar::Int(i), "blob") => Ok(MysqlScalar::Blob(i.to_string().into_bytes())),
+            (MysqlScalar::Float8(f), "blob") => Ok(MysqlScalar::Blob(f.to_string().into_bytes())),
+            (MysqlScalar::Numeric(s), "blob") => Ok(MysqlScalar::Blob(s.as_bytes().to_vec())),
             (MysqlScalar::Text(s), "blob") => Ok(MysqlScalar::Blob(s.as_bytes().to_vec())),
+            (MysqlScalar::Blob(b), "bool" | "int" | "float8" | "numeric") => {
+                let s = std::str::from_utf8(b)
+                    .map_err(|e| format!("cannot cast blob to `{to}`: {e}"))?;
+                if to.as_str() == "numeric" {
+                    let _ = parse_decimal(s)?;
+                }
+                self.eval_cast(&MysqlScalar::Text(s.to_string()), to)
+            }
+            (MysqlScalar::Datetime(s), "timestamp") => Ok(MysqlScalar::Timestamp(s.clone())),
+            (MysqlScalar::Timestamp(s), "datetime") => Ok(MysqlScalar::Datetime(s.clone())),
+            (MysqlScalar::Datetime(s) | MysqlScalar::Timestamp(s), "date") => {
+                let date_part = s.trim().split([' ', 'T', 't']).next().unwrap_or("");
+                if date_part.is_empty() {
+                    return Err(format!("cannot cast `{s}` to `date`"));
+                }
+                Ok(MysqlScalar::Date(date_part.to_string()))
+            }
+            (MysqlScalar::Datetime(s) | MysqlScalar::Timestamp(s), "time") => {
+                let time_part = s.trim().split([' ', 'T', 't']).nth(1).unwrap_or("00:00:00");
+                Ok(MysqlScalar::Time(time_part.to_string()))
+            }
+            (MysqlScalar::Date(s), "datetime") => {
+                Ok(MysqlScalar::Datetime(format!("{} 00:00:00", s.trim())))
+            }
+            (MysqlScalar::Date(s), "timestamp") => {
+                Ok(MysqlScalar::Timestamp(format!("{} 00:00:00", s.trim())))
+            }
+            (MysqlScalar::Date(_), "time") => Ok(MysqlScalar::Time("00:00:00".to_string())),
+            (MysqlScalar::Time(_), "date") => Ok(MysqlScalar::Date("0000-00-00".to_string())),
+            (MysqlScalar::Time(s), "datetime") => {
+                Ok(MysqlScalar::Datetime(format!("0000-00-00 {}", s.trim())))
+            }
+            (MysqlScalar::Time(s), "timestamp") => {
+                Ok(MysqlScalar::Timestamp(format!("0000-00-00 {}", s.trim())))
+            }
+            (
+                MysqlScalar::Date(s)
+                | MysqlScalar::Datetime(s)
+                | MysqlScalar::Timestamp(s)
+                | MysqlScalar::Time(s),
+                "int" | "float8" | "numeric",
+            ) => {
+                let kind = match val {
+                    MysqlScalar::Date(_) => "date",
+                    MysqlScalar::Datetime(_) => "datetime",
+                    MysqlScalar::Timestamp(_) => "timestamp",
+                    MysqlScalar::Time(_) => "time",
+                    _ => unreachable!(),
+                };
+                let num_str = temporal_to_numeric_str(kind, s)?;
+                self.eval_cast(&MysqlScalar::Numeric(num_str), to)
+            }
             (MysqlScalar::Bool(b), "text") => {
                 Ok(MysqlScalar::Text(if *b { "1" } else { "0" }.to_string()))
             }
@@ -505,7 +636,8 @@ impl MysqlPlanner {
                 cardinality: slot.cardinality,
             });
         }
-        let template = render_mysql_template(&eval_out.template);
+        let template = render_mysql_template(&eval_out.template)
+            .map_err(|msg| MysqlError::Dialect(DialectError(msg)))?;
         Ok(PlannedQueryValue { queries, template })
     }
 
@@ -673,11 +805,15 @@ pub fn decode_value_json(
                     jv.as_f64()
                         .ok_or_else(|| format!("expected float8, got {jv}"))?,
                 ),
-                "numeric" => MysqlScalar::Numeric(
-                    jv.as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| jv.to_string()),
-                ),
+                "numeric" => {
+                    if let Some(raw) = jv.as_str() {
+                        MysqlScalar::Numeric(raw.to_string())
+                    } else if jv.is_number() {
+                        MysqlScalar::Numeric(jv.to_string())
+                    } else {
+                        return Err(format!("expected numeric string or number, got {jv}"));
+                    }
+                }
                 "text" => MysqlScalar::Text(
                     jv.as_str()
                         .ok_or_else(|| format!("expected text string, got {jv}"))?
@@ -824,7 +960,14 @@ pub fn decode_value_json(
                 .find(|v| v.name == *vname)
                 .ok_or_else(|| format!("unknown variant `{vname}` on enum `{name}`"))?;
             let payload = match &var.kind {
-                EnumVariantKind::Unit => EnumPayload::Unit,
+                EnumVariantKind::Unit => {
+                    if !payload_jv.is_null() {
+                        return Err(format!(
+                            "unit variant `{name}::{vname}` does not take a payload"
+                        ));
+                    }
+                    EnumPayload::Unit
+                }
                 EnumVariantKind::Tuple(ts) if ts.len() == 1 => {
                     let t = ts[0].substitute(args);
                     EnumPayload::Tuple(vec![decode_value_json(module, &t, payload_jv)?])
@@ -933,13 +1076,20 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks_exact(4) {
+    let num_chunks = clean.len() / 4;
+    for (chunk_idx, chunk) in clean.chunks_exact(4).enumerate() {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'=' {
+                if i < 2 || chunk_idx + 1 != num_chunks {
+                    return Err("invalid base64 padding".to_string());
+                }
                 pad += 1;
             } else {
+                if pad > 0 {
+                    return Err("invalid base64 padding".to_string());
+                }
                 vals[i] = match b {
                     b'A'..=b'Z' => b - b'A',
                     b'a'..=b'z' => b - b'a' + 26,
@@ -965,62 +1115,99 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn mysql_scalar_to_json(scalar: &MysqlScalar) -> serde_json::Value {
-    match scalar {
+fn escape_template_json(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            if map.len() == 1
+                && (map.contains_key(REL_SLOT_KEY) || map.contains_key(REL_LITERAL_KEY))
+            {
+                let mut wrapped = serde_json::Map::with_capacity(1);
+                wrapped.insert(
+                    REL_LITERAL_KEY.to_string(),
+                    serde_json::Value::Object(map),
+                );
+                serde_json::Value::Object(wrapped)
+            } else {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k, escape_template_json(v));
+                }
+                serde_json::Value::Object(out)
+            }
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(escape_template_json).collect())
+        }
+        other => other,
+    }
+}
+
+fn mysql_scalar_to_json(scalar: &MysqlScalar) -> Result<serde_json::Value, String> {
+    Ok(match scalar {
         MysqlScalar::Bool(b) => serde_json::Value::Bool(*b),
         MysqlScalar::Int(i) => serde_json::Value::Number((*i).into()),
         MysqlScalar::Float8(f) => serde_json::Number::from_f64(*f)
             .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
+            .ok_or_else(|| format!("cannot encode non-finite float `{f}` as JSON"))?,
         MysqlScalar::Blob(bytes) => serde_json::Value::String(encode_base64(bytes)),
-        MysqlScalar::Json(s) => {
-            serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
-        }
+        MysqlScalar::Json(s) => match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(parsed) => escape_template_json(parsed),
+            Err(_) => serde_json::Value::String(s.clone()),
+        },
         MysqlScalar::Numeric(s)
         | MysqlScalar::Text(s)
         | MysqlScalar::Datetime(s)
         | MysqlScalar::Timestamp(s)
         | MysqlScalar::Date(s)
         | MysqlScalar::Time(s) => serde_json::Value::String(s.clone()),
-    }
+    })
 }
 
-fn render_mysql_template(tpl: &ResultTemplate<MysqlScalar>) -> serde_json::Value {
+fn render_mysql_template(
+    tpl: &ResultTemplate<MysqlScalar>,
+) -> Result<serde_json::Value, String> {
     match tpl {
         ResultTemplate::Scalar(s) => mysql_scalar_to_json(s),
-        ResultTemplate::Unknown | ResultTemplate::Unit => serde_json::Value::Null,
-        ResultTemplate::Tuple(items) | ResultTemplate::List(items) => {
-            serde_json::Value::Array(items.iter().map(render_mysql_template).collect())
-        }
+        ResultTemplate::Unknown | ResultTemplate::Unit => Ok(serde_json::Value::Null),
+        ResultTemplate::Tuple(items) | ResultTemplate::List(items) => items
+            .iter()
+            .map(render_mysql_template)
+            .collect::<Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
         ResultTemplate::Struct { fields, .. } => {
             let mut obj = serde_json::Map::with_capacity(fields.len());
             for (k, v) in fields {
-                obj.insert(k.clone(), render_mysql_template(v));
+                obj.insert(k.clone(), render_mysql_template(v)?);
             }
-            serde_json::Value::Object(obj)
+            Ok(serde_json::Value::Object(obj))
         }
         ResultTemplate::Enum {
             variant, payload, ..
         } => match payload {
-            EnumTemplatePayload::Unit => serde_json::Value::String(variant.clone()),
+            EnumTemplatePayload::Unit => Ok(serde_json::Value::String(variant.clone())),
             EnumTemplatePayload::Tuple(items) => {
                 let inner = if items.len() == 1 {
-                    render_mysql_template(&items[0])
+                    render_mysql_template(&items[0])?
                 } else {
-                    serde_json::Value::Array(items.iter().map(render_mysql_template).collect())
+                    serde_json::Value::Array(
+                        items
+                            .iter()
+                            .map(render_mysql_template)
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
                 };
                 let mut obj = serde_json::Map::new();
                 obj.insert(variant.clone(), inner);
-                serde_json::Value::Object(obj)
+                Ok(serde_json::Value::Object(obj))
             }
             EnumTemplatePayload::Struct(fields) => {
                 let mut inner = serde_json::Map::with_capacity(fields.len());
                 for (k, v) in fields {
-                    inner.insert(k.clone(), render_mysql_template(v));
+                    inner.insert(k.clone(), render_mysql_template(v)?);
                 }
                 let mut obj = serde_json::Map::new();
                 obj.insert(variant.clone(), serde_json::Value::Object(inner));
-                serde_json::Value::Object(obj)
+                Ok(serde_json::Value::Object(obj))
             }
         },
         ResultTemplate::Query(idx) => {
@@ -1029,7 +1216,274 @@ fn render_mysql_template(tpl: &ResultTemplate<MysqlScalar>) -> serde_json::Value
                 REL_SLOT_KEY.to_string(),
                 serde_json::Value::Number((*idx as u64).into()),
             );
-            serde_json::Value::Object(obj)
+            Ok(serde_json::Value::Object(obj))
         }
     }
+}
+
+struct Decimal {
+    neg: bool,
+    coeff: u128,
+    scale: u32,
+}
+
+impl Decimal {
+    fn is_zero(&self) -> bool {
+        self.coeff == 0
+    }
+
+    fn coeff_at_scale(&self, target_scale: u32) -> Result<u128, String> {
+        let diff = target_scale
+            .checked_sub(self.scale)
+            .ok_or_else(|| "numeric scale underflow".to_string())?;
+        if diff == 0 || self.coeff == 0 {
+            return Ok(self.coeff);
+        }
+        let mul = 10u128
+            .checked_pow(diff)
+            .ok_or_else(|| "numeric overflow".to_string())?;
+        self.coeff
+            .checked_mul(mul)
+            .ok_or_else(|| "numeric overflow".to_string())
+    }
+
+    fn cmp_numeric(&self, other: &Self) -> Ordering {
+        if self.coeff == 0 && other.coeff == 0 {
+            return Ordering::Equal;
+        }
+        if self.neg != other.neg {
+            return if self.neg {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let mag = if self.coeff == 0 {
+            Ordering::Less
+        } else if other.coeff == 0 {
+            Ordering::Greater
+        } else {
+            let ad = self.coeff.to_string();
+            let bd = other.coeff.to_string();
+            let a_exp = ad.len() as i64 - self.scale as i64;
+            let b_exp = bd.len() as i64 - other.scale as i64;
+            a_exp
+                .cmp(&b_exp)
+                .then_with(|| ad.trim_end_matches('0').cmp(bd.trim_end_matches('0')))
+        };
+        if self.neg { mag.reverse() } else { mag }
+    }
+
+    fn to_i64_rounded(&self) -> Result<i64, String> {
+        let mag = if self.scale == 0 {
+            self.coeff
+        } else if self.scale >= 39 {
+            // 0.5 * 10^39 exceeds u128::MAX, so any representable value has |v| < 0.5.
+            0
+        } else {
+            let div = 10u128.pow(self.scale);
+            let q = self.coeff / div;
+            let rem = self.coeff % div;
+            if rem >= div - rem { q + 1 } else { q }
+        };
+        if self.neg {
+            let max_neg = (i64::MAX as u128) + 1;
+            if mag > max_neg {
+                Err("numeric value out of range for `int`".to_string())
+            } else if mag == max_neg {
+                Ok(i64::MIN)
+            } else {
+                Ok(-(mag as i64))
+            }
+        } else {
+            i64::try_from(mag).map_err(|_| "numeric value out of range for `int`".to_string())
+        }
+    }
+
+    fn format(&self) -> String {
+        let sign = if self.neg && self.coeff != 0 { "-" } else { "" };
+        if self.scale == 0 {
+            return format!("{sign}{}", self.coeff);
+        }
+        let digits = self.coeff.to_string();
+        let sc = self.scale as usize;
+        if digits.len() <= sc {
+            format!("{sign}0.{}{digits}", "0".repeat(sc - digits.len()))
+        } else {
+            let split = digits.len() - sc;
+            format!("{sign}{}.{}", &digits[..split], &digits[split..])
+        }
+    }
+}
+
+fn parse_decimal(input: &str) -> Result<Decimal, String> {
+    let s = input.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (mantissa, exp): (&str, i64) = match rest.find(['e', 'E']) {
+        Some(idx) => {
+            let e = rest[idx + 1..]
+                .parse::<i64>()
+                .map_err(|_| format!("invalid numeric `{input}`"))?;
+            (&rest[..idx], e)
+        }
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return Err(format!("invalid numeric `{input}`"));
+            }
+            (i, f)
+        }
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("invalid numeric `{input}`"));
+    }
+    let mut coeff: u128 = 0;
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        coeff = coeff
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as u128))
+            .ok_or_else(|| format!("numeric `{input}` out of range"))?;
+    }
+    let frac_len =
+        i64::try_from(frac_part.len()).map_err(|_| format!("numeric `{input}` out of range"))?;
+    let raw_scale = frac_len
+        .checked_sub(exp)
+        .ok_or_else(|| format!("numeric `{input}` out of range"))?;
+    let scale = if raw_scale >= 0 {
+        u32::try_from(raw_scale).map_err(|_| format!("numeric `{input}` out of range"))?
+    } else {
+        let neg_scale = raw_scale
+            .checked_neg()
+            .ok_or_else(|| format!("numeric `{input}` out of range"))?;
+        let shift =
+            u32::try_from(neg_scale).map_err(|_| format!("numeric `{input}` out of range"))?;
+        if coeff != 0 {
+            let mul = 10u128
+                .checked_pow(shift)
+                .ok_or_else(|| format!("numeric `{input}` out of range"))?;
+            coeff = coeff
+                .checked_mul(mul)
+                .ok_or_else(|| format!("numeric `{input}` out of range"))?;
+        }
+        0
+    };
+    Ok(Decimal {
+        neg: neg && coeff != 0,
+        coeff,
+        scale,
+    })
+}
+
+fn eval_numeric_binop(op: BinOp, a: &str, b: &str) -> Result<String, String> {
+    let da = parse_decimal(a)?;
+    let db = parse_decimal(b)?;
+    let out = match op {
+        BinOp::Add | BinOp::Sub => {
+            let scale = da.scale.max(db.scale);
+            let sa = da.coeff_at_scale(scale)?;
+            let sb = db.coeff_at_scale(scale)?;
+            let b_neg = if op == BinOp::Sub {
+                !db.neg && db.coeff != 0
+            } else {
+                db.neg
+            };
+            let (neg, coeff) = if da.neg == b_neg {
+                (da.neg, sa.checked_add(sb).ok_or("numeric overflow")?)
+            } else if sa >= sb {
+                (da.neg, sa - sb)
+            } else {
+                (b_neg, sb - sa)
+            };
+            Decimal {
+                neg: neg && coeff != 0,
+                coeff,
+                scale,
+            }
+        }
+        BinOp::Mul => {
+            let scale = da.scale.checked_add(db.scale).ok_or("numeric overflow")?;
+            let coeff = da.coeff.checked_mul(db.coeff).ok_or("numeric overflow")?;
+            Decimal {
+                neg: (da.neg != db.neg) && coeff != 0,
+                coeff,
+                scale,
+            }
+        }
+        BinOp::Div => {
+            if db.is_zero() {
+                return Err("division by zero".to_string());
+            }
+            // Match MySQL's default `div_precision_increment = 4`.
+            let result_scale = da.scale.checked_add(4).ok_or("numeric overflow")?;
+            let target_a_scale = db
+                .scale
+                .checked_add(result_scale)
+                .ok_or("numeric overflow")?;
+            let num = da.coeff_at_scale(target_a_scale)?;
+            let q = num / db.coeff;
+            let rem = num % db.coeff;
+            let coeff = if rem >= db.coeff - rem {
+                q.checked_add(1).ok_or("numeric overflow")?
+            } else {
+                q
+            };
+            Decimal {
+                neg: (da.neg != db.neg) && coeff != 0,
+                coeff,
+                scale: result_scale,
+            }
+        }
+        BinOp::Mod => {
+            if db.is_zero() {
+                return Err("division by zero".to_string());
+            }
+            let scale = da.scale.max(db.scale);
+            let sa = da.coeff_at_scale(scale)?;
+            let sb = db.coeff_at_scale(scale)?;
+            let coeff = sa % sb;
+            Decimal {
+                neg: da.neg && coeff != 0,
+                coeff,
+                scale,
+            }
+        }
+        _ => return Err(format!("unsupported numeric op {op}")),
+    };
+    Ok(out.format())
+}
+
+fn temporal_to_numeric_str(kind: &str, s: &str) -> Result<String, String> {
+    let trimmed = s.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut seen_dot = false;
+    for (i, ch) in trimmed.chars().enumerate() {
+        if ch.is_ascii_digit() {
+            out.push(ch);
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+            out.push(ch);
+        } else if ch == '-' && i == 0 && kind == "time" {
+            out.push(ch);
+        } else if matches!(ch, '-' | ':' | ' ' | 'T' | 't') {
+            continue;
+        } else {
+            return Err(format!("cannot cast {kind} `{s}` to numeric"));
+        }
+    }
+    if !out.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(format!("cannot cast {kind} `{s}` to numeric"));
+    }
+    Ok(out)
 }

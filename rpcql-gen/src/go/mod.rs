@@ -32,6 +32,24 @@ impl LanguageBackend for GoBackend {
         }
     }
 
+    fn validate_driver(&self, dialect: &str, driver: &str) -> Result<(), String> {
+        match (dialect, driver) {
+            ("postgres", "pgx" | "database-sql")
+            | ("sqlite", "rpcql-sqlite")
+            | ("mysql" | "mariadb", "database-sql") => Ok(()),
+            ("postgres", _) => Err(format!(
+                "unsupported Go PostgreSQL driver `{driver}` (expected `pgx` or `database-sql`)"
+            )),
+            ("sqlite", _) => Err(format!(
+                "unsupported Go SQLite driver `{driver}` (expected `rpcql-sqlite`)"
+            )),
+            ("mysql" | "mariadb", _) => Err(format!(
+                "unsupported Go MySQL driver `{driver}` (expected `database-sql`)"
+            )),
+            (other, _) => self.default_driver(other).map(|_| ()),
+        }
+    }
+
     fn generate(&self, ctx: &GenContext<'_>) -> Result<String, String> {
         generate_file(ctx, true)
     }
@@ -128,7 +146,13 @@ fn generate_file(ctx: &GenContext<'_>, emit_client: bool) -> Result<String, Stri
         .unwrap_or_else(|| sanitize_pkg_name(ctx.module_name));
     let client_name = ctx
         .client_name_override
-        .or(ctx.config.go.client_name.as_deref())
+        .or_else(|| {
+            if ctx.current_module.is_empty() {
+                ctx.config.go.client_name.as_deref()
+            } else {
+                None
+            }
+        })
         .map(String::from)
         .unwrap_or_else(|| "Client".to_string());
 
@@ -468,7 +492,10 @@ pub(super) fn format_go_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.go_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.go_sqlite_scalar(name)?.to_string(),
-                "mysql" | "mariadb" => ctx.config.go_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx
+                    .config
+                    .go_mysql_scalar(&ctx.interface.dialect, name)
+                    .to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             split_import_type(&raw, imports)
@@ -522,12 +549,26 @@ pub(super) fn format_go_type(
 
 /// Converts `"github.com/google/uuid.UUID"` -> imports `"github.com/google/uuid"`, returns `"uuid.UUID"`.
 fn split_import_type(raw: &str, imports: &mut BTreeSet<String>) -> String {
-    if let Some(dot_idx) = raw.rfind('.') {
-        let pkg_path = &raw[..dot_idx];
-        let type_name = &raw[dot_idx + 1..];
+    let mut prefix_len = 0;
+    let mut rest = raw;
+    loop {
+        if let Some(next) = rest.strip_prefix('*') {
+            prefix_len += 1;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("[]") {
+            prefix_len += 2;
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    let prefix = &raw[..prefix_len];
+    if let Some(dot_idx) = rest.rfind('.') {
+        let pkg_path = &rest[..dot_idx];
+        let type_name = &rest[dot_idx + 1..];
         let short_pkg = pkg_path.rsplit('/').next().unwrap_or(pkg_path);
         imports.insert(pkg_path.to_string());
-        format!("{short_pkg}.{type_name}")
+        format!("{prefix}{short_pkg}.{type_name}")
     } else {
         raw.to_string()
     }
@@ -582,7 +623,12 @@ pub(super) fn to_camel_case(s: &str) -> String {
 }
 
 fn go_param_ident(s: &str) -> String {
-    if is_go_keyword(s) || matches!(s, "ctx" | "c" | "err" | "rows" | "row" | "out" | "args" | "raw") {
+    if is_go_keyword(s)
+        || matches!(
+            s,
+            "ctx" | "c" | "err" | "error" | "rows" | "row" | "out" | "args" | "raw"
+        )
+    {
         format!("{s}_")
     } else {
         s.to_string()
@@ -849,7 +895,7 @@ fn is_custom_scalar(name: &str, ctx: &GenContext<'_>) -> Option<&'static str> {
             }
         }
         "mysql" | "mariadb" => {
-            if name == "bool" && ctx.config.go_mysql_scalar(name) == "bool" {
+            if name == "bool" && ctx.config.go_mysql_scalar(&ctx.interface.dialect, name) == "bool" {
                 Some("bool")
             } else {
                 None

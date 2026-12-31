@@ -41,6 +41,24 @@ impl LanguageBackend for KotlinBackend {
         }
     }
 
+    fn validate_driver(&self, dialect: &str, driver: &str) -> Result<(), String> {
+        match (dialect, driver) {
+            ("postgres", "jdbc")
+            | ("sqlite", "rpcql-sqlite")
+            | ("mysql" | "mariadb", "jdbc") => Ok(()),
+            ("postgres", _) => Err(format!(
+                "unsupported Kotlin PostgreSQL driver `{driver}` (expected `jdbc`)"
+            )),
+            ("sqlite", _) => Err(format!(
+                "unsupported Kotlin SQLite driver `{driver}` (expected `rpcql-sqlite`)"
+            )),
+            ("mysql" | "mariadb", _) => Err(format!(
+                "unsupported Kotlin MySQL driver `{driver}` (expected `jdbc`)"
+            )),
+            (other, _) => self.default_driver(other).map(|_| ()),
+        }
+    }
+
     fn generate(&self, ctx: &GenContext<'_>) -> Result<String, String> {
         let base_pkg = ctx
             .package_name_override
@@ -709,7 +727,9 @@ fn has_byte_array_field<'a>(
             InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.kotlin_pg_scalar(name) == "ByteArray",
                 "sqlite" => ctx.config.kotlin_sqlite_scalar(name)? == "ByteArray",
-                "mysql" | "mariadb" => ctx.config.kotlin_mysql_scalar(name) == "ByteArray",
+                "mysql" | "mariadb" => {
+                    ctx.config.kotlin_mysql_scalar(&ctx.interface.dialect, name) == "ByteArray"
+                }
                 _ => false,
             },
             _ => false,
@@ -768,7 +788,9 @@ pub(super) fn format_kt_type(
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.kotlin_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.kotlin_sqlite_scalar(name)?.to_string()),
-            "mysql" | "mariadb" => Ok(ctx.config.kotlin_mysql_scalar(name).to_string()),
+            "mysql" | "mariadb" => {
+                Ok(ctx.config.kotlin_mysql_scalar(&ctx.interface.dialect, name).to_string())
+            }
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Maybe { inner } => Ok(format!("{}?", format_kt_type(inner, ctx, mod_ctx)?)),
@@ -1019,7 +1041,7 @@ impl ValueDecoderCollector {
                 }
             }
             ValueDialect::Mysql => {
-                let mapped = ctx.config.kotlin_mysql_scalar(name);
+                let mapped = ctx.config.kotlin_mysql_scalar(&ctx.interface.dialect, name);
                 match (name, mapped) {
                     (_, "Boolean") => {
                         self.needs.mysql_bool = true;
@@ -1537,7 +1559,7 @@ pub(super) fn emit_kdoc(out: &mut String, doc: Option<&str>, indent: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let escaped = trimmed.replace("*/", "*&#47;");
+    let escaped = trimmed.replace("*/", "*&#47;").replace("/*", "&#47;*");
     if !escaped.contains('\n') {
         let _ = writeln!(out, "{indent}/** {escaped} */");
     } else {

@@ -1,17 +1,17 @@
 use crate::error::RuntimeError;
-use crate::subst::{inline_callback, AstBudget};
-use crate::value::{CallbackValue, CellId, Closure, EnumPayload, Ptr, Value};
+use crate::subst::{AstBudget, inline_callback, normalize_record_scalar};
+use crate::value::{CallbackValue, CellId, Closure, EnumPayload, Ptr, Value, drop_value};
 use rpcql_core::{
-    BinOp, BlockIr, BuiltinFn, CaptureKind, CompiledModule, EnumVariantInitIr, EnumVariantKind,
-    EnumVariantPatternIr, ExprIr, ExprIrKind, FnId, HostRuntime, InsertSourceIr, JoinKind,
-    LValueIr, Literal, LocalDef, LocalId, ModPlan, ModPlanKind, OnConflictAction, OnConflictClause,
-    ParamValue, PathStep, PatternIr,
-    QueryCallbackIr, QueryParamIr, RecordType, RelGraph, RelId, RelNode, RelNodeKind, RelOpIr,
-    ReturningClause, RowCardinality, RowId, ScalarIr, ScalarIrKind, StmtIr, StructId, Type, UnOp,
-    EnumId,
+    BinOp, BlockIr, BuiltinFn, CaptureKind, CompiledModule, EnumId, EnumVariantInitIr,
+    EnumVariantKind, EnumVariantPatternIr, ExprIr, ExprIrKind, FnId, HostRuntime, InsertSourceIr,
+    JoinKind, LValueIr, Literal, LocalDef, LocalId, ModPlan, ModPlanKind, OnConflictAction,
+    OnConflictClause, ParamValue, PathStep, PatternIr, QueryCallbackIr, QueryParamIr, RecordType,
+    RelGraph, RelId, RelNode, RelNodeKind, RelOpIr, ReturningClause, RowCardinality, RowId,
+    ScalarIr, ScalarIrKind, StmtIr, StructId, Type, UnOp,
 };
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Resource limits enforced during script-phase evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,13 +194,16 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
                 )));
             }
         };
+        if self.budgets.max_queries == 0 {
+            return Err(RuntimeError::QueryBudgetExceeded(0));
+        }
         Ok(EvalOutput {
             graph: RelGraph {
-                nodes: state.rel_nodes,
+                nodes: std::mem::take(&mut state.rel_nodes),
                 root,
                 row_lock,
             },
-            params: state.params,
+            params: std::mem::take(&mut state.params),
             return_type: query.return_type.clone(),
         })
     }
@@ -236,7 +239,7 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
         Ok(EvalValueOutput {
             queries,
             template,
-            params: state.params,
+            params: std::mem::take(&mut state.params),
             return_type: query.return_type.clone(),
         })
     }
@@ -266,7 +269,7 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
         };
         Ok(EvalModOutput {
             plan: *plan,
-            params: state.params,
+            params: std::mem::take(&mut state.params),
             return_type: modify.return_type.clone(),
         })
     }
@@ -291,9 +294,11 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
         expr: &ExprIr,
     ) -> Result<Value<R::Scalar>, RuntimeError> {
         let mut state = ExecState::new(self.module, self.runtime, self.budgets);
+        let mut escaped = HashSet::new();
+        collect_escaped_locals_expr(expr, &mut escaped);
         state.frames.push(Frame {
             slots: HashMap::new(),
-            escaped: HashSet::new(),
+            escaped: Arc::new(escaped),
         });
         match state.eval_expr(expr) {
             Ok(v) | Err(Flow::Return(v)) => Ok(v),
@@ -331,7 +336,17 @@ enum Slot<S> {
 
 struct Frame<S> {
     slots: HashMap<LocalId, Slot<S>>,
-    escaped: HashSet<LocalId>,
+    escaped: Arc<HashSet<LocalId>>,
+}
+
+impl<S> Drop for Frame<S> {
+    fn drop(&mut self) {
+        for (_, slot) in self.slots.drain() {
+            if let Slot::Val(v) = slot {
+                drop_value(v);
+            }
+        }
+    }
 }
 
 enum Place {
@@ -352,6 +367,15 @@ struct ExecState<'a, R: HostRuntime> {
     arena: Vec<Value<R::Scalar>>,
     frames: Vec<Frame<R::Scalar>>,
     test_host: Option<&'a mut dyn TestDbHost<R::Scalar>>,
+}
+
+impl<R: HostRuntime> Drop for ExecState<'_, R> {
+    fn drop(&mut self) {
+        self.frames.clear();
+        for v in self.arena.drain(..) {
+            drop_value(v);
+        }
+    }
 }
 
 impl<'a, R: HostRuntime> ExecState<'a, R> {
@@ -395,12 +419,99 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
     fn push_rel(&mut self, kind: RelNodeKind, rel_ty: &Type) -> EvalResult<R::Scalar, RelId> {
         self.ast_budget.charge(1)?;
         let id = RelId(self.rel_nodes.len() as u32);
-        let row_type = match rel_ty {
+        let declared = match rel_ty {
             Type::Rel(inner) => (**inner).clone(),
             other => other.clone(),
         };
+        let row_type = if !matches!(declared, Type::Record(_)) || type_has_param(&declared) {
+            self.derive_concrete_row_type(&kind).unwrap_or(declared)
+        } else {
+            declared
+        };
         self.rel_nodes.push(RelNode { id, kind, row_type });
         Ok(id)
+    }
+
+    fn derive_concrete_row_type(&self, kind: &RelNodeKind) -> Option<Type> {
+        match kind {
+            RelNodeKind::Filter { input, .. }
+            | RelNodeKind::Sort { input, .. }
+            | RelNodeKind::Limit { input, .. }
+            | RelNodeKind::Offset { input, .. }
+            | RelNodeKind::Distinct { input } => Some(self.rel_nodes[input.0 as usize].row_type.clone()),
+            RelNodeKind::SetOp { left, right, .. } => {
+                let lt = &self.rel_nodes[left.0 as usize].row_type;
+                let rt = &self.rel_nodes[right.0 as usize].row_type;
+                match (lt, rt) {
+                    (Type::Record(lr), Type::Record(rr)) => {
+                        let mut fields = BTreeMap::new();
+                        for (k, lv) in &lr.fields {
+                            let ty = match rr.fields.get(k) {
+                                Some(rv) if matches!(rv, Type::Maybe(_)) => Type::maybe(lv.clone()),
+                                _ => lv.clone(),
+                            };
+                            fields.insert(k.clone(), ty);
+                        }
+                        Some(Type::Record(RecordType::new(fields)))
+                    }
+                    (Type::Record(_), _) => Some(lt.clone()),
+                    (_, Type::Record(_)) => Some(rt.clone()),
+                    _ => None,
+                }
+            }
+            RelNodeKind::Join {
+                kind,
+                left,
+                right,
+                proj,
+                merged_keys,
+                ..
+            } => {
+                if matches!(kind, JoinKind::Filter | JoinKind::Exclude) {
+                    return Some(self.rel_nodes[left.0 as usize].row_type.clone());
+                }
+                if let Some(p) = proj {
+                    return record_type_from_scalar(p);
+                }
+                let Type::Record(lr) = &self.rel_nodes[left.0 as usize].row_type else {
+                    return None;
+                };
+                let Type::Record(rr) = &self.rel_nodes[right.0 as usize].row_type else {
+                    return None;
+                };
+                let merged: HashSet<&str> = merged_keys.iter().map(|(k, _)| k.as_str()).collect();
+                let l_null = matches!(kind, JoinKind::Right | JoinKind::Outer);
+                let r_null = matches!(kind, JoinKind::Left | JoinKind::Outer);
+                let mut fields = BTreeMap::new();
+                for (k, v) in &lr.fields {
+                    let ty = if merged.contains(k.as_str()) {
+                        if matches!(v, Type::Maybe(_))
+                            || rr.fields.get(k).is_some_and(|rv| matches!(rv, Type::Maybe(_)))
+                        {
+                            Type::maybe(v.clone())
+                        } else {
+                            v.clone()
+                        }
+                    } else if l_null {
+                        Type::maybe(v.clone())
+                    } else {
+                        v.clone()
+                    };
+                    fields.insert(k.clone(), ty);
+                }
+                for (k, v) in &rr.fields {
+                    if !fields.contains_key(k) {
+                        fields.insert(k.clone(), if r_null { Type::maybe(v.clone()) } else { v.clone() });
+                    }
+                }
+                Some(Type::Record(RecordType::new(fields)))
+            }
+            RelNodeKind::Map { proj, .. }
+            | RelNodeKind::GroupBy { proj, .. }
+            | RelNodeKind::Aggregate { proj, .. }
+            | RelNodeKind::Window { proj, .. } => record_type_from_scalar(proj),
+            RelNodeKind::Scan { .. } => None,
+        }
     }
 
     fn bool_val(&self, b: bool) -> EvalResult<R::Scalar> {
@@ -474,7 +585,9 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             } else {
                 Slot::Val(val)
             };
-            self.frame_mut().slots.insert(id, slot);
+            if let Some(Slot::Val(old)) = self.frame_mut().slots.insert(id, slot) {
+                drop_value(old);
+            }
         }
         Ok(())
     }
@@ -564,7 +677,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         let escaped: HashSet<LocalId> = locals.iter().filter(|l| l.escaped).map(|l| l.id).collect();
         self.frames.push(Frame {
             slots: HashMap::new(),
-            escaped,
+            escaped: Arc::new(escaped),
         });
         let mut tmp = HashMap::new();
         self.bind_irrefutable(param, arg, &mut tmp)?;
@@ -597,32 +710,41 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         self.run_body(&func.param, arg, &func.body, &func.locals)
     }
 
+    #[inline(never)]
     fn call_closure(
         &mut self,
-        cl: Closure<R::Scalar>,
+        cl: Box<Closure<R::Scalar>>,
         arg: Value<R::Scalar>,
     ) -> Result<Value<R::Scalar>, RuntimeError> {
         self.call_depth += 1;
         if self.call_depth > self.budgets.max_call_depth {
             return Err(RuntimeError::CallDepthExceeded(self.budgets.max_call_depth));
         }
-        // Closures share the enclosing top-level function's LocalId space, so inherit its escaped set.
-        let escaped = self.frame().escaped.clone();
-        let slots = cl
-            .env
-            .into_iter()
-            .map(|(k, v)| (k, Slot::Val(v)))
-            .collect();
-        self.frames.push(Frame { slots, escaped });
-        let mut tmp = HashMap::new();
-        self.bind_irrefutable(&cl.param, arg, &mut tmp)?;
-        self.bind_in_frame(tmp)?;
-        let res = match self.eval_expr(&cl.body) {
-            Ok(v) | Err(Flow::Return(v)) => Ok(v),
-            Err(Flow::Error(e)) => Err(e),
-            Err(Flow::Break) | Err(Flow::Continue) => Err(RuntimeError::InternalTypeError(
-                "loop control escaped lambda".to_string(),
-            )),
+        let Closure {
+            param,
+            body,
+            env,
+            escaped,
+        } = *cl;
+        self.frames.push(Frame {
+            slots: HashMap::new(),
+            escaped,
+        });
+        let bind_res = (|| {
+            self.bind_in_frame(env)?;
+            let mut tmp = HashMap::new();
+            self.bind_irrefutable(&param, arg, &mut tmp)?;
+            self.bind_in_frame(tmp)
+        })();
+        let res = match bind_res {
+            Err(e) => Err(e),
+            Ok(()) => match self.eval_expr(&body) {
+                Ok(v) | Err(Flow::Return(v)) => Ok(v),
+                Err(Flow::Error(e)) => Err(e),
+                Err(Flow::Break) | Err(Flow::Continue) => Err(RuntimeError::InternalTypeError(
+                    "loop control escaped lambda".to_string(),
+                )),
+            },
         };
         self.frames.pop();
         self.call_depth -= 1;
@@ -657,63 +779,78 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
     fn eval_stmt(&mut self, stmt: &StmtIr) -> EvalResult<R::Scalar, ()> {
         self.tick()?;
         match stmt {
-            StmtIr::Let { pattern, value } => {
-                let v = self.eval_expr(value)?;
-                let mut tmp = HashMap::new();
-                self.bind_irrefutable(pattern, v, &mut tmp)?;
-                self.bind_in_frame(tmp)?;
-                Ok(())
-            }
+            StmtIr::Let { pattern, value } => self.eval_stmt_let(pattern, value),
             StmtIr::LetElse {
                 pattern,
                 value,
                 unwrap_maybe,
                 else_block,
-            } => {
-                let v = self.eval_expr(value)?;
-                let mut tmp = HashMap::new();
-                let matched = if *unwrap_maybe && matches!(v, Value::Unknown) {
-                    false
-                } else {
-                    self.match_pattern(pattern, &v, &mut tmp)?
-                };
-                if matched {
-                    self.bind_in_frame(tmp)?;
-                    Ok(())
-                } else {
-                    self.eval_block(else_block)?;
-                    Err(Flow::Error(RuntimeError::InternalTypeError(
-                        "`let ... else` block did not diverge".to_string(),
-                    )))
-                }
-            }
-            StmtIr::Assign { target, value } => {
-                let v = self.eval_expr(value)?;
-                match self.resolve_place(target)? {
-                    Place::Local { id, path } => {
-                        let Some(Slot::Val(entry)) = self.frame_mut().slots.get_mut(&id) else {
-                            return Err(Flow::Error(RuntimeError::InternalTypeError(
-                                "missing unescaped local slot on assign".to_string(),
-                            )));
-                        };
-                        assign_path(entry, &path, v)?;
-                    }
-                    Place::Arena(ptr) => {
-                        let cell = &mut self.arena[ptr.cell.0];
-                        assign_path(cell, &ptr.path, v)?;
-                    }
-                }
-                Ok(())
-            }
+            } => self.eval_stmt_let_else(pattern, value, *unwrap_maybe, else_block),
+            StmtIr::Assign { target, value } => self.eval_stmt_assign(target, value),
             StmtIr::Return(Some(e)) => Err(Flow::Return(self.eval_expr(e)?)),
             StmtIr::Return(None) => Err(Flow::Return(Value::Unit)),
             StmtIr::Break => Err(Flow::Break),
             StmtIr::Continue => Err(Flow::Continue),
             StmtIr::Expr(e) => {
-                self.eval_expr(e)?;
+                drop_value(self.eval_expr(e)?);
                 Ok(())
             }
         }
+    }
+
+    #[inline(never)]
+    fn eval_stmt_let(&mut self, pattern: &PatternIr, value: &ExprIr) -> EvalResult<R::Scalar, ()> {
+        let v = self.eval_expr(value)?;
+        let mut tmp = HashMap::new();
+        self.bind_irrefutable(pattern, v, &mut tmp)?;
+        self.bind_in_frame(tmp)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn eval_stmt_let_else(
+        &mut self,
+        pattern: &PatternIr,
+        value: &ExprIr,
+        unwrap_maybe: bool,
+        else_block: &BlockIr,
+    ) -> EvalResult<R::Scalar, ()> {
+        let v = self.eval_expr(value)?;
+        let mut tmp = HashMap::new();
+        let matched = if unwrap_maybe && matches!(v, Value::Unknown) {
+            false
+        } else {
+            self.match_pattern(pattern, &v, &mut tmp)?
+        };
+        if matched {
+            self.bind_in_frame(tmp)?;
+            Ok(())
+        } else {
+            self.eval_block(else_block)?;
+            Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`let ... else` block did not diverge".to_string(),
+            )))
+        }
+    }
+
+    #[inline(never)]
+    fn eval_stmt_assign(&mut self, target: &LValueIr, value: &ExprIr) -> EvalResult<R::Scalar, ()> {
+        let v = self.eval_expr(value)?;
+        match self.resolve_place(target)? {
+            Place::Local { id, path } => {
+                let Some(Slot::Val(entry)) = self.frame_mut().slots.get_mut(&id) else {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(
+                        "missing unescaped local slot on assign".to_string(),
+                    )));
+                };
+                assign_path(entry, &path, v)?;
+            }
+            Place::Arena(ptr) => {
+                let cell = &mut self.arena[ptr.cell.0];
+                assign_path(cell, &ptr.path, v)?;
+            }
+        }
+        Ok(())
     }
 
     fn eval_expr(&mut self, expr: &ExprIr) -> EvalResult<R::Scalar> {
@@ -731,6 +868,91 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 }
             },
             ExprIrKind::Local(id) => Ok(self.read_local(*id)?),
+            ExprIrKind::FnRef(id) => Ok(Value::Fn(*id)),
+            ExprIrKind::Builtin(b) => Ok(Value::Builtin(b.clone())),
+            ExprIrKind::Binary { op, left, right } => self.eval_binop(*op, left, right),
+            ExprIrKind::Call { callee, arg } => {
+                let c = self.eval_expr(callee)?;
+                let a = self.eval_expr(arg)?;
+                if let Value::Fn(id) = c {
+                    Ok(self.call_fn(id, a)?)
+                } else {
+                    self.call_other(c, a)
+                }
+            }
+            ExprIrKind::Block(b) => self.eval_block(b),
+            ExprIrKind::If {
+                cond,
+                then_block,
+                else_expr,
+            } => {
+                let cv = self.eval_expr(cond)?;
+                let b = self.expect_bool(&cv)?.ok_or_else(|| {
+                    RuntimeError::InternalTypeError("`if` condition was unknown".to_string())
+                })?;
+                if b {
+                    self.eval_block(then_block)
+                } else if let Some(el) = else_expr {
+                    self.eval_expr(el)
+                } else {
+                    Ok(Value::Unit)
+                }
+            }
+            _ => self.eval_expr_other(expr),
+        }
+    }
+
+    #[inline(never)]
+    fn call_other(&mut self, c: Value<R::Scalar>, a: Value<R::Scalar>) -> EvalResult<R::Scalar> {
+        match c {
+            Value::Closure(cl) => Ok(self.call_closure(cl, a)?),
+            Value::EnumTupleCtor { enum_id, variant } => {
+                let arity = self
+                    .module
+                    .enums
+                    .get(enum_id.0 as usize)
+                    .and_then(|e| e.variants.iter().find(|v| v.name == variant))
+                    .and_then(|v| match &v.kind {
+                        EnumVariantKind::Tuple(ts) => Some(ts.len()),
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                let vs = match arity {
+                    0 => Vec::new(),
+                    1 => vec![a],
+                    _ => match a {
+                        Value::Tuple(vs) => vs,
+                        _ => {
+                            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                                "expected tuple arg for enum variant ctor".to_string(),
+                            )));
+                        }
+                    },
+                };
+                Ok(Value::Enum {
+                    enum_id,
+                    variant,
+                    payload: EnumPayload::Tuple(vs),
+                })
+            }
+            Value::Builtin(b) => self.eval_builtin(&b, a),
+            _ => Err(Flow::Error(RuntimeError::InternalTypeError(
+                "attempted to call non-callable value".to_string(),
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_expr_other(&mut self, expr: &ExprIr) -> EvalResult<R::Scalar> {
+        match &expr.kind {
+            ExprIrKind::Literal(_)
+            | ExprIrKind::Local(_)
+            | ExprIrKind::FnRef(_)
+            | ExprIrKind::Builtin(_)
+            | ExprIrKind::Binary { .. }
+            | ExprIrKind::Call { .. }
+            | ExprIrKind::Block(_)
+            | ExprIrKind::If { .. } => unreachable!(),
             ExprIrKind::Table(name) => {
                 let id = self.push_rel(
                     RelNodeKind::Scan {
@@ -740,8 +962,6 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 )?;
                 Ok(Value::Rel(id))
             }
-            ExprIrKind::FnRef(id) => Ok(Value::Fn(*id)),
-            ExprIrKind::Builtin(b) => Ok(Value::Builtin(b.clone())),
             ExprIrKind::EnumTupleCtor { enum_id, variant } => Ok(Value::EnumTupleCtor {
                 enum_id: *enum_id,
                 variant: variant.clone(),
@@ -876,7 +1096,6 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     ))),
                 }
             }
-            ExprIrKind::Binary { op, left, right } => self.eval_binop(*op, left, right),
             ExprIrKind::Cast { expr, target } => match self.eval_expr(expr)? {
                 Value::Unknown => Ok(Value::Unknown),
                 Value::Scalar(s) => {
@@ -890,47 +1109,6 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     "cast on non-scalar".to_string(),
                 ))),
             },
-            ExprIrKind::Call { callee, arg } => {
-                let c = self.eval_expr(callee)?;
-                let a = self.eval_expr(arg)?;
-                match c {
-                    Value::Fn(id) => Ok(self.call_fn(id, a)?),
-                    Value::Closure(cl) => Ok(self.call_closure(cl, a)?),
-                    Value::EnumTupleCtor { enum_id, variant } => {
-                        let arity = self
-                            .module
-                            .enums
-                            .get(enum_id.0 as usize)
-                            .and_then(|e| e.variants.iter().find(|v| v.name == variant))
-                            .and_then(|v| match &v.kind {
-                                EnumVariantKind::Tuple(ts) => Some(ts.len()),
-                                _ => None,
-                            })
-                            .unwrap_or(1);
-                        let vs = match arity {
-                            0 => Vec::new(),
-                            1 => vec![a],
-                            _ => match a {
-                                Value::Tuple(vs) => vs,
-                                _ => {
-                                    return Err(Flow::Error(RuntimeError::InternalTypeError(
-                                        "expected tuple arg for enum variant ctor".to_string(),
-                                    )));
-                                }
-                            },
-                        };
-                        Ok(Value::Enum {
-                            enum_id,
-                            variant,
-                            payload: EnumPayload::Tuple(vs),
-                        })
-                    }
-                    Value::Builtin(b) => self.eval_builtin(&b, a),
-                    _ => Err(Flow::Error(RuntimeError::InternalTypeError(
-                        "attempted to call non-callable value".to_string(),
-                    ))),
-                }
-            }
             ExprIrKind::Lambda {
                 param,
                 body,
@@ -943,33 +1121,18 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                         env.insert(*cid, v);
                     }
                 }
-                Ok(Value::Closure(Closure {
+                let mut escaped = HashSet::new();
+                collect_escaped_locals_expr(body, &mut escaped);
+                Ok(Value::Closure(Box::new(Closure {
                     param: param.clone(),
                     body: body.clone(),
                     env,
-                }))
+                    escaped: Arc::new(escaped),
+                })))
             }
             ExprIrKind::QueryCallback(cb) => {
                 let materialized = self.eval_callback(cb)?;
                 Ok(Value::Callback(materialized))
-            }
-            ExprIrKind::Block(b) => self.eval_block(b),
-            ExprIrKind::If {
-                cond,
-                then_block,
-                else_expr,
-            } => {
-                let cv = self.eval_expr(cond)?;
-                let b = self.expect_bool(&cv)?.ok_or_else(|| {
-                    RuntimeError::InternalTypeError("`if` condition was unknown".to_string())
-                })?;
-                if b {
-                    self.eval_block(then_block)
-                } else if let Some(el) = else_expr {
-                    self.eval_expr(el)
-                } else {
-                    Ok(Value::Unit)
-                }
             }
             ExprIrKind::IfLet {
                 pattern,
@@ -1247,6 +1410,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         }
     }
 
+    #[inline(never)]
     fn eval_binop(&mut self, op: BinOp, left: &ExprIr, right: &ExprIr) -> EvalResult<R::Scalar> {
         match op {
             BinOp::Coalesce => {
@@ -1735,6 +1899,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                                 ))));
                             }
                         };
+                        self.ast_budget.charge(1)?;
                         let idx = self.params.len();
                         self.params.push(pv);
                         row_scalars.push(ScalarIr {
@@ -1800,13 +1965,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                             "`filter_join`/`exclude_join` missing predicate".to_string(),
                         )));
                     };
+                    let mut used = BTreeSet::new();
+                    collect_scalar_row_cols(&pred, right_row, &mut used);
+                    let source = self.project_source_to_used(right, &used);
                     exists_filters.push(rpcql_core::ModExistsFilter {
                         positive: kind == JoinKind::Filter,
-                        source: RelGraph {
-                            nodes: self.rel_nodes.clone(),
-                            root: right,
-                            row_lock: None,
-                        },
+                        source,
                         left_row,
                         right_row,
                         pred,
@@ -1841,7 +2005,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         let mut assigned = BTreeMap::new();
         collect_update_assignments(&cb.body, Some(row), "update", &mut assigned)
             .map_err(Flow::Error)?;
-        let assignments = assigned.into_iter().collect();
+        let assignments: Vec<(String, ScalarIr)> = assigned.into_iter().collect();
         Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
@@ -1893,13 +2057,15 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         let mut assigned = BTreeMap::new();
         collect_update_assignments(&aligned_upd, Some(row), "update_from_join", &mut assigned)
             .map_err(Flow::Error)?;
-        let assignments = assigned.into_iter().collect();
+        let assignments: Vec<(String, ScalarIr)> = assigned.into_iter().collect();
+        let mut used = BTreeSet::new();
+        collect_scalar_row_cols(&pred_cb.body, source_row, &mut used);
+        for (_, e) in &assignments {
+            collect_scalar_row_cols(e, source_row, &mut used);
+        }
+        let src_graph = self.project_source_to_used(src_id, &used);
         let from = rpcql_core::ModUpdateFrom {
-            source: RelGraph {
-                nodes: self.rel_nodes.clone(),
-                root: src_id,
-                row_lock: None,
-            },
+            source: src_graph,
             source_row,
             pred: pred_cb.body,
         };
@@ -2013,9 +2179,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             },
             _ => Type::Record(RecordType::empty()),
         };
+        let mut proj_body = cb.body;
+        concretize_scalar_row_types(&mut proj_body, &[(row, Type::Record(plan.row_type.clone()))]);
+        let proj_body = normalize_record_scalar(&proj_body, &mut self.ast_budget)?;
         plan.returning = Some(ReturningClause {
             row,
-            proj: cb.body,
+            proj: proj_body,
             row_type,
         });
         Ok(Value::Mod(plan))
@@ -2055,10 +2224,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 "relation op base was not a relation".to_string(),
             )));
         };
+        let input_row_ty = self.rel_nodes[input.0 as usize].row_type.clone();
         let node_kind = match op {
             RelOpIr::Filter { pred } => {
-                let cb = self.expect_callback(pred)?;
+                let mut cb = self.expect_callback(pred)?;
                 let row = self.single_row(&cb.param);
+                concretize_scalar_row_types(&mut cb.body, &[(row, input_row_ty.clone())]);
                 RelNodeKind::Filter {
                     input,
                     row,
@@ -2066,13 +2237,11 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 }
             }
             RelOpIr::Map { proj } => {
-                let cb = self.expect_callback(proj)?;
+                let mut cb = self.expect_callback(proj)?;
                 let row = self.single_row(&cb.param);
-                RelNodeKind::Map {
-                    input,
-                    row,
-                    proj: cb.body,
-                }
+                concretize_scalar_row_types(&mut cb.body, &[(row, input_row_ty.clone())]);
+                let proj = normalize_record_scalar(&cb.body, &mut self.ast_budget)?;
+                RelNodeKind::Map { input, row, proj }
             }
             RelOpIr::Join {
                 kind,
@@ -2094,37 +2263,45 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     (None, Some(cb)) => self.pair_rows(&cb.param),
                     (None, None) => (self.fresh_row_id(), self.fresh_row_id()),
                 };
-                let pred_ir = pred_cb.map(|cb| cb.body);
+                let left_ty = self.rel_nodes[input.0 as usize].row_type.clone();
+                let right_ty = self.rel_nodes[right_id.0 as usize].row_type.clone();
+                let l_adj = match kind {
+                    JoinKind::Right | JoinKind::Outer => nullable_type(&left_ty),
+                    _ => left_ty.clone(),
+                };
+                let r_adj = match kind {
+                    JoinKind::Left | JoinKind::Outer => nullable_type(&right_ty),
+                    _ => right_ty.clone(),
+                };
+                let pred_ir = pred_cb.map(|mut cb| {
+                    concretize_scalar_row_types(
+                        &mut cb.body,
+                        &[(left_row, left_ty.clone()), (right_row, right_ty.clone())],
+                    );
+                    cb.body
+                });
                 let proj_ir = if let Some(cb) = proj_cb {
-                    if pred_ir.is_some() {
+                    let mut p = if pred_ir.is_some() {
                         // Align projection's row IDs with the predicate's `(left_row, right_row)`.
-                        let left_ty = self.rel_nodes[input.0 as usize].row_type.clone();
-                        let right_ty = self.rel_nodes[right_id.0 as usize].row_type.clone();
-                        let l_adj = match kind {
-                            JoinKind::Right | JoinKind::Outer => nullable_type(&left_ty),
-                            _ => left_ty,
-                        };
-                        let r_adj = match kind {
-                            JoinKind::Left | JoinKind::Outer => nullable_type(&right_ty),
-                            _ => right_ty,
-                        };
-                        Some(inline_callback(
+                        inline_callback(
                             &cb,
                             vec![
                                 ScalarIr {
                                     kind: ScalarIrKind::Row(left_row),
-                                    ty: l_adj,
+                                    ty: l_adj.clone(),
                                 },
                                 ScalarIr {
                                     kind: ScalarIrKind::Row(right_row),
-                                    ty: r_adj,
+                                    ty: r_adj.clone(),
                                 },
                             ],
                             &mut self.ast_budget,
-                        )?)
+                        )?
                     } else {
-                        Some(cb.body)
-                    }
+                        cb.body
+                    };
+                    concretize_scalar_row_types(&mut p, &[(left_row, l_adj), (right_row, r_adj)]);
+                    Some(normalize_record_scalar(&p, &mut self.ast_budget)?)
                 } else {
                     None
                 };
@@ -2140,23 +2317,23 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 }
             }
             RelOpIr::GroupBy { keys, proj } => {
-                let cb = self.eval_callback(proj)?;
+                let mut cb = self.eval_callback(proj)?;
                 let row = self.single_row(&cb.param);
+                concretize_scalar_row_types(&mut cb.body, &[(row, input_row_ty.clone())]);
+                let proj = normalize_record_scalar(&cb.body, &mut self.ast_budget)?;
                 RelNodeKind::GroupBy {
                     input,
                     row,
                     keys: keys.clone(),
-                    proj: cb.body,
+                    proj,
                 }
             }
             RelOpIr::Aggregate { proj } => {
-                let cb = self.eval_callback(proj)?;
+                let mut cb = self.eval_callback(proj)?;
                 let row = self.single_row(&cb.param);
-                RelNodeKind::Aggregate {
-                    input,
-                    row,
-                    proj: cb.body,
-                }
+                concretize_scalar_row_types(&mut cb.body, &[(row, input_row_ty.clone())]);
+                let proj = normalize_record_scalar(&cb.body, &mut self.ast_budget)?;
+                RelNodeKind::Aggregate { input, row, proj }
             }
             RelOpIr::Window {
                 partition_by,
@@ -2164,15 +2341,17 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 frame,
                 proj,
             } => {
-                let cb = self.eval_callback(proj)?;
+                let mut cb = self.eval_callback(proj)?;
                 let row = self.single_row(&cb.param);
+                concretize_scalar_row_types(&mut cb.body, &[(row, input_row_ty.clone())]);
+                let proj = normalize_record_scalar(&cb.body, &mut self.ast_budget)?;
                 RelNodeKind::Window {
                     input,
                     row,
                     partition_by: partition_by.clone(),
                     order_by: order_by.clone(),
                     frame: *frame,
-                    proj: cb.body,
+                    proj,
                 }
             }
             RelOpIr::Sort { keys } => RelNodeKind::Sort {
@@ -2218,6 +2397,84 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         };
         let id = self.push_rel(node_kind, result_ty)?;
         Ok(Value::Rel(id))
+    }
+
+    fn project_source_to_used(&mut self, src_id: RelId, used: &BTreeSet<String>) -> RelGraph {
+        let mut nodes = self.rel_nodes.clone();
+        let src_ty = nodes[src_id.0 as usize].row_type.clone();
+        let Type::Record(rec) = src_ty else {
+            return RelGraph {
+                nodes,
+                root: src_id,
+                row_lock: None,
+            };
+        };
+        if rec.fields.keys().all(|k| used.contains(k)) {
+            return RelGraph {
+                nodes,
+                root: src_id,
+                row_lock: None,
+            };
+        }
+        // Preserve full `row_type` on deduplicating nodes (Distinct / non-UnionAll SetOp) so SQL
+        // backends deduplicate over every column before projecting down to `used`.
+        let is_dedup = matches!(
+            nodes[src_id.0 as usize].kind,
+            RelNodeKind::Distinct { .. }
+                | RelNodeKind::SetOp {
+                    kind: rpcql_core::SetOpKind::Union
+                        | rpcql_core::SetOpKind::Intersect
+                        | rpcql_core::SetOpKind::Except,
+                    ..
+                }
+        );
+        if !is_dedup {
+            if let Type::Record(ref mut rec_mut) = nodes[src_id.0 as usize].row_type {
+                rec_mut.fields.retain(|c, _| used.contains(c));
+            }
+            return RelGraph {
+                nodes,
+                root: src_id,
+                row_lock: None,
+            };
+        }
+        let proj_row = self.fresh_row_id();
+        let mut items = Vec::with_capacity(used.len());
+        let mut fields = BTreeMap::new();
+        for col in used {
+            if let Some(fty) = rec.fields.get(col) {
+                items.push((
+                    col.clone(),
+                    ScalarIr {
+                        kind: ScalarIrKind::Col {
+                            row: proj_row,
+                            field: col.clone(),
+                        },
+                        ty: fty.clone(),
+                    },
+                ));
+                fields.insert(col.clone(), fty.clone());
+            }
+        }
+        let proj_ty = Type::Record(RecordType::new(fields));
+        let map_id = RelId(nodes.len() as u32);
+        nodes.push(RelNode {
+            id: map_id,
+            kind: RelNodeKind::Map {
+                input: src_id,
+                row: proj_row,
+                proj: ScalarIr {
+                    kind: ScalarIrKind::RecordLit(items),
+                    ty: proj_ty.clone(),
+                },
+            },
+            row_type: proj_ty,
+        });
+        RelGraph {
+            nodes,
+            root: map_id,
+            row_lock: None,
+        }
     }
 
     fn expect_callback(&mut self, expr: &ExprIr) -> EvalResult<R::Scalar, CallbackValue> {
@@ -2395,7 +2652,7 @@ fn assign_path<S>(
     value: Value<S>,
 ) -> Result<(), RuntimeError> {
     if fields.is_empty() {
-        *target = value;
+        drop_value(std::mem::replace(target, value));
         return Ok(());
     }
     match target {
@@ -2450,6 +2707,358 @@ fn nullable_type(ty: &Type) -> Type {
     match ty {
         Type::Record(r) => Type::Record(r.nullable()),
         other => other.clone(),
+    }
+}
+
+fn type_has_param(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam { .. } => true,
+        Type::Maybe(i) | Type::List(i) | Type::Ptr(i) | Type::Rel(i) | Type::First(i) | Type::One(i) | Type::Mod(i) => {
+            type_has_param(i)
+        }
+        Type::Tuple(ts) => ts.iter().any(type_has_param),
+        Type::Struct { args, .. } | Type::Enum { args, .. } => args.iter().any(type_has_param),
+        Type::Record(r) => r.fields.values().any(type_has_param),
+        Type::Fn { param, ret } | Type::Callback { param, ret } => {
+            type_has_param(param) || type_has_param(ret)
+        }
+        Type::Scalar(_) | Type::Unit => false,
+    }
+}
+
+fn record_type_from_scalar(s: &ScalarIr) -> Option<Type> {
+    let expanded = rpcql_core::expand_record(s).ok()?;
+    let fields = expanded.into_iter().map(|(k, v)| (k, v.ty)).collect();
+    Some(Type::Record(RecordType::new(fields)))
+}
+
+fn concretize_scalar_row_types(s: &mut ScalarIr, rows: &[(RowId, Type)]) {
+    match &mut s.kind {
+        ScalarIrKind::Row(rid) => {
+            if let Some((_, ty)) = rows.iter().find(|(r, _)| r == rid)
+                && (!matches!(s.ty, Type::Record(_)) || type_has_param(&s.ty))
+                && matches!(ty, Type::Record(_))
+            {
+                s.ty = ty.clone();
+            }
+        }
+        ScalarIrKind::Col { row, field } => {
+            if let Some((_, Type::Record(rec))) = rows.iter().find(|(r, _)| r == row)
+                && let Some(fty) = rec.fields.get(field)
+                && (matches!(s.ty, Type::Unit | Type::TypeParam { .. }) || type_has_param(&s.ty))
+            {
+                s.ty = fty.clone();
+            }
+        }
+        ScalarIrKind::Unary { expr, .. }
+        | ScalarIrKind::IsUnknown(expr)
+        | ScalarIrKind::Cast { expr, .. }
+        | ScalarIrKind::InCapture { expr, .. }
+        | ScalarIrKind::InParam { expr, .. } => concretize_scalar_row_types(expr, rows),
+        ScalarIrKind::Binary { left, right, .. } => {
+            concretize_scalar_row_types(left, rows);
+            concretize_scalar_row_types(right, rows);
+        }
+        ScalarIrKind::InList { expr, items } => {
+            concretize_scalar_row_types(expr, rows);
+            for it in items {
+                concretize_scalar_row_types(it, rows);
+            }
+        }
+        ScalarIrKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            concretize_scalar_row_types(cond, rows);
+            concretize_scalar_row_types(then_expr, rows);
+            concretize_scalar_row_types(else_expr, rows);
+        }
+        ScalarIrKind::HostCall { args, .. }
+        | ScalarIrKind::CallbackCall { args, .. }
+        | ScalarIrKind::WindowCall { args, .. } => {
+            for a in args {
+                concretize_scalar_row_types(a, rows);
+            }
+        }
+        ScalarIrKind::Agg { arg: Some(a), .. } => concretize_scalar_row_types(a, rows),
+        ScalarIrKind::RecordLit(fs) => {
+            for (_, e) in fs {
+                concretize_scalar_row_types(e, rows);
+            }
+        }
+        ScalarIrKind::RecordUpdate { base, assigns, .. } => {
+            concretize_scalar_row_types(base, rows);
+            for (_, e) in assigns {
+                concretize_scalar_row_types(e, rows);
+            }
+        }
+        ScalarIrKind::Literal(_)
+        | ScalarIrKind::Capture(_)
+        | ScalarIrKind::Param(_)
+        | ScalarIrKind::Agg { arg: None, .. } => {}
+    }
+    if type_has_param(&s.ty)
+        && let Some(rec_ty) = record_type_from_scalar(s)
+    {
+        s.ty = rec_ty;
+    }
+}
+
+fn collect_scalar_row_cols(s: &ScalarIr, target: RowId, out: &mut BTreeSet<String>) {
+    match &s.kind {
+        ScalarIrKind::Col { row, field } if *row == target => {
+            out.insert(field.clone());
+        }
+        ScalarIrKind::Unary { expr, .. }
+        | ScalarIrKind::IsUnknown(expr)
+        | ScalarIrKind::Cast { expr, .. }
+        | ScalarIrKind::InCapture { expr, .. }
+        | ScalarIrKind::InParam { expr, .. } => collect_scalar_row_cols(expr, target, out),
+        ScalarIrKind::Binary { left, right, .. } => {
+            collect_scalar_row_cols(left, target, out);
+            collect_scalar_row_cols(right, target, out);
+        }
+        ScalarIrKind::InList { expr, items } => {
+            collect_scalar_row_cols(expr, target, out);
+            for it in items {
+                collect_scalar_row_cols(it, target, out);
+            }
+        }
+        ScalarIrKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_scalar_row_cols(cond, target, out);
+            collect_scalar_row_cols(then_expr, target, out);
+            collect_scalar_row_cols(else_expr, target, out);
+        }
+        ScalarIrKind::HostCall { args, .. }
+        | ScalarIrKind::CallbackCall { args, .. }
+        | ScalarIrKind::WindowCall { args, .. } => {
+            for a in args {
+                collect_scalar_row_cols(a, target, out);
+            }
+        }
+        ScalarIrKind::Agg { arg: Some(a), .. } => collect_scalar_row_cols(a, target, out),
+        ScalarIrKind::RecordLit(fs) => {
+            for (_, e) in fs {
+                collect_scalar_row_cols(e, target, out);
+            }
+        }
+        ScalarIrKind::RecordUpdate { base, assigns, .. } => {
+            collect_scalar_row_cols(base, target, out);
+            for (_, e) in assigns {
+                collect_scalar_row_cols(e, target, out);
+            }
+        }
+        ScalarIrKind::Col { .. }
+        | ScalarIrKind::Row(_)
+        | ScalarIrKind::Literal(_)
+        | ScalarIrKind::Capture(_)
+        | ScalarIrKind::Param(_)
+        | ScalarIrKind::Agg { arg: None, .. } => {}
+    }
+}
+
+fn collect_escaped_locals_lvalue(lv: &LValueIr, out: &mut HashSet<LocalId>) {
+    match lv {
+        LValueIr::Local(id) => {
+            out.insert(*id);
+        }
+        LValueIr::Field { base, .. } => collect_escaped_locals_lvalue(base, out),
+        LValueIr::Deref(_) => {}
+    }
+}
+
+fn collect_escaped_locals_block(block: &BlockIr, out: &mut HashSet<LocalId>) {
+    for stmt in &block.stmts {
+        match stmt {
+            StmtIr::Let { value, .. } | StmtIr::Assign { value, .. } | StmtIr::Expr(value) => {
+                collect_escaped_locals_expr(value, out);
+            }
+            StmtIr::LetElse {
+                value, else_block, ..
+            } => {
+                collect_escaped_locals_expr(value, out);
+                collect_escaped_locals_block(else_block, out);
+            }
+            StmtIr::Return(Some(e)) => collect_escaped_locals_expr(e, out),
+            StmtIr::Return(None) | StmtIr::Break | StmtIr::Continue => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_escaped_locals_expr(tail, out);
+    }
+}
+
+fn collect_escaped_locals_expr(expr: &ExprIr, out: &mut HashSet<LocalId>) {
+    match &expr.kind {
+        ExprIrKind::AddrOfPlace(lv) => collect_escaped_locals_lvalue(lv, out),
+        // Nested lambdas capture by value and compute their own escaped set.
+        ExprIrKind::Lambda { .. }
+        | ExprIrKind::Literal(_)
+        | ExprIrKind::Local(_)
+        | ExprIrKind::Table(_)
+        | ExprIrKind::FnRef(_)
+        | ExprIrKind::Builtin(_)
+        | ExprIrKind::EnumTupleCtor { .. }
+        | ExprIrKind::QueryCallback(_) => {}
+        ExprIrKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInitIr::Unit => {}
+            EnumVariantInitIr::Tuple(es) => {
+                for e in es {
+                    collect_escaped_locals_expr(e, out);
+                }
+            }
+            EnumVariantInitIr::Struct(fs) => {
+                for (_, e) in fs {
+                    collect_escaped_locals_expr(e, out);
+                }
+            }
+        },
+        ExprIrKind::StructLit { fields, .. } | ExprIrKind::RecordLit(fields) => {
+            for (_, e) in fields {
+                collect_escaped_locals_expr(e, out);
+            }
+        }
+        ExprIrKind::ListLit(es)
+        | ExprIrKind::TupleLit(es)
+        | ExprIrKind::ExecQuery { args: es, .. }
+        | ExprIrKind::ExecModify { args: es, .. } => {
+            for e in es {
+                collect_escaped_locals_expr(e, out);
+            }
+        }
+        ExprIrKind::FieldAccess { base: e, .. }
+        | ExprIrKind::TupleAccess { base: e, .. }
+        | ExprIrKind::Unary { expr: e, .. }
+        | ExprIrKind::Cast { expr: e, .. }
+        | ExprIrKind::AddrOfValue(e)
+        | ExprIrKind::Deref(e)
+        | ExprIrKind::First(e)
+        | ExprIrKind::One(e)
+        | ExprIrKind::Lock { base: e, .. }
+        | ExprIrKind::Delete { base: e }
+        | ExprIrKind::AssertErr { expr: e } => collect_escaped_locals_expr(e, out),
+        ExprIrKind::Binary {
+            left: a, right: b, ..
+        }
+        | ExprIrKind::Call { callee: a, arg: b }
+        | ExprIrKind::Update { base: a, updater: b }
+        | ExprIrKind::Returning { base: a, proj: b } => {
+            collect_escaped_locals_expr(a, out);
+            collect_escaped_locals_expr(b, out);
+        }
+        ExprIrKind::Block(b) => collect_escaped_locals_block(b, out),
+        ExprIrKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            collect_escaped_locals_expr(cond, out);
+            collect_escaped_locals_block(then_block, out);
+            if let Some(el) = else_expr {
+                collect_escaped_locals_expr(el, out);
+            }
+        }
+        ExprIrKind::IfLet {
+            value,
+            then_block,
+            else_expr,
+            ..
+        } => {
+            collect_escaped_locals_expr(value, out);
+            collect_escaped_locals_block(then_block, out);
+            if let Some(el) = else_expr {
+                collect_escaped_locals_expr(el, out);
+            }
+        }
+        ExprIrKind::Match { scrutinee, arms } => {
+            collect_escaped_locals_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_escaped_locals_expr(g, out);
+                }
+                collect_escaped_locals_expr(&arm.body, out);
+            }
+        }
+        ExprIrKind::While { cond, body } => {
+            collect_escaped_locals_expr(cond, out);
+            collect_escaped_locals_block(body, out);
+        }
+        ExprIrKind::For { iter, body, .. } => {
+            collect_escaped_locals_expr(iter, out);
+            collect_escaped_locals_block(body, out);
+        }
+        ExprIrKind::RelOp { base, op } => {
+            collect_escaped_locals_expr(base, out);
+            match op {
+                RelOpIr::Filter { pred: e }
+                | RelOpIr::Map { proj: e }
+                | RelOpIr::Limit { count: e }
+                | RelOpIr::Offset { count: e }
+                | RelOpIr::SetOp { right: e, .. } => collect_escaped_locals_expr(e, out),
+                RelOpIr::Join {
+                    right, pred, proj, ..
+                } => {
+                    collect_escaped_locals_expr(right, out);
+                    if let Some(p) = pred {
+                        collect_escaped_locals_expr(p, out);
+                    }
+                    if let Some(p) = proj {
+                        collect_escaped_locals_expr(p, out);
+                    }
+                }
+                RelOpIr::GroupBy { .. }
+                | RelOpIr::Aggregate { .. }
+                | RelOpIr::Window { .. }
+                | RelOpIr::Sort { .. }
+                | RelOpIr::Distinct => {}
+            }
+        }
+        ExprIrKind::Insert { base, source } => {
+            collect_escaped_locals_expr(base, out);
+            match source {
+                InsertSourceIr::Values(_) => {}
+                InsertSourceIr::Rel(e) | InsertSourceIr::List { expr: e, .. } => {
+                    collect_escaped_locals_expr(e, out);
+                }
+            }
+        }
+        ExprIrKind::UpdateFrom {
+            base,
+            source,
+            pred,
+            updater,
+        } => {
+            collect_escaped_locals_expr(base, out);
+            collect_escaped_locals_expr(source, out);
+            collect_escaped_locals_expr(pred, out);
+            collect_escaped_locals_expr(updater, out);
+        }
+        ExprIrKind::OnConflict { base, updater, .. } => {
+            collect_escaped_locals_expr(base, out);
+            if let Some(u) = updater {
+                collect_escaped_locals_expr(u, out);
+            }
+        }
+        ExprIrKind::SeedTable { rows, .. } => {
+            for row in rows {
+                for (_, e) in row {
+                    collect_escaped_locals_expr(e, out);
+                }
+            }
+        }
+        ExprIrKind::Assert { args, message, .. } => {
+            for a in args {
+                collect_escaped_locals_expr(a, out);
+            }
+            if let Some(m) = message {
+                collect_escaped_locals_expr(m, out);
+            }
+        }
     }
 }
 

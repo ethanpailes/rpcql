@@ -405,7 +405,7 @@ fn encode_ref_expr(
     }
     match ty {
         InterfaceType::Maybe { inner } => {
-            let inner_code = encode_expr(inner, "__b.as_ref()", module_expr, tp_map)?;
+            let inner_code = encode_ref_expr(inner, "__b", true, module_expr, tp_map)?;
             Ok(format!(
                 "match {ref_expr} {{ Some(__b) => {inner_code}, None => rpcql_interp::Value::Unknown }}"
             ))

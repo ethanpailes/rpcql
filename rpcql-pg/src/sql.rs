@@ -247,22 +247,39 @@ pub fn lower_mod_with_catalog(
             if rows.is_empty() {
                 return Ok(None);
             }
-            let empty_rows = HashMap::new();
-            let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-            let mut tuples_sql = Vec::with_capacity(rows.len());
-            for row in rows {
-                let mut vals_sql = Vec::with_capacity(row.len());
-                for (col, val) in columns.iter().zip(row.iter()) {
-                    let v = emitter.emit_scalar(val, &empty_rows)?;
-                    vals_sql.push(wrap_assign(col, v));
+            let mut s = if columns.is_empty() {
+                if rows.len() == 1 {
+                    format!("INSERT INTO {table_sql} DEFAULT VALUES")
+                } else if let Some(first_col) = plan.row_type.fields.keys().next() {
+                    let defaults = vec!["(DEFAULT)"; rows.len()].join(", ");
+                    format!(
+                        "INSERT INTO {table_sql} ({}) VALUES {defaults}",
+                        quote_ident(first_col)
+                    )
+                } else {
+                    return Err(DialectError(format!(
+                        "cannot insert multiple empty rows into zero-column table `{}` in PostgreSQL",
+                        plan.table
+                    )));
                 }
-                tuples_sql.push(format!("({})", vals_sql.join(", ")));
-            }
-            let mut s = format!(
-                "INSERT INTO {table_sql} ({}) VALUES {}",
-                cols_sql.join(", "),
-                tuples_sql.join(", ")
-            );
+            } else {
+                let empty_rows = HashMap::new();
+                let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+                let mut tuples_sql = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut vals_sql = Vec::with_capacity(row.len());
+                    for (col, val) in columns.iter().zip(row.iter()) {
+                        let v = emitter.emit_scalar(val, &empty_rows)?;
+                        vals_sql.push(wrap_assign(col, v));
+                    }
+                    tuples_sql.push(format!("({})", vals_sql.join(", ")));
+                }
+                format!(
+                    "INSERT INTO {table_sql} ({}) VALUES {}",
+                    cols_sql.join(", "),
+                    tuples_sql.join(", ")
+                )
+            };
             if let Some(oc) = on_conflict {
                 s.push_str(&emit_on_conflict(oc, &mut emitter, &plan.table)?);
             }
@@ -273,6 +290,12 @@ pub fn lower_mod_with_catalog(
             source,
             on_conflict,
         } => {
+            if columns.is_empty() {
+                return Err(DialectError(format!(
+                    "cannot lower INSERT ... SELECT with zero columns into `{}` in PostgreSQL",
+                    plan.table
+                )));
+            }
             let sub = lower(source, param_shapes)?;
             emitter.bindings = sub.param_bindings;
             let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
@@ -283,11 +306,7 @@ pub fn lower_mod_with_catalog(
             let mut s = format!(
                 "INSERT INTO {table_sql} ({}) SELECT {} FROM ({}) AS _src",
                 cols_sql.join(", "),
-                if select_sql.is_empty() {
-                    "1".to_string()
-                } else {
-                    select_sql.join(", ")
-                },
+                select_sql.join(", "),
                 sub.sql
             );
             if let Some(oc) = on_conflict {
@@ -475,6 +494,23 @@ impl<'a> Emitter<'a> {
             .get(&id)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    fn is_ordered(&self, id: RelId) -> bool {
+        match &node(self.graph, id).kind {
+            RelNodeKind::Sort { keys, .. } => !keys.is_empty(),
+            RelNodeKind::Filter { input, .. }
+            | RelNodeKind::Map { input, .. }
+            | RelNodeKind::Limit { input, .. }
+            | RelNodeKind::Offset { input, .. }
+            | RelNodeKind::Distinct { input }
+            | RelNodeKind::Window { input, .. } => self.is_ordered(*input),
+            RelNodeKind::Scan { .. }
+            | RelNodeKind::Join { .. }
+            | RelNodeKind::GroupBy { .. }
+            | RelNodeKind::Aggregate { .. }
+            | RelNodeKind::SetOp { .. } => false,
+        }
     }
 
     fn emit_node_ref(
@@ -776,13 +812,58 @@ impl<'a> Emitter<'a> {
                 ))
             }
             RelNodeKind::Distinct { input } => {
-                let alias = self.fresh_alias();
+                let all_cols = record_columns(&n.row_type);
                 let sub = self.emit_node_ref(*input, None)?;
-                let select = select_cols_qualified(&alias, &cols);
-                Ok(format!(
-                    "SELECT DISTINCT {select} FROM ({sub}) AS {}",
-                    quote_ident(&alias)
-                ))
+                if all_cols.is_empty() {
+                    let alias = self.fresh_alias();
+                    return Ok(format!(
+                        "SELECT DISTINCT 1 AS \"__empty\" FROM ({sub}) AS {}",
+                        quote_ident(&alias)
+                    ));
+                }
+                if self.is_ordered(*input) {
+                    let inner_a = self.fresh_alias();
+                    let mid_a = self.fresh_alias();
+                    let outer_a = self.fresh_alias();
+                    let inner_aq = quote_ident(&inner_a);
+                    let mid_aq = quote_ident(&mid_a);
+                    let outer_aq = quote_ident(&outer_a);
+                    let mut ord_col = "__rpcql_ord".to_string();
+                    let mut suffix = 0u32;
+                    while all_cols.iter().any(|c| c == &ord_col) {
+                        suffix += 1;
+                        ord_col = format!("__rpcql_ord_{suffix}");
+                    }
+                    let ord_q = quote_ident(&ord_col);
+                    let inner_sel = select_cols_qualified(&inner_a, &all_cols);
+                    let mid_sel = select_cols_qualified(&mid_a, &all_cols);
+                    let mid_keys: Vec<String> = all_cols
+                        .iter()
+                        .map(|c| format!("{mid_aq}.{}", quote_ident(c)))
+                        .collect();
+                    let mid_keys_sql = mid_keys.join(", ");
+                    let outer_sel = select_cols_qualified(&outer_a, &cols);
+                    Ok(format!(
+                        "SELECT {outer_sel} FROM (SELECT DISTINCT ON ({mid_keys_sql}) {mid_sel}, {mid_aq}.{ord_q} AS {ord_q} FROM (SELECT {inner_sel}, ROW_NUMBER() OVER () AS {ord_q} FROM ({sub}) AS {inner_aq}) AS {mid_aq} ORDER BY {mid_keys_sql}, {mid_aq}.{ord_q} ASC) AS {outer_aq} ORDER BY {outer_aq}.{ord_q} ASC"
+                    ))
+                } else {
+                    let alias = self.fresh_alias();
+                    let select_all = select_cols_qualified(&alias, &all_cols);
+                    let distinct_sql = format!(
+                        "SELECT DISTINCT {select_all} FROM ({sub}) AS {}",
+                        quote_ident(&alias)
+                    );
+                    if cols == all_cols {
+                        Ok(distinct_sql)
+                    } else {
+                        let outer = self.fresh_alias();
+                        let select_out = select_cols_qualified(&outer, &cols);
+                        Ok(format!(
+                            "SELECT {select_out} FROM ({distinct_sql}) AS {}",
+                            quote_ident(&outer)
+                        ))
+                    }
+                }
             }
             RelNodeKind::SetOp { kind, left, right } => {
                 let la = self.fresh_alias();
@@ -845,7 +926,19 @@ impl<'a> Emitter<'a> {
         match &s.kind {
             ScalarIrKind::Literal(lit) => Ok(match lit {
                 Literal::Int(i) => i.to_string(),
-                Literal::Float(f) => format!("{f:?}"),
+                Literal::Float(f) => {
+                    if f.is_nan() {
+                        "'NaN'::float8".to_string()
+                    } else if f.is_infinite() {
+                        if f.is_sign_positive() {
+                            "'Infinity'::float8".to_string()
+                        } else {
+                            "'-Infinity'::float8".to_string()
+                        }
+                    } else {
+                        format!("{f:?}")
+                    }
+                }
                 Literal::String(st) => format!("'{}'", st.replace('\'', "''")),
                 Literal::Bool(true) => "TRUE".to_string(),
                 Literal::Bool(false) => "FALSE".to_string(),
@@ -890,7 +983,16 @@ impl<'a> Emitter<'a> {
                     BinOp::Sub => format!("({l} - {r})"),
                     BinOp::Mul => format!("({l} * {r})"),
                     BinOp::Div => format!("({l} / {r})"),
-                    BinOp::Mod => format!("({l} % {r})"),
+                    BinOp::Mod => {
+                        if matches!(s.ty.unwrap_maybe(), Type::Scalar(sc) if sc.as_str() == "float8")
+                        {
+                            format!(
+                                "CAST(MOD(CAST(CAST(({l}) AS DOUBLE PRECISION) AS NUMERIC), CAST(CAST(({r}) AS DOUBLE PRECISION) AS NUMERIC)) AS DOUBLE PRECISION)"
+                            )
+                        } else {
+                            format!("({l} % {r})")
+                        }
+                    }
                     BinOp::Eq => format!("({l} = {r})"),
                     BinOp::Ne => format!("({l} <> {r})"),
                     BinOp::Lt => format!("({l} < {r})"),
@@ -1003,10 +1105,28 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 };
-                if let Some(over) = &self.window_over {
-                    Ok(format!("{call} OVER ({over})"))
+                let expr = if let Some(over) = &self.window_over {
+                    format!("{call} OVER ({over})")
                 } else {
-                    Ok(call)
+                    call
+                };
+                // PostgreSQL returns `numeric` for `SUM(bigint)` and `AVG(bigint/int4/int2)`;
+                // cast back to the dialect-declared `rpcql` result type so integer parameters,
+                // float8 parameters, and integer division match compile-time typing.
+                let cast_ty = match kind {
+                    AggKind::Sum if s.ty.unwrap_maybe().is_int() => Some("BIGINT"),
+                    AggKind::Avg
+                        if matches!(s.ty.unwrap_maybe(), Type::Scalar(sc) if sc.as_str() == "float8")
+                            && arg.as_ref().is_some_and(|a| a.ty.unwrap_maybe().is_int()) =>
+                    {
+                        Some("DOUBLE PRECISION")
+                    }
+                    _ => None,
+                };
+                if let Some(pg_ty) = cast_ty {
+                    Ok(format!("CAST({expr} AS {pg_ty})"))
+                } else {
+                    Ok(expr)
                 }
             }
             ScalarIrKind::WindowCall { kind, args } => {

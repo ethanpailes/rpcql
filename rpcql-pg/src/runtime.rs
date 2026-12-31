@@ -5,6 +5,8 @@ use rpcql_interp::{EnumPayload, Value};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::net::IpAddr;
 
 /// Scalar value representation for PostgreSQL (shared across `rpcql-pg-ext` and client runtimes).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +67,20 @@ impl HostRuntime for PgRuntime {
                 .map(PgScalar::Int)
                 .ok_or_else(|| "integer overflow".to_string()),
             (UnOp::Neg, PgScalar::Float8(f)) => Ok(PgScalar::Float8(-f)),
+            (UnOp::Neg, PgScalar::Numeric(s)) => {
+                let d = parse_numeric_parts(s)?;
+                let int_s = if d.int_digits.is_empty() {
+                    "0"
+                } else {
+                    &d.int_digits
+                };
+                let sign = if !d.neg && !d.is_zero() { "-" } else { "" };
+                if d.frac_digits.is_empty() {
+                    Ok(PgScalar::Numeric(format!("{sign}{int_s}")))
+                } else {
+                    Ok(PgScalar::Numeric(format!("{sign}{int_s}.{}", d.frac_digits)))
+                }
+            }
             _ => Err(format!("unsupported unary op {op} on {val:?}")),
         }
     }
@@ -118,6 +134,9 @@ impl HostRuntime for PgRuntime {
                 };
                 Ok(PgScalar::Float8(r))
             }
+            (PgScalar::Numeric(a), PgScalar::Numeric(b)) => {
+                eval_numeric_binop(op, a, b).map(PgScalar::Numeric)
+            }
             _ => Err(format!(
                 "unsupported script-phase binop {op} on {left:?} and {right:?}"
             )),
@@ -138,6 +157,14 @@ impl HostRuntime for PgRuntime {
             (PgScalar::Time(a), PgScalar::Time(b)) => Ok(a.cmp(b)),
             (PgScalar::Timestamp(a), PgScalar::Timestamp(b)) => Ok(a.cmp(b)),
             (PgScalar::Timestamptz(a), PgScalar::Timestamptz(b)) => Ok(a.cmp(b)),
+            (PgScalar::Numeric(a), PgScalar::Numeric(b)) => {
+                Ok(cmp_decimal(&parse_numeric_parts(a)?, &parse_numeric_parts(b)?))
+            }
+            (PgScalar::Interval(a), PgScalar::Interval(b)) => {
+                Ok(parse_interval_micros(a)?.cmp(&parse_interval_micros(b)?))
+            }
+            (PgScalar::Jsonb(a), PgScalar::Jsonb(b)) => cmp_jsonb(a, b),
+            (PgScalar::Inet(a), PgScalar::Inet(b)) => cmp_inet(a, b),
             _ => Err(format!("cannot compare {left:?} and {right:?}")),
         }
     }
@@ -180,6 +207,36 @@ impl HostRuntime for PgRuntime {
             (PgScalar::Text(s), "inet") => Ok(PgScalar::Inet(s.clone())),
             (PgScalar::Json(s), "jsonb") => Ok(PgScalar::Jsonb(s.clone())),
             (PgScalar::Jsonb(s), "json") => Ok(PgScalar::Json(s.clone())),
+            (PgScalar::Date(s), "timestamp") => {
+                Ok(PgScalar::Timestamp(format!("{} 00:00:00", s.trim())))
+            }
+            (PgScalar::Date(s), "timestamptz") => {
+                Ok(PgScalar::Timestamptz(format!("{} 00:00:00+00", s.trim())))
+            }
+            (PgScalar::Timestamp(s), "date") | (PgScalar::Timestamptz(s), "date") => {
+                let (date, _) = split_timestamp_date_time(s)?;
+                Ok(PgScalar::Date(date.to_string()))
+            }
+            (PgScalar::Timestamp(s), "timestamptz") => {
+                Ok(PgScalar::Timestamptz(format!("{}+00", s.trim())))
+            }
+            (PgScalar::Timestamp(s), "time") => {
+                let (_, time) = split_timestamp_date_time(s)?;
+                Ok(PgScalar::Time(time.trim().to_string()))
+            }
+            (PgScalar::Timestamptz(s), "timestamp") => {
+                let (date, time) = split_timestamp_date_time(s)?;
+                Ok(PgScalar::Timestamp(format!(
+                    "{date} {}",
+                    strip_tz_suffix(time)
+                )))
+            }
+            (PgScalar::Timestamptz(s), "time") => {
+                let (_, time) = split_timestamp_date_time(s)?;
+                Ok(PgScalar::Time(strip_tz_suffix(time).to_string()))
+            }
+            (PgScalar::Time(s), "interval") => Ok(PgScalar::Interval(s.trim().to_string())),
+            (PgScalar::Interval(s), "time") => Ok(PgScalar::Time(s.trim().to_string())),
             (PgScalar::Int(i), "numeric") => Ok(PgScalar::Numeric(i.to_string())),
             (PgScalar::Float8(f), "numeric") => Ok(PgScalar::Numeric(f.to_string())),
             (PgScalar::Int(i), "float8") => Ok(PgScalar::Float8(*i as f64)),
@@ -188,20 +245,43 @@ impl HostRuntime for PgRuntime {
                 .parse::<f64>()
                 .map(PgScalar::Float8)
                 .map_err(|e| format!("cannot cast `{s}` to `float8`: {e}")),
-            (PgScalar::Bool(b), "int") => Ok(PgScalar::Int(i64::from(*b))),
-            (PgScalar::Float8(f), "int") => Ok(PgScalar::Int(*f as i64)),
-            (PgScalar::Numeric(s), "int") | (PgScalar::Text(s), "int") => s
+            (PgScalar::Float8(f), "int") => {
+                if !f.is_finite() {
+                    return Err(format!("cannot cast non-finite float8 `{f}` to `int`"));
+                }
+                let rounded = f.round_ties_even();
+                // `i64::MIN` (-2^63) is exact in f64; `i64::MAX` rounds up to 2^63, so require `< 2^63`.
+                if !(rounded >= -9_223_372_036_854_775_808.0
+                    && rounded < 9_223_372_036_854_775_808.0)
+                {
+                    return Err(format!("float8 `{f}` out of range for `int`"));
+                }
+                Ok(PgScalar::Int(rounded as i64))
+            }
+            (PgScalar::Numeric(s), "int") => {
+                decimal_to_i64(&parse_numeric_parts(s)?).map(PgScalar::Int)
+            }
+            (PgScalar::Text(s), "int") => s
                 .trim()
                 .parse::<i64>()
                 .map(PgScalar::Int)
                 .map_err(|e| format!("cannot cast `{s}` to `int`: {e}")),
-            (PgScalar::Int(i), "bool") => Ok(PgScalar::Bool(*i != 0)),
-            (PgScalar::Text(s), "bool") => match s.trim() {
-                "true" | "t" | "1" => Ok(PgScalar::Bool(true)),
-                "false" | "f" | "0" => Ok(PgScalar::Bool(false)),
+            (PgScalar::Text(s), "bool") => match s.trim().to_ascii_lowercase().as_str() {
+                "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => {
+                    Ok(PgScalar::Bool(true))
+                }
+                "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => {
+                    Ok(PgScalar::Bool(false))
+                }
                 _ => Err(format!("cannot cast `{s}` to `bool`")),
             },
-            (PgScalar::Text(s), "bytea") => Ok(PgScalar::Bytea(s.as_bytes().to_vec())),
+            (PgScalar::Text(s), "bytea") => {
+                if let Some(hex) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("\\X")) {
+                    decode_hex(hex).map(PgScalar::Bytea)
+                } else {
+                    Ok(PgScalar::Bytea(s.as_bytes().to_vec()))
+                }
+            }
             (PgScalar::Bool(b), "text") => Ok(PgScalar::Text(b.to_string())),
             (PgScalar::Int(i), "text") => Ok(PgScalar::Text(i.to_string())),
             (PgScalar::Float8(f), "text") => Ok(PgScalar::Text(f.to_string())),
@@ -219,9 +299,14 @@ impl HostRuntime for PgRuntime {
                 | PgScalar::Opaque { value: s, .. },
                 "text",
             ) => Ok(PgScalar::Text(s.clone())),
-            (PgScalar::Bytea(b), "text") => String::from_utf8(b.clone())
-                .map(PgScalar::Text)
-                .map_err(|e| format!("cannot cast bytea to `text`: {e}")),
+            (PgScalar::Bytea(b), "text") => {
+                let mut hex = String::with_capacity(2 + b.len() * 2);
+                hex.push_str("\\x");
+                for byte in b {
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                Ok(PgScalar::Text(hex))
+            }
             _ => Err(format!("cannot cast {val:?} to `{to}`")),
         }
     }
@@ -276,14 +361,21 @@ pub fn decode_value(
     jv: &serde_json::Value,
 ) -> Result<Value<PgScalar>, String> {
     if jv.is_null() {
-        if ty.is_maybe() {
-            return Ok(Value::Unknown);
-        }
-        return Err(format!("null provided for non-null type `{ty}`"));
+        return match ty {
+            Type::Maybe(_) => Ok(Value::Unknown),
+            Type::Unit => Ok(Value::Unit),
+            Type::Scalar(s) if s.as_str() == "json" => {
+                Ok(Value::Scalar(PgScalar::Json("null".to_string())))
+            }
+            Type::Scalar(s) if s.as_str() == "jsonb" => {
+                Ok(Value::Scalar(PgScalar::Jsonb("null".to_string())))
+            }
+            _ => Err(format!("null provided for non-null type `{ty}`")),
+        };
     }
     match ty {
         Type::Maybe(inner) => decode_value(module, inner, jv),
-        Type::Unit => Ok(Value::Unit),
+        Type::Unit => Err(format!("expected JSON null for `Unit`, got {jv}")),
         Type::Scalar(s) => Ok(Value::Scalar(decode_scalar(s.as_str(), jv)?)),
         Type::List(inner) => {
             let arr = jv
@@ -375,7 +467,11 @@ pub fn decode_value(
                 .find(|v| v.name == *vname)
                 .ok_or_else(|| format!("unknown variant `{vname}` on enum `{name}`"))?;
             let payload = match &var.kind {
-                EnumVariantKind::Unit => EnumPayload::Unit,
+                EnumVariantKind::Unit => {
+                    return Err(format!(
+                        "unit variant `{name}::{vname}` does not take a payload"
+                    ));
+                }
                 EnumVariantKind::Tuple(ts) if ts.len() == 1 => {
                     let t = ts[0].substitute(args);
                     EnumPayload::Tuple(vec![decode_value(module, &t, payload_jv)?])
@@ -448,11 +544,15 @@ fn decode_scalar(name: &str, jv: &serde_json::Value) -> Result<PgScalar, String>
             .as_str()
             .map(|s| PgScalar::Text(s.to_string()))
             .ok_or_else(|| format!("expected text, got {jv}")),
-        "numeric" => Ok(PgScalar::Numeric(
-            jv.as_str()
-                .map(String::from)
-                .unwrap_or_else(|| jv.to_string()),
-        )),
+        "numeric" => {
+            if let Some(s) = jv.as_str() {
+                Ok(PgScalar::Numeric(s.to_string()))
+            } else if jv.is_number() {
+                Ok(PgScalar::Numeric(jv.to_string()))
+            } else {
+                Err(format!("expected numeric string or number, got {jv}"))
+            }
+        }
         "uuid" => jv
             .as_str()
             .map(|s| PgScalar::Uuid(s.to_string()))
@@ -537,4 +637,492 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+fn split_timestamp_date_time(s: &str) -> Result<(&str, &str), String> {
+    let trimmed = s.trim();
+    trimmed
+        .split_once(' ')
+        .or_else(|| trimmed.split_once('T'))
+        .ok_or_else(|| format!("cannot split timestamp `{s}` into date and time"))
+}
+
+fn strip_tz_suffix(time: &str) -> &str {
+    let t = time.trim();
+    if let Some(rest) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
+        return rest.trim_end();
+    }
+    if let Some(idx) = t.rfind(['+', '-']) {
+        return t[..idx].trim_end();
+    }
+    t
+}
+
+struct DecimalParts {
+    neg: bool,
+    int_digits: String,
+    frac_digits: String,
+}
+
+impl DecimalParts {
+    fn is_zero(&self) -> bool {
+        self.int_digits.is_empty() && self.frac_digits.bytes().all(|b| b == b'0')
+    }
+
+    fn scale(&self) -> usize {
+        self.frac_digits.len()
+    }
+
+    fn to_u128_scaled(&self, target_scale: usize) -> Option<u128> {
+        let extra = target_scale.checked_sub(self.frac_digits.len())?;
+        let mut val: u128 = 0;
+        for b in self.int_digits.bytes().chain(self.frac_digits.bytes()) {
+            val = val.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+        }
+        for _ in 0..extra {
+            val = val.checked_mul(10)?;
+        }
+        Some(val)
+    }
+}
+
+fn parse_numeric_parts(raw: &str) -> Result<DecimalParts, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("invalid numeric `{raw}`"));
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (mantissa, exp): (&str, i32) = match rest.find(['e', 'E']) {
+        Some(idx) => {
+            let e = rest[idx + 1..]
+                .parse::<i32>()
+                .map_err(|_| format!("invalid numeric `{raw}`"))?;
+            if e.unsigned_abs() > 10_000 {
+                return Err(format!("numeric exponent out of range in `{raw}`"));
+            }
+            (&rest[..idx], e)
+        }
+        None => (rest, 0),
+    };
+    let (int_raw, frac_raw) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if (int_raw.is_empty() && frac_raw.is_empty())
+        || !int_raw.bytes().all(|b| b.is_ascii_digit())
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("invalid numeric `{raw}`"));
+    }
+    let combined = format!("{int_raw}{frac_raw}");
+    let dec_pos = int_raw.len() as i64 + i64::from(exp);
+    let (int_part, frac_part) = if dec_pos <= 0 {
+        let pad = "0".repeat((-dec_pos) as usize);
+        (String::new(), format!("{pad}{combined}"))
+    } else if (dec_pos as usize) >= combined.len() {
+        let pad = "0".repeat(dec_pos as usize - combined.len());
+        (format!("{combined}{pad}"), String::new())
+    } else {
+        let split = dec_pos as usize;
+        (combined[..split].to_string(), combined[split..].to_string())
+    };
+    let int_digits = int_part.trim_start_matches('0').to_string();
+    let mut parts = DecimalParts {
+        neg,
+        int_digits,
+        frac_digits: frac_part,
+    };
+    if parts.is_zero() {
+        parts.neg = false;
+    }
+    Ok(parts)
+}
+
+fn cmp_decimal(a: &DecimalParts, b: &DecimalParts) -> Ordering {
+    match (a.is_zero(), b.is_zero()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return if b.neg { Ordering::Greater } else { Ordering::Less },
+        (false, true) => return if a.neg { Ordering::Less } else { Ordering::Greater },
+        (false, false) => {}
+    }
+    if a.neg != b.neg {
+        return if a.neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let mag_ord = a
+        .int_digits
+        .len()
+        .cmp(&b.int_digits.len())
+        .then_with(|| a.int_digits.cmp(&b.int_digits))
+        .then_with(|| {
+            a.frac_digits
+                .trim_end_matches('0')
+                .cmp(b.frac_digits.trim_end_matches('0'))
+        });
+    if a.neg { mag_ord.reverse() } else { mag_ord }
+}
+
+fn decimal_to_i64(d: &DecimalParts) -> Result<i64, String> {
+    let mut mag: u64 = if d.int_digits.is_empty() {
+        0
+    } else {
+        d.int_digits
+            .parse::<u64>()
+            .map_err(|_| "bigint out of range".to_string())?
+    };
+    // Match PostgreSQL `numeric::bigint` (round half away from zero).
+    if d.frac_digits
+        .as_bytes()
+        .first()
+        .copied()
+        .is_some_and(|b| b >= b'5')
+    {
+        mag = mag
+            .checked_add(1)
+            .ok_or_else(|| "bigint out of range".to_string())?;
+    }
+    if d.neg && mag > 0 {
+        const MIN_MAG: u64 = (i64::MAX as u64) + 1;
+        if mag > MIN_MAG {
+            return Err("bigint out of range".to_string());
+        }
+        if mag == MIN_MAG {
+            Ok(i64::MIN)
+        } else {
+            Ok(-(mag as i64))
+        }
+    } else {
+        i64::try_from(mag).map_err(|_| "bigint out of range".to_string())
+    }
+}
+
+fn format_decimal(neg: bool, mag: u128, scale: usize) -> String {
+    let prefix = if neg && mag > 0 { "-" } else { "" };
+    let s = mag.to_string();
+    if scale == 0 {
+        return format!("{prefix}{s}");
+    }
+    if s.len() <= scale {
+        let zeros = "0".repeat(scale - s.len());
+        format!("{prefix}0.{zeros}{s}")
+    } else {
+        let split = s.len() - scale;
+        format!("{prefix}{}.{}", &s[..split], &s[split..])
+    }
+}
+
+fn eval_numeric_binop(op: BinOp, a_raw: &str, b_raw: &str) -> Result<String, String> {
+    let a = parse_numeric_parts(a_raw)?;
+    let b = parse_numeric_parts(b_raw)?;
+    let overflow = || "numeric overflow".to_string();
+    match op {
+        BinOp::Add | BinOp::Sub => {
+            let scale = a.scale().max(b.scale());
+            let am = a.to_u128_scaled(scale).ok_or_else(overflow)?;
+            let bm = b.to_u128_scaled(scale).ok_or_else(overflow)?;
+            let b_neg = if matches!(op, BinOp::Sub) && !b.is_zero() {
+                !b.neg
+            } else {
+                b.neg
+            };
+            let (neg, mag) = if a.neg == b_neg {
+                (a.neg, am.checked_add(bm).ok_or_else(overflow)?)
+            } else if am >= bm {
+                (a.neg, am - bm)
+            } else {
+                (b_neg, bm - am)
+            };
+            Ok(format_decimal(neg, mag, scale))
+        }
+        BinOp::Mul => {
+            let scale = a.scale() + b.scale();
+            let am = a.to_u128_scaled(a.scale()).ok_or_else(overflow)?;
+            let bm = b.to_u128_scaled(b.scale()).ok_or_else(overflow)?;
+            let mag = am.checked_mul(bm).ok_or_else(overflow)?;
+            Ok(format_decimal(a.neg ^ b.neg, mag, scale))
+        }
+        BinOp::Div => {
+            if b.is_zero() {
+                return Err("division by zero".to_string());
+            }
+            let scale = a.scale().max(b.scale());
+            let am = a.to_u128_scaled(scale).ok_or_else(overflow)?;
+            let bm = b.to_u128_scaled(scale).ok_or_else(overflow)?;
+            let mut scaled_am = am;
+            let mut extra = 0usize;
+            while extra < 16 {
+                if let Some(next) = scaled_am.checked_mul(10) {
+                    scaled_am = next;
+                    extra += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut q = scaled_am / bm;
+            let rem = scaled_am % bm;
+            if rem >= bm - rem {
+                q = q.checked_add(1).ok_or_else(overflow)?;
+            }
+            let formatted = format_decimal(a.neg ^ b.neg, q, extra);
+            if extra > 0 {
+                Ok(formatted
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string())
+            } else {
+                Ok(formatted)
+            }
+        }
+        BinOp::Mod => {
+            if b.is_zero() {
+                return Err("division by zero".to_string());
+            }
+            let scale = a.scale().max(b.scale());
+            let am = a.to_u128_scaled(scale).ok_or_else(overflow)?;
+            let bm = b.to_u128_scaled(scale).ok_or_else(overflow)?;
+            Ok(format_decimal(a.neg, am % bm, scale))
+        }
+        _ => Err(format!("unsupported numeric op {op}")),
+    }
+}
+
+fn parse_hms_micros(tok: &str, raw: &str) -> Result<i128, String> {
+    let (neg, rest) = if let Some(r) = tok.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = tok.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, tok)
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(format!("invalid interval `{raw}`"));
+    }
+    let hours: i128 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid interval `{raw}`"))?;
+    let mins: i128 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid interval `{raw}`"))?;
+    let sec_micros: i128 = if parts.len() == 3 {
+        let secs: f64 = parts[2]
+            .parse()
+            .map_err(|_| format!("invalid interval `{raw}`"))?;
+        if !secs.is_finite() {
+            return Err(format!("invalid interval `{raw}`"));
+        }
+        (secs * 1_000_000.0).round() as i128
+    } else {
+        0
+    };
+    let total = hours
+        .checked_mul(3_600_000_000)
+        .and_then(|v| v.checked_add(mins.checked_mul(60_000_000)?))
+        .and_then(|v| v.checked_add(sec_micros))
+        .ok_or_else(|| format!("interval overflow in `{raw}`"))?;
+    Ok(if neg { -total } else { total })
+}
+
+fn parse_interval_micros(raw: &str) -> Result<i128, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("invalid interval `{raw}`"));
+    }
+    let mut total_micros: i128 = 0;
+    let mut tokens = s.split_whitespace().peekable();
+    let mut ago = false;
+    let mut saw_any = false;
+    while let Some(tok) = tokens.next() {
+        if tok.eq_ignore_ascii_case("ago") && tokens.peek().is_none() && saw_any {
+            ago = true;
+            break;
+        }
+        if tok.contains(':') {
+            let m = parse_hms_micros(tok, raw)?;
+            total_micros = total_micros
+                .checked_add(m)
+                .ok_or_else(|| format!("interval overflow in `{raw}`"))?;
+            saw_any = true;
+            continue;
+        }
+        let val: f64 = tok
+            .parse()
+            .map_err(|_| format!("invalid interval `{raw}`"))?;
+        if !val.is_finite() {
+            return Err(format!("invalid interval `{raw}`"));
+        }
+        let unit = tokens
+            .next()
+            .ok_or_else(|| format!("invalid interval `{raw}`"))?;
+        let unit_lower = unit.trim_end_matches(',').to_ascii_lowercase();
+        // Match PostgreSQL `interval_cmp_value`: 1 month = 30 days, 1 day = 24 hours.
+        let factor: f64 = match unit_lower.as_str() {
+            "y" | "yr" | "yrs" | "year" | "years" => 12.0 * 30.0 * 86_400.0 * 1_000_000.0,
+            "mon" | "mons" | "month" | "months" => 30.0 * 86_400.0 * 1_000_000.0,
+            "w" | "wk" | "wks" | "week" | "weeks" => 7.0 * 86_400.0 * 1_000_000.0,
+            "d" | "day" | "days" => 86_400.0 * 1_000_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0 * 1_000_000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0 * 1_000_000.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000.0,
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1_000.0,
+            "us" | "usec" | "usecs" | "microsecond" | "microseconds" => 1.0,
+            _ => return Err(format!("invalid interval `{raw}`")),
+        };
+        let prod = val * factor;
+        if !prod.is_finite() || prod.abs() >= (i128::MAX as f64) {
+            return Err(format!("interval overflow in `{raw}`"));
+        }
+        total_micros = total_micros
+            .checked_add(prod.round() as i128)
+            .ok_or_else(|| format!("interval overflow in `{raw}`"))?;
+        saw_any = true;
+    }
+    if !saw_any {
+        return Err(format!("invalid interval `{raw}`"));
+    }
+    Ok(if ago { -total_micros } else { total_micros })
+}
+
+fn cmp_jsonb_val(a: &serde_json::Value, b: &serde_json::Value) -> Ordering {
+    use serde_json::Value as J;
+    fn rank(v: &J) -> u8 {
+        match v {
+            J::Null => 0,
+            J::String(_) => 1,
+            J::Number(_) => 2,
+            J::Bool(_) => 3,
+            J::Array(_) => 4,
+            J::Object(_) => 5,
+        }
+    }
+    let ra = rank(a);
+    let rb = rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (J::Null, J::Null) => Ordering::Equal,
+        (J::String(x), J::String(y)) => x.cmp(y),
+        (J::Number(x), J::Number(y)) => match (
+            parse_numeric_parts(&x.to_string()),
+            parse_numeric_parts(&y.to_string()),
+        ) {
+            (Ok(dx), Ok(dy)) => cmp_decimal(&dx, &dy),
+            _ => x
+                .as_f64()
+                .zip(y.as_f64())
+                .and_then(|(fx, fy)| fx.partial_cmp(&fy))
+                .unwrap_or(Ordering::Equal),
+        },
+        (J::Bool(x), J::Bool(y)) => x.cmp(y),
+        (J::Array(xs), J::Array(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                let ord = cmp_jsonb_val(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        (J::Object(xs), J::Object(ys)) => {
+            if xs.len() != ys.len() {
+                return xs.len().cmp(&ys.len());
+            }
+            let mut kx: Vec<&String> = xs.keys().collect();
+            let mut ky: Vec<&String> = ys.keys().collect();
+            kx.sort_by(|x, y| x.len().cmp(&y.len()).then_with(|| x.cmp(y)));
+            ky.sort_by(|x, y| x.len().cmp(&y.len()).then_with(|| x.cmp(y)));
+            for (a_k, b_k) in kx.into_iter().zip(ky) {
+                let kord = a_k.len().cmp(&b_k.len()).then_with(|| a_k.cmp(b_k));
+                if kord != Ordering::Equal {
+                    return kord;
+                }
+                let vord = cmp_jsonb_val(
+                    xs.get(a_k.as_str()).unwrap(),
+                    ys.get(b_k.as_str()).unwrap(),
+                );
+                if vord != Ordering::Equal {
+                    return vord;
+                }
+            }
+            Ordering::Equal
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn cmp_jsonb(a: &str, b: &str) -> Result<Ordering, String> {
+    let ja: serde_json::Value =
+        serde_json::from_str(a).map_err(|e| format!("invalid jsonb `{a}`: {e}"))?;
+    let jb: serde_json::Value =
+        serde_json::from_str(b).map_err(|e| format!("invalid jsonb `{b}`: {e}"))?;
+    Ok(cmp_jsonb_val(&ja, &jb))
+}
+
+fn parse_inet(raw: &str) -> Result<(u8, u128, u8), String> {
+    let s = raw.trim();
+    let (addr_str, prefix_opt) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    let addr: IpAddr = addr_str
+        .parse()
+        .map_err(|_| format!("invalid inet `{raw}`"))?;
+    match addr {
+        IpAddr::V4(v4) => {
+            let bits = match prefix_opt {
+                Some(p) => p
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&n| n <= 32)
+                    .ok_or_else(|| format!("invalid inet prefix in `{raw}`"))?,
+                None => 32,
+            };
+            Ok((0, u128::from(u32::from(v4)), bits))
+        }
+        IpAddr::V6(v6) => {
+            let bits = match prefix_opt {
+                Some(p) => p
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&n| n <= 128)
+                    .ok_or_else(|| format!("invalid inet prefix in `{raw}`"))?,
+                None => 128,
+            };
+            Ok((1, u128::from(v6), bits))
+        }
+    }
+}
+
+fn cmp_inet(a: &str, b: &str) -> Result<Ordering, String> {
+    let (fam_a, addr_a, len_a) = parse_inet(a)?;
+    let (fam_b, addr_b, len_b) = parse_inet(b)?;
+    if fam_a != fam_b {
+        return Ok(fam_a.cmp(&fam_b));
+    }
+    let width: u8 = if fam_a == 0 { 32 } else { 128 };
+    let min_len = len_a.min(len_b);
+    let net_a = if min_len == 0 {
+        0
+    } else {
+        addr_a >> (width - min_len)
+    };
+    let net_b = if min_len == 0 {
+        0
+    } else {
+        addr_b >> (width - min_len)
+    };
+    Ok(net_a
+        .cmp(&net_b)
+        .then_with(|| len_a.cmp(&len_b))
+        .then_with(|| addr_a.cmp(&addr_b)))
 }

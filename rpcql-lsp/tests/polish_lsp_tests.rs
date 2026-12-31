@@ -552,7 +552,6 @@ query find_labels() {
 }
 
 #[test]
-#[ignore = "BUG: classify_token omits `First` and `One` (only checks `Maybe` and `List`), so `First<R>` and `One<R>` receive no semantic token"]
 fn semantic_tokens_first_and_one_are_highlighted_as_types() {
     let proj = sqlite_project("sem_first_one", "");
     let src = "\
@@ -823,7 +822,6 @@ fn diagnostics_cross_file_overlay_and_error_isolation() {
 }
 
 #[test]
-#[ignore = "BUG: WorldState::close_doc does not reanalyze open siblings, leaving stale diagnostics from closed unsaved overlays"]
 fn diagnostics_closing_unsaved_broken_module_reanalyzes_siblings() {
     let proj = sqlite_project("diag_close_sibling", "");
     let lib_path = proj.write("rpcql/lib.rpcql", "fn helper(x: int) -> int { x }\n");
@@ -954,7 +952,6 @@ fn server_unknown_method_and_malformed_notification_handling() {
 }
 
 #[test]
-#[ignore = "BUG: unwrap_extract replies with RequestId(0) instead of the original request id on InvalidParams"]
 fn server_invalid_params_preserves_request_id() {
     let lsp = LspHarness::start();
     let req = Request::new(
@@ -972,7 +969,6 @@ fn server_invalid_params_preserves_request_id() {
 }
 
 #[test]
-#[ignore = "BUG: analyze_with_loader calls check_graph_and_analyze which skips check_all_suites, so type errors inside suite tests emit zero diagnostics"]
 fn diagnostics_type_error_inside_suite_test_is_reported() {
     let proj = sqlite_project("diag_suite_type_err", "");
     let src = "suite s {\n    test bad() {\n        let x: int = \"wrong\";\n    }\n}\n";
@@ -1105,7 +1101,6 @@ modify create_item(name: text) {
 }
 
 #[test]
-#[ignore = "BUG: checker records neither definition nor literal-site SymbolKind::StructField entries for enum struct-variant fields, so hover returns None on `reason: text` and only `State` on `State::Closed { reason: ... }`"]
 fn hover_enum_struct_variant_field_shows_field_doc() {
     let proj = sqlite_project("hover_ev_field", "");
     let src = "\
@@ -1152,7 +1147,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: format_symbol_hover_header looks up cross-file def_span in the current file's Span-keyed signatures map, returning the colliding local function's signature"]
 fn hover_cross_file_function_does_not_show_colliding_local_signature() {
     let proj = sqlite_project("hover_xfile_sig", "");
     // Place `bump` at byte offset 3..7 in `common.rpcql`, matching `evil` at byte offset 3..7 in `queries.rpcql`.
@@ -1192,8 +1186,6 @@ fn completion_dot_on_rel_mod_record_struct_and_materialized_unit() {
         "window",
         "first",
         "one",
-        "lock_for_update",
-        "lock_for_share",
         "update_from_join",
         "insert",
         "update",
@@ -1202,6 +1194,22 @@ fn completion_dot_on_rel_mod_record_struct_and_materialized_unit() {
         assert!(labels.iter().any(|l| l == expected), "missing `{expected}` in {labels:?}");
     }
     assert!(!labels.iter().any(|l| l == "on_conflict"));
+    assert!(!labels.iter().any(|l| l == "lock_for_update" || l == "lock_for_share"));
+
+    // Row-locking ops are offered on `rel` when supported by the dialect.
+    let pg_proj = TempProject::new("comp_dot_pg");
+    pg_proj.write(
+        "rpcql.toml",
+        "dialect = \"postgres\"\nschema = \"schema.sql\"\nentry = \"rpcql/queries.rpcql\"\n",
+    );
+    pg_proj.write("schema.sql", "CREATE TABLE users (id BIGINT PRIMARY KEY);\n");
+    let (pg_state, pg_uri) = open_single_doc(&pg_proj, "rpcql/rel_c.rpcql", rel_src);
+    let pg_labels = completion_labels(features::completion(
+        pg_state.get(&pg_uri).unwrap(),
+        pos_of(rel_src, "users.", 6),
+    ));
+    assert!(pg_labels.iter().any(|l| l == "lock_for_update"), "{pg_labels:?}");
+    assert!(pg_labels.iter().any(|l| l == "lock_for_share"), "{pg_labels:?}");
 
     // `mod` receiver.
     let mod_src = "import schema::users;\nmodify m() {\n    users.insert({ name: \"a\", age: 1 }).\n}\n";
@@ -1258,7 +1266,6 @@ query q(o: Opts) {
 }
 
 #[test]
-#[ignore = "BUG: dot completion does not match InfType::First(_) or InfType::One(_), returning no completions instead of lock_for_update/lock_for_share"]
 fn completion_dot_on_first_and_one_offers_row_lock_ops() {
     let proj = TempProject::new("comp_first_one");
     proj.write(
@@ -1287,7 +1294,6 @@ fn completion_dot_on_first_and_one_offers_row_lock_ops() {
 }
 
 #[test]
-#[ignore = "BUG: dot completion on InfType::Struct only inspects doc.analysis.program.items, so imported structs yield empty completions"]
 fn completion_dot_on_imported_struct() {
     let proj = sqlite_project("comp_imp_struct", "");
     proj.write("rpcql/common.rpcql", "struct Filter { min_id: int, label: text }\n");
@@ -1301,7 +1307,6 @@ fn completion_dot_on_imported_struct() {
 }
 
 #[test]
-#[ignore = "BUG: analyze_with_loader skips check_all_suites, so dot completion on a materialized struct inside a suite test never receives struct fields"]
 fn completion_dot_on_materialized_struct_in_suite_test_end_to_end() {
     let proj = sqlite_project(
         "comp_mat_suite",
@@ -1386,7 +1391,6 @@ fn f(before: int) {
 }
 
 #[test]
-#[ignore = "BUG: `::` completion on enums only inspects doc.analysis.program.items, so imported enums yield general completion instead of variants"]
 fn completion_double_colon_on_imported_enum() {
     let proj = sqlite_project("comp_imp_enum", "");
     proj.write("rpcql/common.rpcql", "enum Dir { North, South }\n");
@@ -1518,7 +1522,6 @@ fn goto_definition_postgres_schema_prefix_and_mariadb_backticks() {
 }
 
 #[test]
-#[ignore = "BUG: goto_definition resolves Column owner via imported_table_names(), which ignores direct schema::table references without `import`"]
 fn goto_definition_ddl_column_without_explicit_import() {
     let proj = sqlite_project(
         "goto_col_no_imp",
@@ -1539,7 +1542,6 @@ fn goto_definition_ddl_column_without_explicit_import() {
 }
 
 #[test]
-#[ignore = "BUG: checker leaves Column.owner = None and goto_definition returns None whenever more than one imported table shares the column name"]
 fn goto_definition_ddl_column_ambiguous_across_imported_tables() {
     let proj = sqlite_project(
         "goto_col_ambig",
@@ -1619,7 +1621,6 @@ fn run(f: UserFilter) -> UserId {
 }
 
 #[test]
-#[ignore = "BUG: goto_definition reads cross-file targets via fs::read_to_string instead of WorldState overlays, returning stale line numbers for edited files and None for unsaved files"]
 fn goto_definition_cross_file_uses_unsaved_overlay() {
     let proj = sqlite_project("goto_overlay", "");
     let common_path = proj.write("rpcql/common.rpcql", "fn bump(n: int) -> int { n + 1 }\n");
@@ -1850,7 +1851,6 @@ modify m() {
 }
 
 #[test]
-#[ignore = "BUG: signature_help mixes (), [], {} in one signed depth counter and lets `{` make depth negative, so a cursor at statement level inside `fn caller() { ... }` matches `caller(`"]
 fn signature_help_outside_call_inside_function_body_returns_none() {
     let proj = sqlite_project("sig_outside_fn", "");
     let src = "fn caller(x: int) -> int {\n    let _a = 123;\n    x\n}\n";
@@ -1862,7 +1862,6 @@ fn signature_help_outside_call_inside_function_body_returns_none() {
 }
 
 #[test]
-#[ignore = "BUG: extract_paren_params decrements depth on `>` inside callback arrows `->`, truncating parameter splitting and leaking `-> rel T` into the parameter label"]
 fn signature_help_callback_arrow_does_not_corrupt_parameter_list() {
     let proj = sqlite_project(
         "sig_arrow",
@@ -1888,7 +1887,6 @@ fn signature_help_callback_arrow_does_not_corrupt_parameter_list() {
 }
 
 #[test]
-#[ignore = "BUG: signature_help computes callee_start via rfind(...) + 1, panicking on multibyte UTF-8 immediately preceding a callee"]
 fn signature_help_multibyte_utf8_before_callee_does_not_panic() {
     let proj = sqlite_project("sig_utf8_panic", "");
     let src = "fn f() { €lower(\"a\") }\n";
@@ -1898,7 +1896,6 @@ fn signature_help_multibyte_utf8_before_callee_does_not_panic() {
 }
 
 #[test]
-#[ignore = "BUG: signature_help scans raw bytes backward without skipping string literals, counting commas inside strings as parameter separators"]
 fn signature_help_ignores_commas_and_parens_inside_strings() {
     let proj = sqlite_project("sig_strings", "");
     let src = "fn pair(a: text, b: text) {}\nfn f() { pair(\"a, b, c\", \"x\"); pair(\"(\", \"y\"); }\n";
@@ -1913,7 +1910,6 @@ fn signature_help_ignores_commas_and_parens_inside_strings() {
 }
 
 #[test]
-#[ignore = "BUG: signature_help only searches doc.analysis.semantics.definitions, returning None for cross-file functions"]
 fn signature_help_cross_file_function() {
     let proj = sqlite_project("sig_xfile", "");
     proj.write("rpcql/common.rpcql", "fn add(a: int, b: int) -> int { a + b }\n");
@@ -2028,7 +2024,6 @@ query q_one() { schema::users.map(\\u -> { id: u.id }).one() }
 }
 
 #[test]
-#[ignore = "BUG: collect_hints_expr skips RelOpCall::Window and RelOpCall::OnConflict, emitting no inlay hints for their callback parameters"]
 fn inlay_hints_window_and_on_conflict_callbacks() {
     let proj = sqlite_project(
         "hints_win_oc",
@@ -2056,7 +2051,6 @@ modify upsert(id: int, name: text) {
 }
 
 #[test]
-#[ignore = "BUG: collect_hints_expr does not recurse into StructLit, TupleLit, or ListLit, dropping inlay hints inside composite query returns"]
 fn inlay_hints_inside_tuple_and_struct_literals() {
     let proj = sqlite_project(
         "hints_comp",

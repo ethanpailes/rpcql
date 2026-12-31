@@ -1,7 +1,17 @@
 use crate::sql::quote_ident;
-use rpcql_core::{CompiledModule, DialectError, Type};
-use std::collections::HashSet;
+use rpcql_core::{CompiledModule, DialectError, Type, FORMAT_VERSION};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
+
+const RESERVED_RPCQL_NAMES: &[&str] = &[
+    "_exec",
+    "_exec_value",
+    "_exec_volatile",
+    "_exec_value_volatile",
+    "_exec_mod",
+    "_exec_mod_count",
+    "check_schema",
+];
 
 /// Emits a PostgreSQL SQL script that registers `module` in `rpcql.modules` (keyed by
 /// `(name, content_hash)`) and creates typed `CREATE OR REPLACE FUNCTION rpcql."<query>"(...)`
@@ -30,6 +40,18 @@ pub fn emit_sql_wrappers_with_schema(
     wrapper_schema: &str,
     module: &CompiledModule,
 ) -> Result<String, DialectError> {
+    if module.dialect != "postgres" {
+        return Err(DialectError(format!(
+            "cannot emit PostgreSQL SQL wrappers for module `{module_name}` with dialect `{}` (expected `postgres`)",
+            module.dialect
+        )));
+    }
+    if module.format_version != FORMAT_VERSION {
+        return Err(DialectError(format!(
+            "cannot emit PostgreSQL SQL wrappers for module `{module_name}` with format_version {} (expected {FORMAT_VERSION})",
+            module.format_version
+        )));
+    }
     let payload = serde_json::to_string(module)
         .map_err(|e| DialectError(format!("failed to serialize CompiledModule: {e}")))?;
     let content_hash = module
@@ -86,6 +108,12 @@ pub fn emit_sql_wrappers_with_schema(
             }
         }
         let sql_ident = q.name.replace("::", "__");
+        if wrapper_schema == "rpcql" && RESERVED_RPCQL_NAMES.contains(&sql_ident.as_str()) {
+            return Err(DialectError(format!(
+                "PostgreSQL wrapper function `{sql_ident}` (from `{}`) collides with reserved rpcql extension entrypoint in schema `rpcql`",
+                q.name
+            )));
+        }
         if !emitted_fn_names.insert(sql_ident.clone()) {
             return Err(DialectError(format!(
                 "PostgreSQL wrapper function name collision on `{sql_ident}` (from `{}`)",
@@ -112,50 +140,27 @@ pub fn emit_sql_wrappers_with_schema(
                 let Type::Record(r) = inner.as_ref() else {
                     unreachable!()
                 };
-                let ret_fields = &r.fields;
-                let ret_cols: Vec<String> = ret_fields
-                    .iter()
-                    .map(|(cname, cty)| format!("{} {}", quote_ident(cname), pg_sql_type(cty)))
-                    .collect();
-                let extract_cols: Vec<String> = ret_fields
-                    .iter()
-                    .map(|(cname, cty)| {
-                        let key_lit = format!("'{}'", cname.replace('\'', "''"));
-                        let base = cty.unwrap_maybe();
-                        if matches!(base, Type::Scalar(s) if s.as_str() == "jsonb") {
-                            format!("(_row->{key_lit}) AS {}", quote_ident(cname))
-                        } else {
-                            format!(
-                                "(_row->>{key_lit})::{} AS {}",
-                                pg_sql_type(cty),
-                                quote_ident(cname)
-                            )
-                        }
-                    })
-                    .collect();
-
+                let (ret_cols_sql, extract_sql) = format_record_return_cols(&r.fields);
                 let (volatility, exec_fn) = if q.uses_row_locking {
                     ("VOLATILE", "rpcql._exec_volatile")
                 } else {
                     ("STABLE", "rpcql._exec")
                 };
+                let body = format!(
+                    "    SELECT {extract_sql}\n    \
+                     FROM {exec_fn}({mod_lit}, {hash_lit}, {q_lit}, {args_array}) AS _row;\n"
+                );
+                let body_tag = choose_body_dollar_tag(&body);
                 let _ = writeln!(
                     out,
                     "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
-                     RETURNS TABLE ({})\n\
+                     RETURNS TABLE ({ret_cols_sql})\n\
                      LANGUAGE sql\n\
                      {volatility}\n\
-                     AS $$\n    \
-                         SELECT {}\n    \
-                         FROM {exec_fn}({mod_lit}, {hash_lit}, {q_lit}, {args_array}) AS _row;\n\
-                     $$;\n",
+                     AS {body_tag}\n\
+                     {body}\
+                     {body_tag};\n",
                     params_sql.join(", "),
-                    ret_cols.join(", "),
-                    if extract_cols.is_empty() {
-                        "1 AS \"__empty\"".to_string()
-                    } else {
-                        extract_cols.join(", ")
-                    }
                 );
             }
             _ => {
@@ -164,15 +169,19 @@ pub fn emit_sql_wrappers_with_schema(
                 } else {
                     ("STABLE", "rpcql._exec_value")
                 };
+                let body = format!(
+                    "    SELECT {exec_fn}({mod_lit}, {hash_lit}, {q_lit}, {args_array});\n"
+                );
+                let body_tag = choose_body_dollar_tag(&body);
                 let _ = writeln!(
                     out,
                     "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
                      RETURNS JSONB\n\
                      LANGUAGE sql\n\
                      {volatility}\n\
-                     AS $$\n    \
-                         SELECT {exec_fn}({mod_lit}, {hash_lit}, {q_lit}, {args_array});\n\
-                     $$;\n",
+                     AS {body_tag}\n\
+                     {body}\
+                     {body_tag};\n",
                     params_sql.join(", "),
                 );
             }
@@ -186,6 +195,12 @@ pub fn emit_sql_wrappers_with_schema(
             }
         }
         let sql_ident = m.name.replace("::", "__");
+        if wrapper_schema == "rpcql" && RESERVED_RPCQL_NAMES.contains(&sql_ident.as_str()) {
+            return Err(DialectError(format!(
+                "PostgreSQL wrapper function `{sql_ident}` (from `{}`) collides with reserved rpcql extension entrypoint in schema `rpcql`",
+                m.name
+            )));
+        }
         if !emitted_fn_names.insert(sql_ident.clone()) {
             return Err(DialectError(format!(
                 "PostgreSQL wrapper function name collision on `{sql_ident}` (from `{}`)",
@@ -208,15 +223,19 @@ pub fn emit_sql_wrappers_with_schema(
 
         match &m.return_type {
             Type::Mod(inner) if inner.is_int() => {
+                let body = format!(
+                    "    SELECT rpcql._exec_mod_count({mod_lit}, {hash_lit}, {m_lit}, {args_array});\n"
+                );
+                let body_tag = choose_body_dollar_tag(&body);
                 let _ = writeln!(
                     out,
                     "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
                      RETURNS BIGINT\n\
                      LANGUAGE sql\n\
                      VOLATILE\n\
-                     AS $$\n    \
-                         SELECT rpcql._exec_mod_count({mod_lit}, {hash_lit}, {m_lit}, {args_array});\n\
-                     $$;\n",
+                     AS {body_tag}\n\
+                     {body}\
+                     {body_tag};\n",
                     params_sql.join(", "),
                 );
             }
@@ -238,43 +257,22 @@ pub fn emit_sql_wrappers_with_schema(
                         )));
                     }
                 };
-                let ret_cols: Vec<String> = ret_fields
-                    .iter()
-                    .map(|(cname, cty)| format!("{} {}", quote_ident(cname), pg_sql_type(cty)))
-                    .collect();
-                let extract_cols: Vec<String> = ret_fields
-                    .iter()
-                    .map(|(cname, cty)| {
-                        let key_lit = format!("'{}'", cname.replace('\'', "''"));
-                        let base = cty.unwrap_maybe();
-                        if matches!(base, Type::Scalar(s) if s.as_str() == "jsonb") {
-                            format!("(_row->{key_lit}) AS {}", quote_ident(cname))
-                        } else {
-                            format!(
-                                "(_row->>{key_lit})::{} AS {}",
-                                pg_sql_type(cty),
-                                quote_ident(cname)
-                            )
-                        }
-                    })
-                    .collect();
+                let (ret_cols_sql, extract_sql) = format_record_return_cols(ret_fields);
+                let body = format!(
+                    "    SELECT {extract_sql}\n    \
+                     FROM rpcql._exec_mod({mod_lit}, {hash_lit}, {m_lit}, {args_array}) AS _row;\n"
+                );
+                let body_tag = choose_body_dollar_tag(&body);
                 let _ = writeln!(
                     out,
                     "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
-                     RETURNS TABLE ({})\n\
+                     RETURNS TABLE ({ret_cols_sql})\n\
                      LANGUAGE sql\n\
                      VOLATILE\n\
-                     AS $$\n    \
-                         SELECT {}\n    \
-                         FROM rpcql._exec_mod({mod_lit}, {hash_lit}, {m_lit}, {args_array}) AS _row;\n\
-                     $$;\n",
+                     AS {body_tag}\n\
+                     {body}\
+                     {body_tag};\n",
                     params_sql.join(", "),
-                    ret_cols.join(", "),
-                    if extract_cols.is_empty() {
-                        "1 AS \"__empty\"".to_string()
-                    } else {
-                        extract_cols.join(", ")
-                    }
                 );
             }
             _ => {
@@ -315,6 +313,62 @@ pub fn pg_sql_type(ty: &Type) -> String {
         // Structs, enums, tuples, and nested lists are passed as JSONB.
         _ => "JSONB".to_string(),
     }
+}
+
+fn format_record_return_cols(ret_fields: &BTreeMap<String, Type>) -> (String, String) {
+    if ret_fields.is_empty() {
+        return (
+            "\"__empty\" INTEGER".to_string(),
+            "1 AS \"__empty\"".to_string(),
+        );
+    }
+    let ret_cols: Vec<String> = ret_fields
+        .iter()
+        .map(|(cname, cty)| format!("{} {}", quote_ident(cname), pg_sql_type(cty)))
+        .collect();
+    let extract_cols: Vec<String> = ret_fields
+        .iter()
+        .map(|(cname, cty)| {
+            let key_lit = format!("'{}'", cname.replace('\'', "''"));
+            let is_maybe = cty.is_maybe();
+            let base = cty.unwrap_maybe();
+            match base {
+                Type::Scalar(s) if s.as_str() == "jsonb" => {
+                    if is_maybe {
+                        format!(
+                            "NULLIF(_row->{key_lit}, 'null'::jsonb) AS {}",
+                            quote_ident(cname)
+                        )
+                    } else {
+                        format!("(_row->{key_lit}) AS {}", quote_ident(cname))
+                    }
+                }
+                Type::Scalar(s) if s.as_str() == "json" => {
+                    if is_maybe {
+                        format!(
+                            "NULLIF(_row->{key_lit}, 'null'::jsonb)::JSON AS {}",
+                            quote_ident(cname)
+                        )
+                    } else {
+                        format!("(_row->{key_lit})::JSON AS {}", quote_ident(cname))
+                    }
+                }
+                _ => format!(
+                    "(_row->>{key_lit})::{} AS {}",
+                    pg_sql_type(cty),
+                    quote_ident(cname)
+                ),
+            }
+        })
+        .collect();
+    (ret_cols.join(", "), extract_cols.join(", "))
+}
+
+fn choose_body_dollar_tag(body: &str) -> String {
+    if !body.contains("$$") {
+        return "$$".to_string();
+    }
+    choose_dollar_tag(body)
 }
 
 fn choose_dollar_tag(payload: &str) -> String {

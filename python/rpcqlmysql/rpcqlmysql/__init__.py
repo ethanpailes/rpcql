@@ -148,20 +148,27 @@ def qmark_to_pyformat(sql: str) -> str:
             out.append(ch)
             if ch == "\\" and i + 1 < length:
                 i += 1
-                out.append(sql[i])
+                nxt = sql[i]
+                out.append(nxt)
+                if nxt == "%":
+                    out.append("%")
             elif ch == "'":
                 if i + 1 < length and sql[i + 1] == "'":
                     i += 1
                     out.append(sql[i])
                 else:
                     in_single = False
-            if ch == "%":
+            elif ch == "%":
                 out.append("%")
         elif in_backtick:
             out.append(ch)
             if ch == "`":
-                in_backtick = False
-            if ch == "%":
+                if i + 1 < length and sql[i + 1] == "`":
+                    i += 1
+                    out.append(sql[i])
+                else:
+                    in_backtick = False
+            elif ch == "%":
                 out.append("%")
         else:
             if ch == "'":

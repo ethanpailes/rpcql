@@ -232,6 +232,16 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a.strip_prefix(".").unwrap_or(a) == b.strip_prefix(".").unwrap_or(b),
+    }
+}
+
 fn collect_project_rpcql_files(
     dir: &std::path::Path,
     root: &std::path::Path,
@@ -251,7 +261,9 @@ fn collect_project_rpcql_files(
         }
         if path.is_dir() {
             collect_project_rpcql_files(&path, root, entry, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rpcql") && path != entry {
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rpcql")
+            && !same_file(&path, entry)
+        {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| format!("failed to strip prefix: {e}"))?;
@@ -295,18 +307,10 @@ fn run_test(args: TestArgs) -> Result<bool, String> {
     collect_project_rpcql_files(root_dir, root_dir, &args.source, &mut extras)?;
     let loader = rpcql_compiler::FsModuleLoader::new(root_dir);
 
-    let format_diags = |diags: Vec<rpcql_compiler::Diagnostic>| {
-        diags
-            .iter()
-            .map(|d| d.format(&source))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
     let catalog = load_catalog_from_ddl_files(&args.ddl, backend.dialect())?;
     let plan =
         rpcql_compiler::compile_for_tests(&source, extras, &loader, &catalog, backend.dialect())
-            .map_err(format_diags)?;
+            .map_err(|diags| format_diagnostics(&diags, &loader, &source))?;
     let summary = backend.run_tests(&plan, &ddl_sql, db_url.as_deref(), args.filter.as_deref())?;
     for outcome in &summary.outcomes {
         match &outcome.error {

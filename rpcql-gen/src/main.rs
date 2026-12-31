@@ -13,7 +13,7 @@ use clap::{Parser, ValueEnum};
 use config::Config;
 use interface::{InterfaceSchema, EXPECTED_FORMAT_VERSION};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -196,19 +196,23 @@ fn run(cli: Cli) -> Result<(), String> {
         LangArg::TypeScript => &typescript::TypeScriptBackend,
     };
     let driver = match &cli.driver {
-        Some(d) => d.as_str(),
+        Some(d) => {
+            backend.validate_driver(&interface.dialect, d)?;
+            d.as_str()
+        }
         None => backend.default_driver(&interface.dialect)?,
     };
     let _ = backend.name();
 
     let pg_schema = if cli.pg_versioned {
-        if interface.content_hash.len() < 12 {
+        let prefix: String = interface.content_hash.chars().take(12).collect();
+        if prefix.chars().count() < 12 {
             return Err(format!(
                 "interface.json content_hash `{}` is too short for `--pg-versioned`",
                 interface.content_hash
             ));
         }
-        format!("rpcql_{}", &interface.content_hash[..12])
+        format!("rpcql_{prefix}")
     } else {
         cli.pg_schema.clone().unwrap_or_else(|| "rpcql".to_string())
     };
@@ -275,12 +279,33 @@ fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
 fn detect_go_import_path(dest_dir: &Path) -> Option<String> {
-    let abs = if dest_dir.is_absolute() {
+    let raw_abs = if dest_dir.is_absolute() {
         dest_dir.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(dest_dir)
     };
+    let abs = normalize_path(&raw_abs);
     for ancestor in abs.ancestors() {
         let go_mod = ancestor.join("go.mod");
         if go_mod.is_file() {

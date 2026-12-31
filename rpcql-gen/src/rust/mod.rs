@@ -26,6 +26,24 @@ impl LanguageBackend for RustBackend {
         }
     }
 
+    fn validate_driver(&self, dialect: &str, driver: &str) -> Result<(), String> {
+        match (dialect, driver) {
+            ("sqlite", "rusqlite")
+            | ("postgres", "tokio-postgres" | "postgres" | "sqlx")
+            | ("mysql" | "mariadb", "rpcql-mysql") => Ok(()),
+            ("sqlite", _) => Err(format!(
+                "unsupported SQLite driver `{driver}` (expected `rusqlite`)"
+            )),
+            ("postgres", _) => Err(format!(
+                "unsupported PostgreSQL driver `{driver}` (expected `tokio-postgres`, `postgres`, or `sqlx`)"
+            )),
+            ("mysql" | "mariadb", _) => Err(format!(
+                "unsupported MySQL driver `{driver}` (expected `rpcql-mysql`)"
+            )),
+            (other, _) => self.default_driver(other).map(|_| ()),
+        }
+    }
+
     fn generate(&self, ctx: &GenContext<'_>) -> Result<String, String> {
         self.generate_inner(ctx, false)
     }
@@ -137,6 +155,9 @@ impl RustBackend {
             );
             for f in &st.fields {
                 emit_doc(&mut out, f.doc.as_deref(), "    ");
+                if is_rust_unrawable_keyword(&f.name) {
+                    let _ = writeln!(out, "    #[serde(rename = {:?})]", f.name);
+                }
                 let boxed = graph.needs_box(&st.module, &st.name, &f.ty);
                 let ty_str = format_rust_type(&f.ty, boxed, ctx)?;
                 let _ = writeln!(out, "    pub {}: {ty_str},", rust_ident(&f.name));
@@ -159,6 +180,9 @@ impl RustBackend {
             );
             for v in &en.variants {
                 emit_doc(&mut out, v.doc.as_deref(), "    ");
+                if is_rust_unrawable_keyword(&v.name) {
+                    let _ = writeln!(out, "    #[serde(rename = {:?})]", v.name);
+                }
                 let vname = rust_ident(&v.name);
                 match &v.kind {
                     InterfaceVariantKind::Unit => {
@@ -176,6 +200,9 @@ impl RustBackend {
                         let _ = writeln!(out, "    {vname} {{");
                         for f in fields {
                             emit_doc(&mut out, f.doc.as_deref(), "        ");
+                            if is_rust_unrawable_keyword(&f.name) {
+                                let _ = writeln!(out, "        #[serde(rename = {:?})]", f.name);
+                            }
                             let boxed = graph.needs_box(&en.module, &en.name, &f.ty);
                             let ty_str = format_rust_type(&f.ty, boxed, ctx)?;
                             let _ = writeln!(out, "        {}: {ty_str},", rust_ident(&f.name));
@@ -201,6 +228,9 @@ impl RustBackend {
             );
             let _ = writeln!(out, "pub struct {row_name} {{");
             for (cname, cty) in &q.returns.fields {
+                if is_rust_unrawable_keyword(cname) {
+                    let _ = writeln!(out, "    #[serde(rename = {:?})]", cname);
+                }
                 let ty_str = format_rust_type(cty, false, ctx)?;
                 let _ = writeln!(out, "    pub {}: {ty_str},", rust_ident(cname));
             }
@@ -218,6 +248,9 @@ impl RustBackend {
                 );
                 let _ = writeln!(out, "pub struct {row_name} {{");
                 for (cname, cty) in fields {
+                    if is_rust_unrawable_keyword(cname) {
+                        let _ = writeln!(out, "    #[serde(rename = {:?})]", cname);
+                    }
                     let ty_str = format_rust_type(cty, false, ctx)?;
                     let _ = writeln!(out, "    pub {}: {ty_str},", rust_ident(cname));
                 }
@@ -228,7 +261,13 @@ impl RustBackend {
         if ctx.has_entries() {
             let client_name = ctx
                 .client_name_override
-                .or(ctx.config.rust.client_name.as_deref())
+                .or_else(|| {
+                    if ctx.current_module.is_empty() {
+                        ctx.config.rust.client_name.as_deref()
+                    } else {
+                        None
+                    }
+                })
                 .map(String::from)
                 .unwrap_or_else(|| format!("{}Client", to_pascal_case(ctx.module_name)));
 
@@ -295,16 +334,23 @@ pub(super) fn format_rust_type(
                 .iter()
                 .map(|it| format_rust_type(it, false, ctx))
                 .collect::<Result<Vec<_>, _>>()?;
-            if parts.len() == 1 {
-                Ok(format!("({},)", parts[0]))
+            let base = if parts.len() == 1 {
+                format!("({},)", parts[0])
             } else {
-                Ok(format!("({})", parts.join(", ")))
+                format!("({})", parts.join(", "))
+            };
+            if box_inner {
+                Ok(format!("Box<{base}>"))
+            } else {
+                Ok(base)
             }
         }
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.rust_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.rust_sqlite_scalar(name)?.to_string()),
-            "mysql" | "mariadb" => Ok(ctx.config.rust_mysql_scalar(name).to_string()),
+            "mysql" | "mariadb" => {
+                Ok(ctx.config.rust_mysql_scalar(&ctx.interface.dialect, name).to_string())
+            }
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Struct { module, name, args }
@@ -356,11 +402,17 @@ pub(super) fn to_pascal_case(s: &str) -> String {
 }
 
 pub(super) fn rust_ident(name: &str) -> String {
-    if is_rust_keyword(name) {
+    if is_rust_unrawable_keyword(name) {
+        format!("{name}_")
+    } else if is_rust_keyword(name) {
         format!("r#{name}")
     } else {
         name.to_string()
     }
+}
+
+fn is_rust_unrawable_keyword(s: &str) -> bool {
+    matches!(s, "self" | "Self" | "crate" | "super")
 }
 
 fn is_rust_keyword(s: &str) -> bool {
@@ -464,12 +516,24 @@ impl TypeGraph {
         owner_name: &str,
         ty: &InterfaceType,
     ) -> bool {
-        match ty.unwrap_maybe() {
-            InterfaceType::Struct { module, name, .. }
-            | InterfaceType::Enum { module, name, .. } => {
+        match ty {
+            InterfaceType::Maybe { inner } => self.needs_box(owner_module, owner_name, inner),
+            InterfaceType::Tuple { items } => items
+                .iter()
+                .any(|it| self.needs_box(owner_module, owner_name, it)),
+            InterfaceType::Struct { module, name, args }
+            | InterfaceType::Enum { module, name, args } => {
                 self.can_reach(module, name, owner_module, owner_name)
+                    || args
+                        .iter()
+                        .any(|a| self.needs_box(owner_module, owner_name, a))
             }
-            _ => false,
+            InterfaceType::List { .. }
+            | InterfaceType::Scalar { .. }
+            | InterfaceType::Unit
+            | InterfaceType::TypeParam { .. }
+            | InterfaceType::Record { .. }
+            | InterfaceType::Rel { .. } => false,
         }
     }
 
@@ -514,8 +578,12 @@ fn collect_direct_refs(ty: &InterfaceType, out: &mut HashSet<TypeKey>) {
                 collect_direct_refs(it, out);
             }
         }
-        InterfaceType::Struct { module, name, .. } | InterfaceType::Enum { module, name, .. } => {
+        InterfaceType::Struct { module, name, args }
+        | InterfaceType::Enum { module, name, args } => {
             out.insert((module.clone(), name.clone()));
+            for a in args {
+                collect_direct_refs(a, out);
+            }
         }
         // `Vec<T>` breaks direct size recursion on the heap.
         InterfaceType::List { .. }

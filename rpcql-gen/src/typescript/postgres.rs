@@ -1,6 +1,6 @@
 use super::{
     emit_jsdoc, format_params_sig, format_ts_type, row_interface_name, to_camel_case,
-    ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
+    ts_method_name, ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -207,7 +207,7 @@ fn emit_value_method(
 
     out.push('\n');
     emit_jsdoc(out, doc, "  ");
-    let method = ts_prop_name(&to_camel_case(name));
+    let method = ts_method_name(name);
     let ret_ty = format_ts_type(return_type, ctx)?;
     let _ = writeln!(out, "  async {method}({sig}): Promise<{ret_ty}> {{");
     let _ = writeln!(out, "    const _rpcqlSql = {};", ts_string_literal(&sql));
@@ -285,7 +285,7 @@ fn emit_rows_method(
 
     out.push('\n');
     emit_jsdoc(out, doc, "  ");
-    let method = ts_prop_name(&to_camel_case(name));
+    let method = ts_method_name(name);
     let row_name = row_interface_name(name);
     let _ = writeln!(out, "  async {method}({sig}): Promise<{row_name}[]> {{");
     let _ = writeln!(out, "    const _rpcqlSql = {};", ts_string_literal(&sql));
@@ -332,7 +332,7 @@ fn emit_count_method(
 
     out.push('\n');
     emit_jsdoc(out, doc, "  ");
-    let method = ts_prop_name(&to_camel_case(name));
+    let method = ts_method_name(name);
     let _ = writeln!(out, "  async {method}({sig}): Promise<number> {{");
     let _ = writeln!(out, "    const _rpcqlSql = {};", ts_string_literal(&sql));
     let _ = writeln!(

@@ -181,8 +181,26 @@ pub fn lower_mod(
             values,
             on_conflict,
         } => {
-            let mut s = if columns.is_empty() {
-                format!("INSERT INTO {table_sql} DEFAULT VALUES")
+            if columns.is_empty() {
+                match on_conflict {
+                    None => format!("INSERT INTO {table_sql} DEFAULT VALUES"),
+                    Some(oc)
+                        if oc.target.is_empty()
+                            && matches!(oc.action, OnConflictAction::DoNothing) =>
+                    {
+                        format!("INSERT OR IGNORE INTO {table_sql} DEFAULT VALUES")
+                    }
+                    Some(oc) if oc.target.is_empty() => {
+                        return Err(DialectError(
+                            "SQLite requires at least one conflict target column for `on_conflict` update (e.g. `on_conflict(:id, \\(existing, excluded) -> ...)`)".to_string(),
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(DialectError(
+                            "SQLite does not support targeted `ON CONFLICT` clauses with `DEFAULT VALUES`; specify at least one column or use untargeted `on_conflict()`".to_string(),
+                        ));
+                    }
+                }
             } else {
                 let empty_rows = HashMap::new();
                 let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
@@ -190,16 +208,16 @@ pub fn lower_mod(
                 for val in values {
                     vals_sql.push(emitter.emit_scalar(val, &empty_rows)?);
                 }
-                format!(
+                let mut s = format!(
                     "INSERT INTO {table_sql} ({}) VALUES ({})",
                     cols_sql.join(", "),
                     vals_sql.join(", ")
-                )
-            };
-            if let Some(oc) = on_conflict {
-                s.push_str(&emit_on_conflict(oc, &mut emitter, &plan.table)?);
+                );
+                if let Some(oc) = on_conflict {
+                    s.push_str(&emit_on_conflict(oc, &mut emitter, &plan.table)?);
+                }
+                s
             }
-            s
         }
         ModPlanKind::InsertMany {
             columns,
@@ -735,12 +753,23 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Distinct { input } => {
                 let alias = format!("_s{}", id.0);
-                let sub = self.emit_node_ref(*input, None)?;
-                let select = select_cols_qualified(&alias, &cols);
-                Ok(format!(
-                    "SELECT DISTINCT {select} FROM ({sub}) AS {}",
+                let all_cols = record_columns(&n.row_type);
+                let sub = self.emit_node_ref(*input, Some(&all_cols))?;
+                let inner_select = select_cols_qualified(&alias, &all_cols);
+                let distinct_sql = format!(
+                    "SELECT DISTINCT {inner_select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
-                ))
+                );
+                if cols == all_cols {
+                    Ok(distinct_sql)
+                } else {
+                    let outer_alias = self.fresh_alias();
+                    let outer_select = select_cols_qualified(&outer_alias, &cols);
+                    Ok(format!(
+                        "SELECT {outer_select} FROM ({distinct_sql}) AS {}",
+                        quote_ident(&outer_alias)
+                    ))
+                }
             }
             RelNodeKind::SetOp { kind, left, right } => {
                 let all_cols = record_columns(&n.row_type);
@@ -796,14 +825,26 @@ impl<'a> Emitter<'a> {
         rows: &HashMap<RowId, String>,
     ) -> Result<String, DialectError> {
         match &s.kind {
-            ScalarIrKind::Literal(lit) => Ok(match lit {
-                Literal::Int(i) => i.to_string(),
-                Literal::Float(f) => format!("{f:?}"),
-                Literal::String(st) => format!("'{}'", st.replace('\'', "''")),
-                Literal::Bool(true) => "1".to_string(),
-                Literal::Bool(false) => "0".to_string(),
-                Literal::Unknown | Literal::Unit => "NULL".to_string(),
-            }),
+            ScalarIrKind::Literal(lit) => match lit {
+                Literal::Int(i) => Ok(i.to_string()),
+                Literal::Float(f) => {
+                    if f.is_nan() {
+                        Err(DialectError(
+                            "SQLite does not support NaN float literals".to_string(),
+                        ))
+                    } else if *f == f64::INFINITY {
+                        Ok("9e999".to_string())
+                    } else if *f == f64::NEG_INFINITY {
+                        Ok("(-9e999)".to_string())
+                    } else {
+                        Ok(format!("{f:?}"))
+                    }
+                }
+                Literal::String(st) => Ok(format!("'{}'", st.replace('\'', "''"))),
+                Literal::Bool(true) => Ok("1".to_string()),
+                Literal::Bool(false) => Ok("0".to_string()),
+                Literal::Unknown | Literal::Unit => Ok("NULL".to_string()),
+            },
             ScalarIrKind::Col { row, field } => {
                 let alias = rows.get(row).ok_or_else(|| {
                     DialectError(format!("unbound row {row:?} during SQL lowering"))
@@ -827,7 +868,15 @@ impl<'a> Emitter<'a> {
                     BinOp::Sub => format!("({l} - {r})"),
                     BinOp::Mul => format!("({l} * {r})"),
                     BinOp::Div => format!("({l} / {r})"),
-                    BinOp::Mod => format!("({l} % {r})"),
+                    BinOp::Mod => {
+                        if matches!(s.ty.unwrap_maybe(), Type::Scalar(st) if st.as_str() == "real")
+                            || matches!(left.ty.unwrap_maybe(), Type::Scalar(st) if st.as_str() == "real")
+                        {
+                            format!("(({l}) - CAST((({l}) / ({r})) AS INTEGER) * ({r}))")
+                        } else {
+                            format!("({l} % {r})")
+                        }
+                    }
                     BinOp::Eq => format!("({l} = {r})"),
                     BinOp::Ne => format!("({l} <> {r})"),
                     BinOp::Lt => format!("({l} < {r})"),
@@ -884,18 +933,31 @@ impl<'a> Emitter<'a> {
             }
             ScalarIrKind::Cast { expr, target } => {
                 let e = self.emit_scalar(expr, rows)?;
-                let sql_ty = match target.as_str() {
-                    "bool" | "int" => "INTEGER",
-                    "real" => "REAL",
-                    "text" => "TEXT",
-                    "blob" => "BLOB",
-                    other => {
-                        return Err(DialectError(format!(
-                            "cannot lower SQLite CAST to `{other}`"
-                        )));
+                match target.as_str() {
+                    "bool" => {
+                        let from = match expr.ty.unwrap_maybe() {
+                            Type::Scalar(st) => st.as_str(),
+                            _ => "",
+                        };
+                        match from {
+                            "text" => Ok(format!(
+                                "(CASE trim(({e}), ' ' || char(9, 10, 11, 12, 13)) WHEN 'true' THEN 1 WHEN '1' THEN 1 WHEN 'false' THEN 0 WHEN '0' THEN 0 ELSE NULL END)"
+                            )),
+                            "blob" => Ok(format!(
+                                "(CASE trim(CAST(({e}) AS TEXT), ' ' || char(9, 10, 11, 12, 13)) WHEN 'true' THEN 1 WHEN '1' THEN 1 WHEN 'false' THEN 0 WHEN '0' THEN 0 ELSE NULL END)"
+                            )),
+                            "real" => Ok(format!("(CAST(({e}) AS REAL) <> 0.0)")),
+                            _ => Ok(format!("(CAST(({e}) AS INTEGER) <> 0)")),
+                        }
                     }
-                };
-                Ok(format!("CAST(({e}) AS {sql_ty})"))
+                    "int" => Ok(format!("CAST(({e}) AS INTEGER)")),
+                    "real" => Ok(format!("CAST(({e}) AS REAL)")),
+                    "text" => Ok(format!("CAST(({e}) AS TEXT)")),
+                    "blob" => Ok(format!("CAST(({e}) AS BLOB)")),
+                    other => Err(DialectError(format!(
+                        "cannot lower SQLite CAST to `{other}`"
+                    ))),
+                }
             }
             ScalarIrKind::If {
                 cond,

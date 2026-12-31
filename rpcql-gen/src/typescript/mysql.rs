@@ -1,6 +1,6 @@
 use super::{
     emit_jsdoc, format_params_sig, format_ts_type, row_interface_name, to_camel_case,
-    ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
+    ts_method_name, ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -133,7 +133,7 @@ pub(super) fn emit_client(
         out.push('\n');
         emit_jsdoc(out, q.doc.as_deref(), "  ");
         let sig = format_params_sig(&q.params, ctx)?;
-        let method = ts_prop_name(&to_camel_case(&q.name));
+        let method = ts_method_name(&q.name);
         let row_name = row_interface_name(&q.name);
         let _ = writeln!(out, "  async {method}({sig}): Promise<{row_name}[]> {{");
         let args_expr = format_args_expr(&q.params, needs_json_helper);
@@ -159,7 +159,7 @@ pub(super) fn emit_client(
         out.push('\n');
         emit_jsdoc(out, m.doc.as_deref(), "  ");
         let sig = format_params_sig(&m.params, ctx)?;
-        let method = ts_prop_name(&to_camel_case(&m.name));
+        let method = ts_method_name(&m.name);
         let _ = writeln!(out, "  async {method}({sig}): Promise<number> {{");
         let args_expr = format_args_expr(&m.params, needs_json_helper);
         let _ = writeln!(
@@ -224,7 +224,7 @@ fn emit_value_method(
     out.push('\n');
     emit_jsdoc(out, doc, "  ");
     let sig = format_params_sig(params, ctx)?;
-    let method = ts_prop_name(&to_camel_case(name));
+    let method = ts_method_name(name);
     let ret_ty = format_ts_type(return_type, ctx)?;
     let _ = writeln!(out, "  async {method}({sig}): Promise<{ret_ty}> {{");
     let args_expr = format_args_expr(params, needs_json_helper);
@@ -300,7 +300,7 @@ fn decode_row_field(cname: &str, ty: &InterfaceType, ctx: &GenContext<'_>) -> St
     let InterfaceType::Scalar { name } = ty.unwrap_maybe() else {
         return access;
     };
-    let mapped = ctx.config.ts_mysql_scalar(name);
+    let mapped = ctx.config.ts_mysql_scalar(&ctx.interface.dialect, name);
     match (name.as_str(), mapped, nullable) {
         ("bool", "boolean", false) => format!("Boolean({access})"),
         ("bool", "boolean", true) => format!("{access} === null ? null : Boolean({access})"),

@@ -92,7 +92,12 @@ impl HostRuntime for MockRuntime {
                         }
                         a / b
                     }
-                    BinOp::Mod => a % b,
+                    BinOp::Mod => {
+                        if *b == 0.0 {
+                            return Err("division by zero".to_string());
+                        }
+                        a % b
+                    }
                     _ => return Err(format!("unsupported float op {op}")),
                 };
                 Ok(MockScalar::Float(res))
@@ -109,6 +114,10 @@ impl HostRuntime for MockRuntime {
             (MockScalar::Float(a), MockScalar::Float(b)) => a
                 .partial_cmp(b)
                 .ok_or_else(|| "cannot compare NaN".to_string()),
+            (
+                MockScalar::Opaque { ty: t1, value: v1 },
+                MockScalar::Opaque { ty: t2, value: v2 },
+            ) if t1 == t2 && t1 == "timestamp" => Ok(v1.cmp(v2)),
             _ => Err(format!("cannot compare {left:?} and {right:?}")),
         }
     }

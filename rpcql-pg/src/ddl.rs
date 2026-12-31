@@ -40,17 +40,31 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                 let mut tbl_schema = TableSchema::new(table_name.clone(), BTreeMap::new());
 
                 if let Some(like_name) = &ct.like {
-                    let src_name = normalize_object_name(like_name);
-                    if let Some(src) = catalog.get(&src_name) {
-                        tbl_schema.columns.extend(src.columns.clone());
-                        tbl_schema.defaults.extend(src.defaults.clone());
-                        tbl_schema.generated.extend(src.generated.clone());
-                        tbl_schema.custom_types.extend(src.custom_types.clone());
-                    }
+                    copy_like_table(&mut tbl_schema, like_name, &catalog)?;
                 }
 
                 for col in &ct.columns {
+                    // sqlparser 0.53 parses PG `CREATE TABLE copy (LIKE base)` as a column
+                    // named unquoted `LIKE` whose data type is the custom source table name.
+                    if col.name.quote_style.is_none()
+                        && col.name.value.eq_ignore_ascii_case("like")
+                        && col.collation.is_none()
+                        && col.options.is_empty()
+                    {
+                        if let sqlparser::ast::DataType::Custom(src_obj, mods) = &col.data_type {
+                            if mods.is_empty() {
+                                copy_like_table(&mut tbl_schema, src_obj, &catalog)?;
+                                continue;
+                            }
+                        }
+                    }
                     let parsed = parse_column_def(col, &custom_enums)?;
+                    if tbl_schema.columns.contains_key(&parsed.name) {
+                        return Err(DialectError(format!(
+                            "CREATE TABLE `{table_name}`: duplicate column `{}`",
+                            parsed.name
+                        )));
+                    }
                     tbl_schema.columns.insert(parsed.name.clone(), parsed.ty);
                     if parsed.has_default {
                         tbl_schema.defaults.insert(parsed.name.clone());
@@ -104,8 +118,14 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                         } => {
                             let parsed = parse_column_def(&column_def, &custom_enums)?;
                             let tbl = catalog.tables.get_mut(&table_name).unwrap();
-                            if if_not_exists && tbl.columns.contains_key(&parsed.name) {
-                                continue;
+                            if tbl.columns.contains_key(&parsed.name) {
+                                if if_not_exists {
+                                    continue;
+                                }
+                                return Err(DialectError(format!(
+                                    "ALTER TABLE `{table_name}` ADD COLUMN: column `{}` already exists",
+                                    parsed.name
+                                )));
                             }
                             tbl.columns.insert(parsed.name.clone(), parsed.ty);
                             if parsed.has_default {
@@ -141,11 +161,20 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                             let old_c = normalize_ident(&old_column_name);
                             let new_c = normalize_ident(&new_column_name);
                             let tbl = catalog.tables.get_mut(&table_name).unwrap();
-                            let ty = tbl.columns.remove(&old_c).ok_or_else(|| {
-                                DialectError(format!(
+                            if !tbl.columns.contains_key(&old_c) {
+                                return Err(DialectError(format!(
                                     "ALTER TABLE `{table_name}` RENAME COLUMN: unknown column `{old_c}`"
-                                ))
-                            })?;
+                                )));
+                            }
+                            if old_c == new_c {
+                                continue;
+                            }
+                            if tbl.columns.contains_key(&new_c) {
+                                return Err(DialectError(format!(
+                                    "ALTER TABLE `{table_name}` RENAME COLUMN: column `{new_c}` already exists"
+                                )));
+                            }
+                            let ty = tbl.columns.remove(&old_c).unwrap();
                             tbl.columns.insert(new_c.clone(), ty);
                             if tbl.defaults.remove(&old_c) {
                                 tbl.defaults.insert(new_c.clone());
@@ -161,6 +190,14 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                             table_name: new_name,
                         } => {
                             let new_t = normalize_object_name(&new_name);
+                            if new_t == table_name {
+                                continue;
+                            }
+                            if catalog.tables.contains_key(&new_t) {
+                                return Err(DialectError(format!(
+                                    "ALTER TABLE `{table_name}` RENAME TO: table `{new_t}` already exists"
+                                )));
+                            }
                             if let Some(mut tbl) = catalog.tables.remove(&table_name) {
                                 tbl.name = new_t.clone();
                                 catalog.tables.insert(new_t.clone(), tbl);
@@ -194,6 +231,13 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                                     } else {
                                         base
                                     };
+                                    if let Some(ct_name) =
+                                        custom_enum_name(&data_type, &custom_enums)
+                                    {
+                                        tbl.custom_types.insert(cname, ct_name);
+                                    } else {
+                                        tbl.custom_types.remove(&cname);
+                                    }
                                 }
                                 sqlparser::ast::AlterColumnOperation::SetDefault { .. } => {
                                     tbl.defaults.insert(cname);
@@ -240,6 +284,15 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                     }
                 }
             }
+            sqlparser::ast::Statement::Drop {
+                object_type: sqlparser::ast::ObjectType::Type,
+                names,
+                ..
+            } => {
+                for name in names {
+                    custom_enums.remove(&normalize_object_name(&name));
+                }
+            }
             // Ignore non-schema-defining statements commonly found in migration scripts.
             sqlparser::ast::Statement::CreateIndex(_)
             | sqlparser::ast::Statement::Comment { .. }
@@ -269,19 +322,53 @@ struct ParsedColumn {
     custom_type: Option<String>,
 }
 
+fn copy_like_table(
+    target: &mut TableSchema,
+    like_name: &sqlparser::ast::ObjectName,
+    catalog: &Catalog,
+) -> Result<(), DialectError> {
+    let src_name = normalize_object_name(like_name);
+    let src = catalog.get(&src_name).ok_or_else(|| {
+        DialectError(format!(
+            "CREATE TABLE `{}` LIKE references unknown table `{src_name}`",
+            target.name
+        ))
+    })?;
+    for (col, ty) in &src.columns {
+        if target.columns.contains_key(col) {
+            return Err(DialectError(format!(
+                "CREATE TABLE `{}`: duplicate column `{col}`",
+                target.name
+            )));
+        }
+        target.columns.insert(col.clone(), ty.clone());
+    }
+    target.defaults.extend(src.defaults.clone());
+    target.generated.extend(src.generated.clone());
+    target.custom_types.extend(src.custom_types.clone());
+    Ok(())
+}
+
+fn custom_enum_name(
+    dt: &sqlparser::ast::DataType,
+    custom_enums: &HashSet<String>,
+) -> Option<String> {
+    match dt {
+        sqlparser::ast::DataType::Custom(obj_name, _) => {
+            let n = normalize_object_name(obj_name);
+            custom_enums.contains(&n).then_some(n)
+        }
+        _ => None,
+    }
+}
+
 fn parse_column_def(
     col: &sqlparser::ast::ColumnDef,
     custom_enums: &HashSet<String>,
 ) -> Result<ParsedColumn, DialectError> {
     let name = normalize_ident(&col.name);
     let (base, is_serial) = map_pg_data_type(&col.data_type, custom_enums);
-    let custom_type = match &col.data_type {
-        sqlparser::ast::DataType::Custom(obj_name, _) => {
-            let n = normalize_object_name(obj_name);
-            custom_enums.contains(&n).then_some(n)
-        }
-        _ => None,
-    };
+    let custom_type = custom_enum_name(&col.data_type, custom_enums);
     let mut non_null = is_serial;
     let mut has_default = is_serial;
     let mut is_generated = false;
@@ -394,16 +481,39 @@ fn map_pg_data_type(dt: &sqlparser::ast::DataType, custom_enums: &HashSet<String
         sqlparser::ast::DataType::Interval => (Type::scalar("interval"), false),
         sqlparser::ast::DataType::JSON => (Type::scalar("json"), false),
         sqlparser::ast::DataType::JSONB => (Type::scalar("jsonb"), false),
+        sqlparser::ast::DataType::Array(elem_def) => {
+            let inner = match elem_def {
+                sqlparser::ast::ArrayElemTypeDef::SquareBracket(t, _)
+                | sqlparser::ast::ArrayElemTypeDef::AngleBracket(t)
+                | sqlparser::ast::ArrayElemTypeDef::Parenthesis(t) => Some(t.as_ref()),
+                sqlparser::ast::ArrayElemTypeDef::None => None,
+            };
+            if let Some(mut inner_dt) = inner {
+                while let sqlparser::ast::DataType::Array(
+                    sqlparser::ast::ArrayElemTypeDef::SquareBracket(next, _),
+                ) = inner_dt
+                {
+                    inner_dt = next.as_ref();
+                }
+                let (base, _) = map_pg_data_type(inner_dt, custom_enums);
+                match base {
+                    Type::Scalar(s) => (Type::scalar(format!("{}[]", s.as_str())), false),
+                    other => (other, false),
+                }
+            } else {
+                (Type::scalar("array"), false)
+            }
+        }
         sqlparser::ast::DataType::Custom(name, _) => {
             let n = normalize_object_name(name);
+            if custom_enums.contains(&n) {
+                return (Type::scalar("text"), false);
+            }
             match n.as_str() {
                 "serial" | "serial4" | "bigserial" | "serial8" | "smallserial" | "serial2" => {
                     (Type::int(), true)
                 }
-                other => (
-                    crate::schema::map_pg_type_name(other, custom_enums.contains(other)),
-                    false,
-                ),
+                other => (crate::schema::map_pg_type_name(other, false), false),
             }
         }
         other => (Type::scalar(other.to_string().to_ascii_lowercase()), false),

@@ -412,7 +412,6 @@ fn init_matrix_all_six_langs_by_all_four_dialects() {
 }
 
 #[test]
-#[ignore = "BUG: `rpcql init --backend <path>` panics in clap because Cli.backend (global, PathBuf) and InitArgs.backend (String) collide"]
 fn init_with_backend_flag_after_subcommand() {
     let root = TempDir::new("init_backend_after");
     let custom = root.path().join("custom_backend");
@@ -455,7 +454,6 @@ fn init_preserves_existing_queries_rpcql_without_config() {
 }
 
 #[test]
-#[ignore = "BUG: `rpcql --backend <path> init` panics in clap because Cli.backend (global, PathBuf) and InitArgs.backend (String) collide"]
 fn init_global_backend_flag_before_subcommand() {
     let dir = TempDir::new("init_global_backend");
     let out = run_rpcql(
@@ -968,7 +966,6 @@ fn gen_failure_output_formatting_stdout_only_and_empty() {
 }
 
 #[test]
-#[ignore = "BUG: `rpcql gen` writes earlier staged files (a_first.rs) before failing on a later handwritten collision (b_second.rs), leaving partial output"]
 fn gen_atomicity_on_handwritten_collision_mid_sync() {
     let dir = TempDir::new("gen_atomic_coll");
     write_file(&dir.path().join("rpcql.toml"), "dialect = \"sqlite\"\n");

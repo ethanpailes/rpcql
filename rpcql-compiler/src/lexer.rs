@@ -228,6 +228,7 @@ impl<'a> Lexer<'a> {
                 self.bump();
             }
             let exp_start = self.pos;
+            let starts_with_digit = self.peek().is_some_and(|c| c.is_ascii_digit());
             while let Some(c) = self.peek() {
                 if c.is_ascii_digit() || c == '_' {
                     self.bump();
@@ -235,7 +236,7 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
-            if self.pos == exp_start {
+            if self.pos == exp_start || !starts_with_digit {
                 self.errors.push(Diagnostic::error(
                     Span::new(start, self.pos),
                     "expected digits in float exponent",
@@ -250,7 +251,14 @@ impl<'a> Lexer<'a> {
             .collect();
         if is_float {
             match clean.parse::<f64>() {
-                Ok(v) => Some(TokenKind::FloatLit(v)),
+                Ok(v) if v.is_finite() => Some(TokenKind::FloatLit(v)),
+                Ok(_) => {
+                    self.errors.push(Diagnostic::error(
+                        Span::new(start, self.pos),
+                        "float literal overflows `f64`",
+                    ));
+                    None
+                }
                 Err(e) => {
                     self.errors.push(Diagnostic::error(
                         Span::new(start, self.pos),
@@ -281,8 +289,12 @@ impl<'a> Lexer<'a> {
             match c {
                 '"' => return Some(TokenKind::StringLit(out)),
                 '\n' => {
+                    let mut end = self.pos.saturating_sub(1);
+                    if end > start && self.source.as_bytes()[end - 1] == b'\r' {
+                        end -= 1;
+                    }
                     self.errors.push(Diagnostic::error(
-                        Span::new(start, self.pos),
+                        Span::new(start, end),
                         "unterminated string literal",
                     ));
                     return None;
@@ -325,7 +337,14 @@ impl<'a> Lexer<'a> {
                                 ));
                                 return None;
                             }
-                            match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                            let parsed = if !hex.is_empty()
+                                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                            } else {
+                                None
+                            };
+                            match parsed {
                                 Some(uc) => out.push(uc),
                                 None => {
                                     self.errors.push(Diagnostic::error(

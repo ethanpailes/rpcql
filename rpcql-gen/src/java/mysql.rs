@@ -396,7 +396,7 @@ fn decode_row_col(col: usize, ty: &InterfaceType, ctx: &GenContext<'_>) -> Strin
     let InterfaceType::Scalar { name } = ty.unwrap_maybe() else {
         return format!("_rpcqlRs.getObject({col})");
     };
-    let mapped = ctx.config.java_mysql_scalar(name);
+    let mapped = ctx.config.java_mysql_scalar(&ctx.interface.dialect, name);
     match (mapped, nullable) {
         ("boolean", false) => format!("_rpcqlRs.getBoolean({col})"),
         ("boolean", true) => {

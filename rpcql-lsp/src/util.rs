@@ -120,6 +120,11 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
         "Full outer join with `rhs`.",
     ),
     (
+        "cross_join",
+        "cross_join(rhs: rel S, [proj: \\(l, r) -> T]) -> rel T",
+        "Cartesian product with `rhs`. `proj` may be omitted when field names are disjoint.",
+    ),
+    (
         "filter_join",
         "filter_join(rhs: rel S, pred: \\(l, r) -> bool) -> rel R",
         "Keep rows of the left relation that match at least one row in `rhs` (semi-join / `EXISTS`). Never duplicates rows or emits columns from `rhs`. Allowed before `.update(...)` and `.delete()`.",
@@ -208,6 +213,8 @@ pub const BUILTINS: &[(&str, &str, &str)] = &[
     ("is_unknown", "is_unknown(value: Maybe<T>) -> bool", "Returns `true` when `value` is `unknown`."),
     ("is_empty", "is_empty(list: List<T>) -> bool", "Returns `true` when `list` has length 0."),
     ("len", "len(list: List<T>) -> int", "Returns the number of elements in `list`."),
+    ("append", "append(list: List<T>, elem: T) -> List<T>", "Returns a new list with `elem` appended to `list`."),
+    ("concat", "concat(left: List<T>, right: List<T>) -> List<T>", "Returns a new list formed by concatenating `left` and `right`."),
     ("count", "count([expr]) -> int", "Aggregate count of rows (or non-`unknown` values)."),
     ("sum", "sum(expr: T) -> Maybe<T>", "Aggregate sum of numeric values."),
     ("avg", "avg(expr: T) -> Maybe<U>", "Aggregate average of numeric values."),

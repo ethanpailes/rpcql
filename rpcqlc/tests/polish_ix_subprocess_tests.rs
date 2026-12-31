@@ -2031,7 +2031,6 @@ fn registry_rpcql_toml_custom_dialect_relative_path_override_and_shadowing() {
 // Known bugs found during interaction testing (verified failing under --ignored)
 
 #[test]
-#[ignore = "BUG: SubprocessDialect::load_schema_ddl deserializes Catalog without validating format_version == FORMAT_VERSION (0), accepting 999 unlike load_catalog_from_json"]
 fn bug_subprocess_load_ddl_rejects_mismatched_catalog_format_version() {
     let dir = TempDir::new("bug_cat_ver");
     let drv = write_fixture_driver(
@@ -2076,7 +2075,6 @@ fn bug_subprocess_can_cast_parity_with_postgres_restricted_casts() {
 }
 
 #[test]
-#[ignore = "BUG: SubprocessDialect::can_cast(bogus, bogus) returns true because default Dialect::can_cast checks from == to before is_scalar, unlike PgDialect/MysqlDialect"]
 fn bug_subprocess_can_cast_rejects_unknown_identical_scalar() {
     let dir = TempDir::new("bug_unk_cast");
     let drv = write_fixture_driver(
@@ -2096,7 +2094,6 @@ fn bug_subprocess_can_cast_rejects_unknown_identical_scalar() {
 }
 
 #[test]
-#[ignore = "BUG: ChildPipe::drop writes shutdown and immediately calls child.kill() (SIGKILL) without waiting for the shutdown {} response documented in BACKEND_PROTOCOL.md"]
 fn bug_subprocess_drop_allows_graceful_shutdown_before_kill() {
     let dir = TempDir::new("bug_shutdown");
     let marker = dir.path().join("shutdown_done");

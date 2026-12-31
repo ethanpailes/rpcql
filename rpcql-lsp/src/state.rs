@@ -4,8 +4,8 @@ use rpcql::config::{discover_config_from, load_project_file};
 use rpcql_compiler::semantics::Symbol;
 use rpcql_compiler::{AnalysisOutput, FsModuleLoader, ModuleLoader};
 use rpcql_core::{
-    Backend, Catalog, Dialect, LineIndex, MockDialect, SubprocessBackend,
-    load_catalog_from_ddl_files,
+    Backend, Catalog, Dialect, LineIndex, MockDialect, StructId, SubprocessBackend,
+    load_catalog_from_ddl_files, load_catalog_from_json_file,
 };
 use rpcql_mysql::{MariadbDialect, MysqlDialect};
 use rpcql_pg::PgDialect;
@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 #[derive(Clone)]
@@ -79,7 +79,7 @@ impl DialectKind {
 
 struct OverlayModuleLoader {
     fs: Option<FsModuleLoader>,
-    open_by_path: HashMap<PathBuf, String>,
+    open_by_path: Arc<HashMap<PathBuf, String>>,
 }
 
 impl ModuleLoader for OverlayModuleLoader {
@@ -130,11 +130,84 @@ pub struct Document {
     pub module_root: Option<PathBuf>,
     pub module_path: Vec<String>,
     pub project_error: Option<String>,
+    pub overlays: Arc<HashMap<PathBuf, String>>,
+    external_cache: Mutex<HashMap<Vec<String>, Option<Arc<AnalysisOutput>>>>,
 }
 
 impl Document {
     pub fn is_defining_module(&self, sym: &Symbol) -> bool {
         self.module_path.as_slice() == sym.module.as_deref().unwrap_or(&[])
+    }
+
+    pub fn read_module_source(&self, mod_path: &[String]) -> Option<(PathBuf, String)> {
+        let root = self.module_root.as_deref()?;
+        if mod_path.is_empty() {
+            return None;
+        }
+        let target_path = FsModuleLoader::new(root).resolve_path(mod_path)?;
+        let text = self
+            .overlays
+            .get(&target_path)
+            .cloned()
+            .or_else(|| fs::read_to_string(&target_path).ok())?;
+        Some((target_path, text))
+    }
+
+    pub fn analyze_external_module(&self, mod_path: &[String]) -> Option<Arc<AnalysisOutput>> {
+        if mod_path.is_empty() || mod_path == self.module_path.as_slice() {
+            return None;
+        }
+        if let Ok(cache) = self.external_cache.lock()
+            && let Some(cached) = cache.get(mod_path)
+        {
+            return cached.clone();
+        }
+        let computed = self.read_module_source(mod_path).map(|(_, text)| {
+            let loader = OverlayModuleLoader {
+                fs: self.module_root.as_deref().map(FsModuleLoader::new),
+                open_by_path: Arc::clone(&self.overlays),
+            };
+            Arc::new(self.dialect.analyze_with_loader(
+                mod_path.to_vec(),
+                &text,
+                &loader,
+                &self.catalog,
+            ))
+        });
+        if let Ok(mut cache) = self.external_cache.lock() {
+            cache.insert(mod_path.to_vec(), computed.clone());
+        }
+        computed
+    }
+
+    /// Resolves the defining module path for a `StructId` when a local struct shares a name
+    /// with an imported struct, matching the checker's topological `StructId` assignment order.
+    pub fn resolve_struct_module_by_id(&self, target: StructId) -> Option<Vec<String>> {
+        let root = self.module_root.as_deref()?;
+        let loader = OverlayModuleLoader {
+            fs: Some(FsModuleLoader::new(root)),
+            open_by_path: Arc::clone(&self.overlays),
+        };
+        let graph = rpcql_compiler::loader::load_graph_for(
+            self.module_path.clone(),
+            &self.text,
+            &loader,
+        );
+        let mut next_id = 0u32;
+        for mod_path in &graph.topo_order {
+            let Some(loaded) = graph.modules.get(mod_path) else {
+                continue;
+            };
+            for item in &loaded.program.items {
+                if matches!(item, rpcql_compiler::ast::Item::Struct(_)) {
+                    if next_id == target.0 {
+                        return Some(mod_path.clone());
+                    }
+                    next_id += 1;
+                }
+            }
+        }
+        None
     }
 }
 
@@ -212,8 +285,7 @@ impl WorldState {
                 out.push(DocRef::Open(open_doc));
                 continue;
             }
-            let module_path =
-                compute_module_path(Some(&path), anchor.entry_path.as_deref(), Some(root));
+            let module_path = compute_module_path(Some(&path), Some(root));
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
             };
@@ -247,6 +319,8 @@ impl WorldState {
                 module_root: anchor.module_root.clone(),
                 module_path,
                 project_error: None,
+                overlays: Arc::clone(&loader.open_by_path),
+                external_cache: Mutex::new(HashMap::new()),
             })));
         }
         if !saw_anchor {
@@ -271,7 +345,7 @@ impl WorldState {
         }
         OverlayModuleLoader {
             fs: module_root.map(FsModuleLoader::new),
-            open_by_path,
+            open_by_path: Arc::new(open_by_path),
         }
     }
 
@@ -334,41 +408,67 @@ impl WorldState {
     }
 
     pub fn close_doc(&mut self, uri: &Uri) -> Vec<(Uri, Vec<Diagnostic>)> {
-        self.documents.remove(uri);
-        vec![(uri.clone(), Vec::new())]
+        let root = self.documents.remove(uri).and_then(|d| d.module_root);
+        let mut out = vec![(uri.clone(), Vec::new())];
+        out.extend(self.reanalyze_siblings(uri, root.as_deref()));
+        out
     }
 
-    /// Re-analyzes open documents affected by external edits to `rpcql.toml` or `schema.sql`.
+    /// Re-analyzes open documents affected by external edits to `rpcql.toml`, schema files,
+    /// or closed `.rpcql` modules on disk.
     pub fn on_watched_files_changed(&mut self, uris: &[Uri]) -> Vec<(Uri, Vec<Diagnostic>)> {
-        let mut invalidated_any = false;
+        let mut invalidated_project = false;
+        let mut changed_rpcql: Vec<PathBuf> = Vec::new();
         for uri in uris {
             let Some(path) = uri_to_path(uri) else {
                 continue;
             };
-            let is_config_or_schema = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == rpcql::config::CONFIG_FILE_NAME || n.ends_with(".sql"));
+            let file_name = path.file_name().and_then(|n| n.to_str());
+            let ext = path.extension().and_then(|e| e.to_str());
+            let is_config_or_schema = file_name == Some(rpcql::config::CONFIG_FILE_NAME)
+                || ext.is_some_and(|e| e.eq_ignore_ascii_case("sql"))
+                || self
+                    .projects
+                    .values()
+                    .any(|p| p.schema_path.as_deref() == Some(path.as_path()));
             if is_config_or_schema {
-                invalidated_any = true;
+                invalidated_project = true;
+            } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("rpcql"))
+                && !self
+                    .documents
+                    .keys()
+                    .any(|u| uri_to_path(u).as_deref() == Some(path.as_path()))
+            {
+                changed_rpcql.push(path);
             }
         }
-        if !invalidated_any {
+        if !invalidated_project && changed_rpcql.is_empty() {
             return Vec::new();
         }
-        // Refresh cached projects lazily via mtime check (and also clear mtime if watcher fired).
-        for entry in self.projects.values_mut() {
-            entry.config_mtime = None;
-            entry.schema_mtime = None;
+        if invalidated_project {
+            // Refresh cached projects lazily via mtime check (and also clear mtime if watcher fired).
+            for entry in self.projects.values_mut() {
+                entry.config_mtime = None;
+                entry.schema_mtime = None;
+            }
         }
         let open: Vec<(Uri, i32, String)> = self
             .documents
             .values()
+            .filter(|d| {
+                invalidated_project
+                    || d.module_root
+                        .as_deref()
+                        .is_some_and(|r| changed_rpcql.iter().any(|p| p.starts_with(r)))
+            })
             .map(|d| (d.uri.clone(), d.version, d.text.clone()))
             .collect();
         let mut out = Vec::with_capacity(open.len());
         for (uri, version, text) in open {
-            out.extend(self.update_doc(&uri, version, text));
+            let doc = self.build_document(uri.clone(), version, text);
+            let diags = diagnostics_for(&doc);
+            self.documents.insert(uri.clone(), doc);
+            out.push((uri, diags));
         }
         out
     }
@@ -391,11 +491,7 @@ impl WorldState {
                     .and_then(Path::parent)
                     .map(Path::to_path_buf)
             });
-        let module_path = compute_module_path(
-            file_path.as_deref(),
-            entry_path.as_deref(),
-            module_root.as_deref(),
-        );
+        let module_path = compute_module_path(file_path.as_deref(), module_root.as_deref());
         let loader = self.build_overlay_loader(
             module_root.as_deref(),
             file_path.as_deref().map(|fp| (fp, text.as_str())),
@@ -417,6 +513,8 @@ impl WorldState {
             module_root,
             module_path,
             project_error,
+            overlays: Arc::clone(&loader.open_by_path),
+            external_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -467,17 +565,10 @@ impl WorldState {
     }
 }
 
-fn compute_module_path(
-    file_path: Option<&Path>,
-    entry_path: Option<&Path>,
-    module_root: Option<&Path>,
-) -> Vec<String> {
+fn compute_module_path(file_path: Option<&Path>, module_root: Option<&Path>) -> Vec<String> {
     let (Some(fp), Some(root)) = (file_path, module_root) else {
         return Vec::new();
     };
-    if entry_path.is_some_and(|ep| ep == fp) {
-        return Vec::new();
-    }
     let Ok(rel) = fp.strip_prefix(root) else {
         return Vec::new();
     };
@@ -511,7 +602,15 @@ fn load_project_entry(config_path: &Path, prev: Option<&ProjectEntry>) -> Projec
             let entry_path = Some(loaded.resolve(&loaded.config.entry));
             let schema_path = loaded.resolve(&loaded.config.schema);
             let schema_mtime = file_mtime(&schema_path);
-            let schema_text = fs::read_to_string(&schema_path).ok();
+            let is_json_schema = schema_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            let schema_text = if is_json_schema {
+                None
+            } else {
+                fs::read_to_string(&schema_path).ok()
+            };
             let backend_bin = loaded.resolve_backend();
             let dialect = match DialectKind::resolve(
                 &loaded.config.dialect,
@@ -533,8 +632,12 @@ fn load_project_entry(config_path: &Path, prev: Option<&ProjectEntry>) -> Projec
                     };
                 }
             };
-            match load_catalog_from_ddl_files(std::slice::from_ref(&schema_path), dialect.as_dialect())
-            {
+            let catalog_res = if is_json_schema {
+                load_catalog_from_json_file(&schema_path)
+            } else {
+                load_catalog_from_ddl_files(std::slice::from_ref(&schema_path), dialect.as_dialect())
+            };
+            match catalog_res {
                 Ok(catalog) => ProjectEntry {
                     config_path: config_path.to_path_buf(),
                     config_mtime,

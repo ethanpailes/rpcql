@@ -427,6 +427,12 @@ impl TypeCtx {
                     )
                 })
             }
+            (InfType::Tuple(as_), InfType::Tuple(es)) if as_.len() == es.len() => {
+                for (a_elem, e_elem) in as_.iter().zip(es.iter()) {
+                    self.coerce(a_elem, e_elem)?;
+                }
+                Ok(())
+            }
             (InfType::List(al), InfType::List(el)) => {
                 let al_r = self.resolve(al);
                 let el_r = self.resolve(el);

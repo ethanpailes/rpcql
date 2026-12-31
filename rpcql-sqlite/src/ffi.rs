@@ -666,12 +666,21 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    let mut seen_pad = false;
     for chunk in clean.chunks_exact(4) {
+        if seen_pad {
+            return Err("invalid base64 padding".to_string());
+        }
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'=' {
+                if i < 2 {
+                    return Err("invalid base64 padding".to_string());
+                }
                 pad += 1;
+            } else if pad > 0 {
+                return Err("invalid base64 padding".to_string());
             } else {
                 vals[i] = match b {
                     b'A'..=b'Z' => b - b'A',
@@ -682,6 +691,9 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
                     _ => return Err(format!("invalid base64 character `{}`", b as char)),
                 };
             }
+        }
+        if pad > 0 {
+            seen_pad = true;
         }
         let triple = ((vals[0] as u32) << 18)
             | ((vals[1] as u32) << 12)

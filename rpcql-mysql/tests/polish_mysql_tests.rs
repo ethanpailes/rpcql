@@ -186,7 +186,6 @@ CREATE TABLE all_types (
 }
 
 #[test]
-#[ignore = "BUG: ddl.rs omits DataType::UnsignedInteger/UnsignedInt2/UnsignedInt4/UnsignedInt8; maps INTEGER UNSIGNED to custom scalar `integer unsigned` instead of `int`"]
 fn ddl_maps_integer_unsigned_and_int248_unsigned_to_int() {
     let ddl = r#"
 CREATE TABLE u (
@@ -204,7 +203,6 @@ CREATE TABLE u (
 }
 
 #[test]
-#[ignore = "BUG: ddl.rs maps TINYINT(1) UNSIGNED to `int` while schema.rs maps (tinyint, tinyint(1) unsigned) to `bool`, failing verify_mysql_schema"]
 fn ddl_tinyint_1_unsigned_matches_live_schema_introspection() {
     let ddl = "CREATE TABLE flags (id BIGINT PRIMARY KEY, enabled TINYINT(1) UNSIGNED NOT NULL);";
     let expected = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -217,7 +215,6 @@ fn ddl_tinyint_1_unsigned_matches_live_schema_introspection() {
 }
 
 #[test]
-#[ignore = "BUG: ddl.rs falls through to map_mysql_type_name without stripping `(...)` or matching NVARCHAR/NCHAR; YEAR(4), FIXED(10, 2), NVARCHAR(10), NCHAR(5) become unknown scalars"]
 fn ddl_parameterized_mysql_type_aliases_map_to_builtin_scalars() {
     let mut results = Vec::new();
     for (col_sql, expected) in [
@@ -351,7 +348,6 @@ CREATE TABLE copy_of_base LIKE base;
 }
 
 #[test]
-#[ignore = "BUG: CREATE TABLE ... LIKE unknown_table silently creates an empty table instead of returning an error"]
 fn ddl_create_table_like_unknown_table_errors() {
     let res = MysqlDialect.load_schema_ddl("CREATE TABLE ghost LIKE nonexistent;");
     assert!(res.is_err(), "expected error for LIKE unknown table, got {res:?}");
@@ -420,7 +416,6 @@ DROP TABLE tmp1, tmp2;
 }
 
 #[test]
-#[ignore = "BUG: ddl.rs ignores AlterTableOperation::ModifyColumn in `_ => {}`; column type/nullability/default stay unchanged"]
 fn ddl_alter_table_modify_column_updates_type_nullability_and_default() {
     let ddl = r#"
 CREATE TABLE t (
@@ -476,7 +471,6 @@ COMMIT;
 }
 
 #[test]
-#[ignore = "BUG: ddl.rs matches Statement::SetVariable but omits Statement::SetNames, rejecting `SET NAMES utf8mb4` as unsupported"]
 fn ddl_ignores_set_names_statement() {
     let ddl = "SET NAMES utf8mb4; CREATE TABLE t (id INT PRIMARY KEY);";
     let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -670,7 +664,6 @@ fn eval_cast_supported_conversions_and_invalid_inputs() {
 }
 
 #[test]
-#[ignore = "BUG: can_cast allows bool <-> float8/numeric, but MysqlRuntime::eval_cast returns Err(\"cannot cast ...\")"]
 fn eval_cast_handles_bool_float_numeric_pairs_allowed_by_can_cast() {
     let rt = MysqlRuntime;
     assert!(MysqlDialect.can_cast(&st("bool"), &st("float8")));
@@ -696,7 +689,6 @@ fn eval_cast_handles_bool_float_numeric_pairs_allowed_by_can_cast() {
 }
 
 #[test]
-#[ignore = "BUG: can_cast allows 13+ json/blob/temporal cast pairs (e.g. int->json, json->int, int->blob, datetime->date), but MysqlRuntime::eval_cast rejects all of them"]
 fn eval_cast_covers_all_remaining_can_cast_pairs_for_valid_inputs() {
     let rt = MysqlRuntime;
     let pairs = [
@@ -725,7 +717,6 @@ fn eval_cast_covers_all_remaining_can_cast_pairs_for_valid_inputs() {
 }
 
 #[test]
-#[ignore = "BUG: eval_cast(Numeric(\"12.34\"), int) calls parse::<i64>() and fails instead of dropping the fraction like SQL CAST"]
 fn eval_cast_numeric_with_fraction_to_int() {
     let rt = MysqlRuntime;
     assert_eq!(
@@ -792,7 +783,6 @@ fn runtime_literals_unop_binop_and_cmp_scalar() {
 }
 
 #[test]
-#[ignore = "BUG: MysqlDialect marks `numeric` as numeric and orderable, but MysqlRuntime::cmp_scalar/eval_binop reject MysqlScalar::Numeric"]
 fn runtime_numeric_script_arithmetic_and_comparison_matches_dialect_contract() {
     let rt = MysqlRuntime;
     assert!(MysqlDialect.is_numeric(&st("numeric")));
@@ -847,7 +837,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: MariadbDialect lowers cast(x, json) to `CAST((x) AS JSON)`, which MariaDB 11.8 rejects with ERROR 1064"]
 fn mariadb_cast_to_json_avoids_invalid_cast_as_json_syntax() {
     let ddl = "CREATE TABLE t (s VARCHAR(64) NOT NULL);";
     let cat = MariadbDialect.load_schema_ddl(ddl).unwrap();
@@ -859,7 +848,6 @@ fn mariadb_cast_to_json_avoids_invalid_cast_as_json_syntax() {
 }
 
 #[test]
-#[ignore = "BUG: sql.rs lowers int/int to `/` (MySQL DECIMAL division, e.g. 5/2 = 2.5000) instead of `DIV`, mismatching binop_type=int and eval_binop"]
 fn mysql_integer_division_lowers_to_div_not_decimal_slash() {
     let ddl = "CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL);";
     let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -871,7 +859,6 @@ fn mysql_integer_division_lowers_to_div_not_decimal_slash() {
 }
 
 #[test]
-#[ignore = "BUG: sql.rs lowers cast(x, bool) to `CAST((x) AS SIGNED)` (5 stays 5, `5 = TRUE` is 0), mismatching eval_cast(5, bool) == true"]
 fn mysql_cast_int_to_bool_normalizes_nonzero_to_boolean() {
     let ddl = "CREATE TABLE t (i BIGINT NOT NULL);";
     let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -1074,7 +1061,6 @@ fn unsupported_capabilities_rejected_on_mariadb_and_direct_lowering() {
 }
 
 #[test]
-#[ignore = "BUG: sql.rs InsertRel calls lower() instead of lower_with_flavor(..., flavor), leaking MySQL `FOR SHARE` on MariadbDialect"]
 fn mariadb_insert_rel_propagates_flavor_to_subquery() {
     let mut fields = BTreeMap::new();
     fields.insert("id".to_string(), Type::int());
@@ -1239,7 +1225,6 @@ modify upd_join_cte_self() {
 }
 
 #[test]
-#[ignore = "BUG: graph_scans_table compares table names case-sensitively (raw IR); `USERS` scan in DELETE FROM `users` skips NO_MERGE"]
 fn self_referencing_detection_handles_mixed_case_scan_in_raw_ir() {
     let mut fields = BTreeMap::new();
     fields.insert("id".to_string(), Type::int());
@@ -1689,7 +1674,6 @@ modify from_rel_upsert(min_q: int, bonus: int) {
 }
 
 #[test]
-#[ignore = "BUG: InsertRel with empty columns emits `INSERT INTO t () SELECT 1 FROM ...`, which MySQL/MariaDB rejects with ERROR 1136"]
 fn insert_rel_empty_columns_does_not_emit_invalid_select_1() {
     let plan = ModPlan {
         table: "def_t".into(),
@@ -2033,7 +2017,6 @@ query env(flag: bool, raw: blob, js_ok: json, js_raw: json, num: numeric, d: dat
 }
 
 #[test]
-#[ignore = "BUG: splice_template overwrites user `json` scalar matching `{\"$rpcql_rel\": 0}` with query slot 0 result"]
 fn materialize_does_not_overwrite_user_json_scalar_matching_rel_slot_sentinel() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY);";
     let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -2228,7 +2211,6 @@ query q(s: S, e: E, tup: (int, text), xs: List<int>) {
 }
 
 #[test]
-#[ignore = "BUG: decode_base64 accepts misplaced/excess `=` padding (`====` -> [0], `A===` -> [0], `A=AA` -> [0,0], `AA==AA==` -> [0,0])"]
 fn decode_base64_rejects_misplaced_and_excess_padding() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY);";
     let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -2376,7 +2358,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: sql.rs emit_scalar leaves raw NUL bytes verbatim in single-quoted SQL literals instead of escaping `\\0`"]
 fn string_literal_nul_byte_is_escaped() {
     let mut fields = BTreeMap::new();
     fields.insert("s".to_string(), Type::scalar("text"));

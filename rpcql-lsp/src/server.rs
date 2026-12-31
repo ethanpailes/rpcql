@@ -153,6 +153,7 @@ fn err_resp(id: RequestId, code: ErrorCode, message: String) -> Response {
 }
 
 fn dispatch_request(state: &WorldState, req: Request) -> Response {
+    let req_id = req.id.clone();
     let req = match req.extract::<lsp_types::HoverParams>(HoverRequest::METHOD) {
         Ok((id, p)) => {
             let res = state
@@ -160,7 +161,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .and_then(|d| features::hover(d, p.text_document_position_params.position));
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -172,7 +173,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .and_then(|d| features::goto_definition(d, p.text_document_position_params.position));
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -191,7 +192,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 });
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -205,7 +206,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 });
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -217,7 +218,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .and_then(|d| features::prepare_rename(d, p.position));
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -237,7 +238,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 Err(msg) => err_resp(id, ErrorCode::InvalidParams, msg),
             };
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -249,7 +250,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .map(features::document_symbols);
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -261,7 +262,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .map(features::semantic_tokens_full);
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -273,7 +274,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .and_then(|d| features::completion(d, p.text_document_position.position));
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -285,7 +286,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .and_then(|d| features::signature_help(d, p.text_document_position_params.position));
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -297,7 +298,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .map(features::folding_ranges);
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -309,7 +310,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .map(|d| features::inlay_hints(d, p.range));
             return ok_resp(id, res);
         }
-        Err(err) => match unwrap_extract(err) {
+        Err(err) => match unwrap_extract(err, &req_id) {
             Ok(r) => r,
             Err(resp) => return resp,
         },
@@ -322,15 +323,16 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
     )
 }
 
-fn unwrap_extract(err: lsp_server::ExtractError<Request>) -> Result<Request, Response> {
+fn unwrap_extract(
+    err: lsp_server::ExtractError<Request>,
+    id: &RequestId,
+) -> Result<Request, Response> {
     match err {
         lsp_server::ExtractError::MethodMismatch(req) => Ok(req),
-        lsp_server::ExtractError::JsonError { method, error } => {
-            Err(Response::new_err(
-                RequestId::from(0),
-                ErrorCode::InvalidParams as i32,
-                format!("invalid params for `{method}`: {error}"),
-            ))
-        }
+        lsp_server::ExtractError::JsonError { method, error } => Err(Response::new_err(
+            id.clone(),
+            ErrorCode::InvalidParams as i32,
+            format!("invalid params for `{method}`: {error}"),
+        )),
     }
 }

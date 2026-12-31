@@ -152,12 +152,29 @@ impl HostRuntime for SqliteRuntime {
             (SqliteScalar::Text(t), "text") => Ok(SqliteScalar::Text(t.clone())),
             (SqliteScalar::Blob(b), "blob") => Ok(SqliteScalar::Blob(b.clone())),
             (SqliteScalar::Bool(b), "int") => Ok(SqliteScalar::Int(i64::from(*b))),
-            (SqliteScalar::Real(r), "int") => Ok(SqliteScalar::Int(*r as i64)),
+            (SqliteScalar::Real(r), "int") => {
+                if !r.is_finite() {
+                    return Err(format!("cannot cast non-finite `{r}` to `int`"));
+                }
+                // `i64::MIN` (-2^63) is exact in `f64`; `-(i64::MIN as f64)` is 2^63 (first out-of-range value).
+                if *r < (i64::MIN as f64) || *r >= -(i64::MIN as f64) {
+                    return Err(format!("cannot cast out-of-range `{r}` to `int`"));
+                }
+                Ok(SqliteScalar::Int(*r as i64))
+            }
             (SqliteScalar::Text(t), "int") => t
                 .trim()
                 .parse::<i64>()
                 .map(SqliteScalar::Int)
                 .map_err(|e| format!("cannot cast `{t}` to `int`: {e}")),
+            (SqliteScalar::Blob(b), "int") => {
+                let s = std::str::from_utf8(b)
+                    .map_err(|e| format!("cannot cast blob to `int`: {e}"))?;
+                s.trim()
+                    .parse::<i64>()
+                    .map(SqliteScalar::Int)
+                    .map_err(|e| format!("cannot cast blob `{s}` to `int`: {e}"))
+            }
             (SqliteScalar::Bool(b), "real") => Ok(SqliteScalar::Real(if *b { 1.0 } else { 0.0 })),
             (SqliteScalar::Int(i), "real") => Ok(SqliteScalar::Real(*i as f64)),
             (SqliteScalar::Text(t), "real") => t
@@ -165,23 +182,72 @@ impl HostRuntime for SqliteRuntime {
                 .parse::<f64>()
                 .map(SqliteScalar::Real)
                 .map_err(|e| format!("cannot cast `{t}` to `real`: {e}")),
+            (SqliteScalar::Blob(b), "real") => {
+                let s = std::str::from_utf8(b)
+                    .map_err(|e| format!("cannot cast blob to `real`: {e}"))?;
+                s.trim()
+                    .parse::<f64>()
+                    .map(SqliteScalar::Real)
+                    .map_err(|e| format!("cannot cast blob `{s}` to `real`: {e}"))
+            }
             (SqliteScalar::Int(i), "bool") => Ok(SqliteScalar::Bool(*i != 0)),
-            (SqliteScalar::Text(t), "bool") => match t.trim() {
-                "true" | "1" => Ok(SqliteScalar::Bool(true)),
-                "false" | "0" => Ok(SqliteScalar::Bool(false)),
-                _ => Err(format!("cannot cast `{t}` to `bool`")),
-            },
+            (SqliteScalar::Real(r), "bool") => Ok(SqliteScalar::Bool(*r != 0.0)),
+            (SqliteScalar::Text(t), "bool") => parse_sqlite_bool(t).map(SqliteScalar::Bool),
+            (SqliteScalar::Blob(b), "bool") => {
+                let s = std::str::from_utf8(b)
+                    .map_err(|e| format!("cannot cast blob to `bool`: {e}"))?;
+                parse_sqlite_bool(s)
+                    .map(SqliteScalar::Bool)
+                    .map_err(|_| format!("cannot cast blob `{s}` to `bool`"))
+            }
             (SqliteScalar::Bool(b), "text") => {
                 Ok(SqliteScalar::Text(if *b { "1" } else { "0" }.to_string()))
             }
             (SqliteScalar::Int(i), "text") => Ok(SqliteScalar::Text(i.to_string())),
-            (SqliteScalar::Real(r), "text") => Ok(SqliteScalar::Text(r.to_string())),
+            (SqliteScalar::Real(r), "text") => Ok(SqliteScalar::Text(format_sqlite_real(*r))),
             (SqliteScalar::Blob(b), "text") => String::from_utf8(b.clone())
                 .map(SqliteScalar::Text)
                 .map_err(|e| format!("cannot cast blob to `text`: {e}")),
+            (SqliteScalar::Bool(b), "blob") => {
+                Ok(SqliteScalar::Blob(if *b { b"1" } else { b"0" }.to_vec()))
+            }
+            (SqliteScalar::Int(i), "blob") => Ok(SqliteScalar::Blob(i.to_string().into_bytes())),
+            (SqliteScalar::Real(r), "blob") => {
+                Ok(SqliteScalar::Blob(format_sqlite_real(*r).into_bytes()))
+            }
             (SqliteScalar::Text(t), "blob") => Ok(SqliteScalar::Blob(t.as_bytes().to_vec())),
             _ => Err(format!("cannot cast {val:?} to `{to}`")),
         }
+    }
+}
+
+fn parse_sqlite_bool(t: &str) -> Result<bool, String> {
+    match t.trim() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(format!("cannot cast `{t}` to `bool`")),
+    }
+}
+
+fn format_sqlite_real(r: f64) -> String {
+    if r == 0.0 {
+        return "0.0".to_string();
+    }
+    if r.is_infinite() {
+        return if r.is_sign_positive() {
+            "Inf".to_string()
+        } else {
+            "-Inf".to_string()
+        };
+    }
+    if r.is_nan() {
+        return "NaN".to_string();
+    }
+    let s = r.to_string();
+    if s.contains('.') {
+        s
+    } else {
+        format!("{s}.0")
     }
 }
 
@@ -643,7 +709,12 @@ fn check_module_header(module: &CompiledModule) -> Result<(), SqliteError> {
 
 fn decode_value(raw: rusqlite::types::Value, expected: &Type) -> Result<Value<SqliteScalar>, SqliteError> {
     if matches!(raw, rusqlite::types::Value::Null) {
-        return Ok(Value::Unknown);
+        if expected.is_maybe() {
+            return Ok(Value::Unknown);
+        }
+        return Err(SqliteError::Decode(format!(
+            "unexpected NULL for non-nullable `{expected}`"
+        )));
     }
     let base = expected.unwrap_maybe();
     let scalar = match (base, raw) {
@@ -968,11 +1039,23 @@ pub fn run_test_plan(
             format!("{}::{}", suite.module.join("::"), suite.name)
         };
         for test in &suite.tests {
-            let cases: Vec<(Option<String>, Vec<Value<SqliteScalar>>)> = if test.cases.is_empty() {
-                vec![(None, Vec::new())]
+            let mut cases: Vec<(String, Vec<Value<SqliteScalar>>)> = Vec::new();
+            if test.cases.is_empty() {
+                let full_name = format!("{suite_prefix}::{}", test.name);
+                if let Some(f) = filter
+                    && !full_name.contains(f)
+                {
+                    continue;
+                }
+                cases.push((full_name, Vec::new()));
             } else {
-                let mut out = Vec::with_capacity(test.cases.len());
                 for c in &test.cases {
+                    let full_name = format!("{suite_prefix}::{} [{}]", test.name, c.label);
+                    if let Some(f) = filter
+                        && !full_name.contains(f)
+                    {
+                        continue;
+                    }
                     let mut vals = Vec::with_capacity(c.args.len());
                     for a in &c.args {
                         let v = interp.eval_expr_standalone(a).map_err(|e| {
@@ -983,21 +1066,11 @@ pub fn run_test_plan(
                         })?;
                         vals.push(v);
                     }
-                    out.push((Some(c.label.clone()), vals));
+                    cases.push((full_name, vals));
                 }
-                out
-            };
+            }
 
-            for (label, args) in cases {
-                let full_name = match label {
-                    Some(l) => format!("{suite_prefix}::{} [{l}]", test.name),
-                    None => format!("{suite_prefix}::{}", test.name),
-                };
-                if let Some(f) = filter
-                    && !full_name.contains(f)
-                {
-                    continue;
-                }
+            for (full_name, args) in cases {
                 if !db_conns.contains_key(&test.db) {
                     let conn = rusqlite::Connection::open_in_memory()
                         .map_err(|e| format!("failed to open in-memory SQLite DB: {e}"))?;

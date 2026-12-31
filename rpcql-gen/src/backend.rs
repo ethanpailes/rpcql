@@ -37,6 +37,7 @@ impl GenContext<'_> {
 pub trait LanguageBackend {
     fn name(&self) -> &'static str;
     fn default_driver(&self, dialect: &str) -> Result<&'static str, String>;
+    fn validate_driver(&self, dialect: &str, driver: &str) -> Result<(), String>;
     fn generate(&self, ctx: &GenContext<'_>) -> Result<String, String>;
     fn generate_multi(&self, ctx: &GenContext<'_>) -> Result<BTreeMap<PathBuf, String>, String>;
 }
@@ -298,13 +299,41 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
         }
     }
 
+    fn collect_type_params(ty: &InterfaceType, out: &mut HashSet<String>) {
+        match ty {
+            InterfaceType::TypeParam { name } => {
+                out.insert(name.clone());
+            }
+            InterfaceType::Maybe { inner } | InterfaceType::List { inner } => {
+                collect_type_params(inner, out);
+            }
+            InterfaceType::Tuple { items } => {
+                for it in items {
+                    collect_type_params(it, out);
+                }
+            }
+            InterfaceType::Struct { args, .. } | InterfaceType::Enum { args, .. } => {
+                for a in args {
+                    collect_type_params(a, out);
+                }
+            }
+            InterfaceType::Record { fields } | InterfaceType::Rel { row: fields, .. } => {
+                for f in fields.values() {
+                    collect_type_params(f, out);
+                }
+            }
+            InterfaceType::Scalar { .. } | InterfaceType::Unit => {}
+        }
+    }
+
     let mut synthesized: Vec<InterfaceStruct> = Vec::new();
     let alloc_struct = |module: &[String],
                         hint: &str,
                         fields: &std::collections::BTreeMap<String, InterfaceType>,
+                        scope_type_params: &[String],
                         used: &mut HashSet<(Vec<String>, String)>,
                         synthesized: &mut Vec<InterfaceStruct>|
-     -> String {
+     -> (String, Vec<InterfaceType>) {
         let base = format!("{hint}Row");
         let mut name = base.clone();
         let mut suffix = 2usize;
@@ -312,6 +341,19 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
             name = format!("{base}{suffix}");
             suffix += 1;
         }
+        let mut referenced = HashSet::new();
+        for v in fields.values() {
+            collect_type_params(v, &mut referenced);
+        }
+        let type_params: Vec<String> = scope_type_params
+            .iter()
+            .filter(|tp| referenced.contains(tp.as_str()))
+            .cloned()
+            .collect();
+        let args: Vec<InterfaceType> = type_params
+            .iter()
+            .map(|tp| InterfaceType::TypeParam { name: tp.clone() })
+            .collect();
         let field_list = fields
             .iter()
             .map(|(k, v)| InterfaceField {
@@ -323,52 +365,78 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
         synthesized.push(InterfaceStruct {
             module: module.to_vec(),
             name: name.clone(),
-            type_params: Vec::new(),
+            type_params,
             doc: None,
             fields: field_list,
             output_only: true,
         });
-        name
+        (name, args)
     };
 
     fn rewrite_type(
         ty: InterfaceType,
         module: &[String],
         hint: &str,
+        scope_type_params: &[String],
         used: &mut HashSet<(Vec<String>, String)>,
         synthesized: &mut Vec<InterfaceStruct>,
         alloc: &impl Fn(
             &[String],
             &str,
             &std::collections::BTreeMap<String, InterfaceType>,
+            &[String],
             &mut HashSet<(Vec<String>, String)>,
             &mut Vec<InterfaceStruct>,
-        ) -> String,
+        ) -> (String, Vec<InterfaceType>),
     ) -> (InterfaceType, bool) {
         match ty {
             InterfaceType::Record { fields } => {
                 let mut norm_fields = std::collections::BTreeMap::new();
                 for (k, v) in fields {
                     let sub_hint = format!("{hint}{}", pascal_case(&k));
-                    let (nv, _) = rewrite_type(v, module, &sub_hint, used, synthesized, alloc);
+                    let (nv, _) = rewrite_type(
+                        v,
+                        module,
+                        &sub_hint,
+                        scope_type_params,
+                        used,
+                        synthesized,
+                        alloc,
+                    );
                     norm_fields.insert(k, nv);
                 }
-                let name = alloc(module, hint, &norm_fields, used, synthesized);
+                let (name, args) =
+                    alloc(module, hint, &norm_fields, scope_type_params, used, synthesized);
                 (
                     InterfaceType::Struct {
                         module: module.to_vec(),
                         name,
-                        args: Vec::new(),
+                        args,
                     },
                     true,
                 )
             }
             InterfaceType::Rel { row, cardinality } => {
-                let name = alloc(module, hint, &row, used, synthesized);
+                let mut norm_row = std::collections::BTreeMap::new();
+                for (k, v) in row {
+                    let sub_hint = format!("{hint}{}", pascal_case(&k));
+                    let (nv, _) = rewrite_type(
+                        v,
+                        module,
+                        &sub_hint,
+                        scope_type_params,
+                        used,
+                        synthesized,
+                        alloc,
+                    );
+                    norm_row.insert(k, nv);
+                }
+                let (name, args) =
+                    alloc(module, hint, &norm_row, scope_type_params, used, synthesized);
                 let row_ty = InterfaceType::Struct {
                     module: module.to_vec(),
                     name,
-                    args: Vec::new(),
+                    args,
                 };
                 let wrapped = match cardinality {
                     RowCardinality::Many => InterfaceType::List {
@@ -382,7 +450,15 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                 (wrapped, true)
             }
             InterfaceType::Maybe { inner } => {
-                let (ni, had) = rewrite_type(*inner, module, hint, used, synthesized, alloc);
+                let (ni, had) = rewrite_type(
+                    *inner,
+                    module,
+                    hint,
+                    scope_type_params,
+                    used,
+                    synthesized,
+                    alloc,
+                );
                 (
                     InterfaceType::Maybe {
                         inner: Box::new(ni),
@@ -391,7 +467,15 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                 )
             }
             InterfaceType::List { inner } => {
-                let (ni, had) = rewrite_type(*inner, module, hint, used, synthesized, alloc);
+                let (ni, had) = rewrite_type(
+                    *inner,
+                    module,
+                    hint,
+                    scope_type_params,
+                    used,
+                    synthesized,
+                    alloc,
+                );
                 (
                     InterfaceType::List {
                         inner: Box::new(ni),
@@ -406,7 +490,15 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                     .enumerate()
                     .map(|(i, it)| {
                         let sub_hint = format!("{hint}{}", i + 1);
-                        let (ni, had) = rewrite_type(it, module, &sub_hint, used, synthesized, alloc);
+                        let (ni, had) = rewrite_type(
+                            it,
+                            module,
+                            &sub_hint,
+                            scope_type_params,
+                            used,
+                            synthesized,
+                            alloc,
+                        );
                         had_any |= had;
                         ni
                     })
@@ -428,7 +520,15 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                         } else {
                             format!("{hint}{}{}", pascal_case(&name), i + 1)
                         };
-                        let (na, had) = rewrite_type(a, module, &sub_hint, used, synthesized, alloc);
+                        let (na, had) = rewrite_type(
+                            a,
+                            module,
+                            &sub_hint,
+                            scope_type_params,
+                            used,
+                            synthesized,
+                            alloc,
+                        );
                         had_any |= had;
                         na
                     })
@@ -457,7 +557,15 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                         } else {
                             format!("{hint}{}{}", pascal_case(&name), i + 1)
                         };
-                        let (na, had) = rewrite_type(a, module, &sub_hint, used, synthesized, alloc);
+                        let (na, had) = rewrite_type(
+                            a,
+                            module,
+                            &sub_hint,
+                            scope_type_params,
+                            used,
+                            synthesized,
+                            alloc,
+                        );
                         had_any |= had;
                         na
                     })
@@ -482,8 +590,15 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
         for f in &mut s.fields {
             let hint = format!("{sp}{}", pascal_case(&f.name));
             let old = std::mem::replace(&mut f.ty, InterfaceType::Unit);
-            let (nt, had) =
-                rewrite_type(old, &smod, &hint, &mut used, &mut synthesized, &alloc_struct);
+            let (nt, had) = rewrite_type(
+                old,
+                &smod,
+                &hint,
+                &s.type_params,
+                &mut used,
+                &mut synthesized,
+                &alloc_struct,
+            );
             f.ty = nt;
             had_rel |= had;
         }
@@ -512,6 +627,7 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                             old,
                             &emod,
                             &hint,
+                            &e.type_params,
                             &mut used,
                             &mut synthesized,
                             &alloc_struct,
@@ -528,6 +644,7 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                             old,
                             &emod,
                             &hint,
+                            &e.type_params,
                             &mut used,
                             &mut synthesized,
                             &alloc_struct,
@@ -549,6 +666,7 @@ pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
                 rt,
                 &q.module,
                 &hint,
+                &[],
                 &mut used,
                 &mut synthesized,
                 &alloc_struct,

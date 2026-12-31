@@ -1,8 +1,9 @@
 use crate::diag::Diagnostic;
 use rpcql_core::{
-    BlockIr, BuiltinFn, Catalog, CompiledModule, EnumVariantInitIr, EnumVariantPatternIr, ExprIr,
-    ExprIrKind, FnId, InsertSourceIr, JoinKind, LValueIr, Literal, LocalId, PatternIr, QueryCallbackIr, QueryParamIr, RelOpIr,
-    RowId, ScalarIr, ScalarIrKind, ScriptFn, SetOpKind, Span, StmtIr, TableSchema, Type,
+    BinOp, BlockIr, BuiltinFn, Catalog, CompiledModule, EnumVariantInitIr, EnumVariantPatternIr,
+    ExprIr, ExprIrKind, FnId, InsertSourceIr, JoinKind, LValueIr, Literal, LocalId, PatternIr,
+    QueryCallbackIr, QueryParamIr, RelOpIr, RowId, ScalarIr, ScalarIrKind, ScriptFn, SetOpKind,
+    Span, StmtIr, TableSchema, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -19,7 +20,8 @@ pub fn analyze_module(
         catalog,
         fns,
         referenced: BTreeMap::new(),
-        call_stack: HashSet::new(),
+        active_fns: HashMap::new(),
+        active_lambdas: HashMap::new(),
         errors: Vec::new(),
         current_span: Span::new(0, 0),
     };
@@ -56,6 +58,10 @@ pub fn analyze_module(
     }
 
     if !analyzer.errors.is_empty() {
+        let mut seen = HashSet::new();
+        analyzer
+            .errors
+            .retain(|d| seen.insert((d.span, d.message.clone())));
         return Err(analyzer.errors);
     }
 
@@ -120,7 +126,7 @@ impl RelOrigin {
 
 type ColOrigins = BTreeSet<(String, String)>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RelInfo {
     cols: BTreeMap<String, ColOrigins>,
     shape: RelShape,
@@ -167,8 +173,10 @@ impl RelInfo {
 
 #[derive(Debug, Clone)]
 struct CallbackSummary<'a> {
-    /// Single literal callback when not merged across multiple branches/assignments.
+    /// Single literal callback when not merged across distinct branches/assignments.
     literal: Option<&'a QueryCallbackIr>,
+    /// Snapshot of captured query callbacks keyed by `Capture.index`.
+    captured_cbs: BTreeMap<u32, CallbackSummary<'a>>,
     /// Field names accessed on the 1st (or only) row parameter.
     single_fields: BTreeSet<String>,
     /// Field names accessed on `(left, right)` row parameters for 2-arg join callbacks.
@@ -179,9 +187,40 @@ struct CallbackSummary<'a> {
     explicit_proj: bool,
 }
 
+impl PartialEq for CallbackSummary<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.literal.map(std::ptr::from_ref) == other.literal.map(std::ptr::from_ref)
+            && self.captured_cbs == other.captured_cbs
+            && self.single_fields == other.single_fields
+            && self.pair_fields == other.pair_fields
+            && self.reads_all == other.reads_all
+            && self.explicit_proj == other.explicit_proj
+    }
+}
+
+impl Eq for CallbackSummary<'_> {}
+
 impl<'a> CallbackSummary<'a> {
     fn merge(mut self, other: Self) -> Self {
-        self.literal = None;
+        let same_lit = match (self.literal, other.literal) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            _ => false,
+        };
+        if !same_lit {
+            self.literal = None;
+            self.captured_cbs.clear();
+        } else {
+            for (k, v) in other.captured_cbs {
+                match self.captured_cbs.remove(&k) {
+                    Some(prev) => {
+                        self.captured_cbs.insert(k, prev.merge(v));
+                    }
+                    None => {
+                        self.captured_cbs.insert(k, v);
+                    }
+                }
+            }
+        }
         self.single_fields.extend(other.single_fields);
         self.pair_fields.0.extend(other.pair_fields.0);
         self.pair_fields.1.extend(other.pair_fields.1);
@@ -189,10 +228,88 @@ impl<'a> CallbackSummary<'a> {
         self.explicit_proj &= other.explicit_proj;
         self
     }
+
+    fn lookup_capture<'b>(
+        &'b self,
+        cb: &QueryCallbackIr,
+        capture: u32,
+        locals: &'b HashMap<LocalId, AbsVal<'a>>,
+    ) -> Option<&'b CallbackSummary<'a>> {
+        if let Some(c) = self.captured_cbs.get(&capture) {
+            return Some(c);
+        }
+        cb.captures
+            .iter()
+            .find(|c| c.index == capture)
+            .and_then(|cap| match locals.get(&cap.local) {
+                Some(AbsVal::Callback(s)) => Some(s),
+                _ => None,
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
+struct ClosureAbs<'a> {
+    param: &'a PatternIr,
+    body: &'a ExprIr,
+    env: BTreeMap<LocalId, AbsVal<'a>>,
+}
+
+impl PartialEq for ClosureAbs<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.param, other.param)
+            && std::ptr::eq(self.body, other.body)
+            && self.env == other.env
+    }
+}
+
+impl Eq for ClosureAbs<'_> {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnumPayloadAbs<'a> {
+    tuple: Vec<AbsVal<'a>>,
+    fields: BTreeMap<String, AbsVal<'a>>,
+}
+
+impl<'a> EnumPayloadAbs<'a> {
+    fn merge(mut self, other: Self) -> Self {
+        let len = self.tuple.len().max(other.tuple.len());
+        self.tuple.resize(len, AbsVal::Other);
+        for (i, v) in other.tuple.into_iter().enumerate() {
+            let prev = std::mem::replace(&mut self.tuple[i], AbsVal::Bottom);
+            self.tuple[i] = merge_val(prev, v);
+        }
+        for (k, v) in other.fields {
+            match self.fields.remove(&k) {
+                Some(prev) => {
+                    self.fields.insert(k, merge_val(prev, v));
+                }
+                None => {
+                    self.fields.insert(k, v);
+                }
+            }
+        }
+        self
+    }
+
+    fn has_rels(&self) -> bool {
+        self.tuple.iter().any(AbsVal::has_rels) || self.fields.values().any(AbsVal::has_rels)
+    }
+
+    fn collect_rels(&self, out: &mut Vec<RelInfo>) {
+        for v in &self.tuple {
+            v.collect_rels(out);
+        }
+        for v in self.fields.values() {
+            v.collect_rels(out);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AbsVal<'a> {
+    /// Unreachable / diverging control flow (identity element for `merge_val`).
+    Bottom,
     Rel(RelInfo),
     Mod {
         table: Option<String>,
@@ -202,16 +319,52 @@ enum AbsVal<'a> {
     },
     Callback(CallbackSummary<'a>),
     Fn(FnId),
+    Closures(Vec<ClosureAbs<'a>>),
+    /// May-alias set of stack locals pointed to by a pointer expression (in the current frame).
+    Ptr(BTreeSet<LocalId>),
+    List(Box<AbsVal<'a>>),
     Tuple(Vec<AbsVal<'a>>),
     Struct(BTreeMap<String, AbsVal<'a>>),
-    /// Container (e.g. `List`, `Enum`, or mixed `if`/`match`) holding zero or more staged relations.
+    Enum(BTreeMap<String, EnumPayloadAbs<'a>>),
+    /// Merged heterogeneous container holding zero or more staged relations.
     Composite(Vec<RelInfo>),
     Unknown,
     Other,
 }
 
+fn is_rel_like_type(ty: &Type) -> bool {
+    matches!(ty, Type::Rel(_) | Type::First(_) | Type::One(_))
+}
+
+fn merge_closures<'a>(
+    mut a: Vec<ClosureAbs<'a>>,
+    b: Vec<ClosureAbs<'a>>,
+) -> Vec<ClosureAbs<'a>> {
+    for cb in b {
+        if let Some(existing) = a
+            .iter_mut()
+            .find(|ca| std::ptr::eq(ca.param, cb.param) && std::ptr::eq(ca.body, cb.body))
+        {
+            for (k, v) in cb.env {
+                match existing.env.remove(&k) {
+                    Some(prev) => {
+                        existing.env.insert(k, merge_val(prev, v));
+                    }
+                    None => {
+                        existing.env.insert(k, v);
+                    }
+                }
+            }
+        } else {
+            a.push(cb);
+        }
+    }
+    a
+}
+
 fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
     match (a, b) {
+        (AbsVal::Bottom, x) | (x, AbsVal::Bottom) => x,
         (AbsVal::Rel(x), AbsVal::Rel(y)) => AbsVal::Rel(x.merge(y)),
         (
             AbsVal::Mod {
@@ -240,6 +393,12 @@ fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
                 .collect(),
         ),
         (AbsVal::Fn(f1), AbsVal::Fn(f2)) if f1 == f2 => AbsVal::Fn(f1),
+        (AbsVal::Closures(c1), AbsVal::Closures(c2)) => AbsVal::Closures(merge_closures(c1, c2)),
+        (AbsVal::Ptr(mut p1), AbsVal::Ptr(p2)) => {
+            p1.extend(p2);
+            AbsVal::Ptr(p1)
+        }
+        (AbsVal::List(x), AbsVal::List(y)) => AbsVal::List(Box::new(merge_val(*x, *y))),
         (AbsVal::Unknown, other) | (other, AbsVal::Unknown) => other,
         (AbsVal::Struct(mut a), AbsVal::Struct(b)) => {
             for (k, v) in b {
@@ -254,6 +413,19 @@ fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
             }
             AbsVal::Struct(a)
         }
+        (AbsVal::Enum(mut a), AbsVal::Enum(b)) => {
+            for (k, v) in b {
+                match a.remove(&k) {
+                    Some(prev) => {
+                        a.insert(k, prev.merge(v));
+                    }
+                    None => {
+                        a.insert(k, v);
+                    }
+                }
+            }
+            AbsVal::Enum(a)
+        }
         (AbsVal::Rel(x), AbsVal::Other) | (AbsVal::Other, AbsVal::Rel(x)) => {
             AbsVal::Rel(RelInfo {
                 cols: x.cols,
@@ -261,22 +433,39 @@ fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
                 origin: RelOrigin::Derived,
             })
         }
+        (AbsVal::Composite(mut rs), other) | (other, AbsVal::Composite(mut rs)) => {
+            other.collect_rels(&mut rs);
+            let merged = merge_rel_list(rs);
+            AbsVal::Composite(merged)
+        }
         (x, y) if x.has_rels() || y.has_rels() => {
             let mut rels = Vec::new();
             x.collect_rels(&mut rels);
             y.collect_rels(&mut rels);
-            AbsVal::Composite(rels)
+            AbsVal::Composite(merge_rel_list(rels))
         }
         _ => AbsVal::Other,
     }
+}
+
+fn merge_rel_list(rels: Vec<RelInfo>) -> Vec<RelInfo> {
+    let mut out: Vec<RelInfo> = Vec::new();
+    for r in rels {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
 }
 
 impl<'a> AbsVal<'a> {
     fn has_rels(&self) -> bool {
         match self {
             AbsVal::Rel(_) => true,
+            AbsVal::List(e) => e.has_rels(),
             AbsVal::Tuple(ts) => ts.iter().any(AbsVal::has_rels),
             AbsVal::Struct(fs) => fs.values().any(AbsVal::has_rels),
+            AbsVal::Enum(vs) => vs.values().any(EnumPayloadAbs::has_rels),
             AbsVal::Composite(rs) => !rs.is_empty(),
             _ => false,
         }
@@ -285,6 +474,7 @@ impl<'a> AbsVal<'a> {
     fn collect_rels(&self, out: &mut Vec<RelInfo>) {
         match self {
             AbsVal::Rel(r) => out.push(r.clone()),
+            AbsVal::List(e) => e.collect_rels(out),
             AbsVal::Tuple(ts) => {
                 for t in ts {
                     t.collect_rels(out);
@@ -295,17 +485,57 @@ impl<'a> AbsVal<'a> {
                     v.collect_rels(out);
                 }
             }
+            AbsVal::Enum(vs) => {
+                for v in vs.values() {
+                    v.collect_rels(out);
+                }
+            }
             AbsVal::Composite(rs) => out.extend(rs.iter().cloned()),
             _ => {}
         }
     }
+
+    fn collect_ptrs(&self, out: &mut BTreeSet<LocalId>) {
+        match self {
+            AbsVal::Ptr(ps) => out.extend(ps.iter().copied()),
+            AbsVal::List(e) => e.collect_ptrs(out),
+            AbsVal::Tuple(ts) => {
+                for t in ts {
+                    t.collect_ptrs(out);
+                }
+            }
+            AbsVal::Struct(fs) => {
+                for v in fs.values() {
+                    v.collect_ptrs(out);
+                }
+            }
+            AbsVal::Enum(vs) => {
+                for v in vs.values() {
+                    for t in &v.tuple {
+                        t.collect_ptrs(out);
+                    }
+                    for f in v.fields.values() {
+                        f.collect_ptrs(out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ActiveCall<'a> {
+    arg: AbsVal<'a>,
+    ret: AbsVal<'a>,
+    reentered: bool,
 }
 
 struct Analyzer<'a> {
     catalog: &'a Catalog,
     fns: HashMap<FnId, &'a ScriptFn>,
     referenced: BTreeMap<String, BTreeSet<String>>,
-    call_stack: HashSet<FnId>,
+    active_fns: HashMap<FnId, ActiveCall<'a>>,
+    active_lambdas: HashMap<*const ExprIr, ActiveCall<'a>>,
     errors: Vec<Diagnostic>,
     current_span: Span,
 }
@@ -388,23 +618,40 @@ impl<'a> Analyzer<'a> {
                 }
             }
             PatternIr::Struct { fields, .. } => {
+                if let AbsVal::Struct(mut map) = val {
+                    for (name, p) in fields {
+                        let fv = map.remove(name).unwrap_or(AbsVal::Other);
+                        self.bind_pattern(p, fv, locals);
+                    }
+                    return;
+                }
                 for (_, p) in fields {
                     self.bind_pattern(p, AbsVal::Other, locals);
                 }
             }
-            PatternIr::EnumVariant { kind, .. } => match kind {
-                EnumVariantPatternIr::Unit => {}
-                EnumVariantPatternIr::Tuple(ps) => {
-                    for p in ps {
-                        self.bind_pattern(p, AbsVal::Other, locals);
+            PatternIr::EnumVariant { variant, kind, .. } => {
+                let payload = match val {
+                    AbsVal::Enum(mut map) => map.remove(variant),
+                    _ => None,
+                };
+                match kind {
+                    EnumVariantPatternIr::Unit => {}
+                    EnumVariantPatternIr::Tuple(ps) => {
+                        let mut tuple = payload.map(|p| p.tuple).unwrap_or_default();
+                        for (i, p) in ps.iter().enumerate() {
+                            let fv = tuple.get_mut(i).map(|v| std::mem::replace(v, AbsVal::Other)).unwrap_or(AbsVal::Other);
+                            self.bind_pattern(p, fv, locals);
+                        }
+                    }
+                    EnumVariantPatternIr::Struct(fs) => {
+                        let mut fields = payload.map(|p| p.fields).unwrap_or_default();
+                        for (name, p) in fs {
+                            let fv = fields.remove(name).unwrap_or(AbsVal::Other);
+                            self.bind_pattern(p, fv, locals);
+                        }
                     }
                 }
-                EnumVariantPatternIr::Struct(fs) => {
-                    for (_, p) in fs {
-                        self.bind_pattern(p, AbsVal::Other, locals);
-                    }
-                }
-            },
+            }
             PatternIr::Or(ps) => {
                 for p in ps {
                     self.bind_pattern(p, val.clone(), locals);
@@ -422,7 +669,9 @@ impl<'a> Analyzer<'a> {
         return_val: &mut Option<AbsVal<'a>>,
     ) -> Option<AbsVal<'a>> {
         for stmt in &block.stmts {
-            self.eval_stmt(stmt, locals, escaped, return_val);
+            if self.eval_stmt(stmt, locals, escaped, return_val) {
+                return Some(AbsVal::Bottom);
+            }
         }
         block
             .tail
@@ -430,17 +679,22 @@ impl<'a> Analyzer<'a> {
             .map(|t| self.eval_expr(t, locals, escaped, return_val))
     }
 
+    /// Returns `true` if `stmt` unconditionally diverges (return/break/continue).
     fn eval_stmt(
         &mut self,
         stmt: &'a StmtIr,
         locals: &mut HashMap<LocalId, AbsVal<'a>>,
         escaped: &mut HashSet<LocalId>,
         return_val: &mut Option<AbsVal<'a>>,
-    ) {
+    ) -> bool {
         match stmt {
             StmtIr::Let { pattern, value } => {
                 let v = self.eval_expr(value, locals, escaped, return_val);
+                if v == AbsVal::Bottom {
+                    return true;
+                }
                 self.bind_pattern(pattern, v, locals);
+                false
             }
             StmtIr::LetElse {
                 pattern,
@@ -452,6 +706,7 @@ impl<'a> Analyzer<'a> {
                 let mut else_locals = locals.clone();
                 let _ = self.eval_block(else_block, &mut else_locals, escaped, return_val);
                 self.bind_pattern(pattern, v, locals);
+                false
             }
             StmtIr::Assign { target, value } => {
                 let v = self.eval_expr(value, locals, escaped, return_val);
@@ -462,10 +717,46 @@ impl<'a> Analyzer<'a> {
                         }
                         locals.insert(*id, v);
                     }
-                    LValueIr::Deref(_) | LValueIr::Field { .. } => {
+                    LValueIr::Deref(inner) => {
                         self.mark_all_val(&v);
+                        let ptr_val = eval_lvalue_read(inner, locals);
+                        let mut targets = BTreeSet::new();
+                        ptr_val.collect_ptrs(&mut targets);
+                        if !targets.is_empty() {
+                            for tid in targets {
+                                if let Some(prev) = locals.remove(&tid) {
+                                    locals.insert(tid, merge_val(prev, v.clone()));
+                                }
+                            }
+                        } else {
+                            // Unknown pointer target: weak-update every escaped local of matching kind.
+                            let escaped_ids: Vec<LocalId> = escaped.iter().copied().collect();
+                            for eid in escaped_ids {
+                                if let Some(prev) = locals.remove(&eid) {
+                                    let updated = match (&prev, &v) {
+                                        (AbsVal::Rel(_), AbsVal::Rel(_))
+                                        | (AbsVal::Callback(_), AbsVal::Callback(_))
+                                        | (AbsVal::Mod { .. }, AbsVal::Mod { .. })
+                                        | (AbsVal::Closures(_), AbsVal::Closures(_)) => {
+                                            merge_val(prev, v.clone())
+                                        }
+                                        _ => prev,
+                                    };
+                                    locals.insert(eid, updated);
+                                }
+                            }
+                        }
+                    }
+                    LValueIr::Field { base, .. } => {
+                        self.mark_all_val(&v);
+                        if let Some(root) = lvalue_root_local(base)
+                            && let Some(prev) = locals.remove(&root)
+                        {
+                            locals.insert(root, merge_val(prev, AbsVal::Other));
+                        }
                     }
                 }
+                false
             }
             StmtIr::Return(expr) => {
                 if let Some(e) = expr {
@@ -475,11 +766,10 @@ impl<'a> Analyzer<'a> {
                         None => v,
                     });
                 }
+                true
             }
-            StmtIr::Break | StmtIr::Continue => {}
-            StmtIr::Expr(e) => {
-                let _ = self.eval_expr(e, locals, escaped, return_val);
-            }
+            StmtIr::Break | StmtIr::Continue => true,
+            StmtIr::Expr(e) => self.eval_expr(e, locals, escaped, return_val) == AbsVal::Bottom,
         }
     }
 
@@ -508,7 +798,11 @@ impl<'a> Analyzer<'a> {
                     r.shape = RelShape::Implicit;
                     return AbsVal::Rel(r);
                 }
-                val
+                if val == AbsVal::Other && is_rel_like_type(&expr.ty) {
+                    AbsVal::Rel(RelInfo::implicit_empty())
+                } else {
+                    val
+                }
             }
             ExprIrKind::TupleLit(items) => AbsVal::Tuple(
                 items
@@ -517,22 +811,18 @@ impl<'a> Analyzer<'a> {
                     .collect(),
             ),
             ExprIrKind::ListLit(items) => {
-                let mut rels = Vec::new();
+                let mut elem = AbsVal::Bottom;
                 for it in items {
                     let v = self.eval_expr(it, locals, escaped, return_val);
-                    v.collect_rels(&mut rels);
+                    elem = merge_val(elem, v);
                 }
-                if rels.is_empty() {
-                    AbsVal::Other
-                } else {
-                    AbsVal::Composite(rels)
-                }
+                AbsVal::List(Box::new(elem))
             }
             ExprIrKind::StructLit { fields, .. } | ExprIrKind::RecordLit(fields) => {
                 let mut map = BTreeMap::new();
                 for (name, e) in fields {
                     let v = self.eval_expr(e, locals, escaped, return_val);
-                    if v.has_rels() {
+                    if v != AbsVal::Other {
                         map.insert(name.clone(), v);
                     }
                 }
@@ -542,45 +832,68 @@ impl<'a> Analyzer<'a> {
                     AbsVal::Struct(map)
                 }
             }
-            ExprIrKind::EnumVariant { fields, .. } => {
-                let mut rels = Vec::new();
-                match fields {
-                    EnumVariantInitIr::Unit => {}
-                    EnumVariantInitIr::Tuple(es) => {
-                        for e in es {
-                            let v = self.eval_expr(e, locals, escaped, return_val);
-                            v.collect_rels(&mut rels);
-                        }
-                    }
+            ExprIrKind::EnumVariant {
+                variant, fields, ..
+            } => {
+                let payload = match fields {
+                    EnumVariantInitIr::Unit => EnumPayloadAbs {
+                        tuple: Vec::new(),
+                        fields: BTreeMap::new(),
+                    },
+                    EnumVariantInitIr::Tuple(es) => EnumPayloadAbs {
+                        tuple: es
+                            .iter()
+                            .map(|e| self.eval_expr(e, locals, escaped, return_val))
+                            .collect(),
+                        fields: BTreeMap::new(),
+                    },
                     EnumVariantInitIr::Struct(fs) => {
-                        for (_, e) in fs {
-                            let v = self.eval_expr(e, locals, escaped, return_val);
-                            v.collect_rels(&mut rels);
+                        let mut map = BTreeMap::new();
+                        for (k, e) in fs {
+                            map.insert(k.clone(), self.eval_expr(e, locals, escaped, return_val));
+                        }
+                        EnumPayloadAbs {
+                            tuple: Vec::new(),
+                            fields: map,
                         }
                     }
-                }
-                if rels.is_empty() {
+                };
+                if payload.tuple.iter().all(|v| *v == AbsVal::Other)
+                    && payload.fields.values().all(|v| *v == AbsVal::Other)
+                {
                     AbsVal::Other
                 } else {
-                    AbsVal::Composite(rels)
+                    let mut map = BTreeMap::new();
+                    map.insert(variant.clone(), payload);
+                    AbsVal::Enum(map)
                 }
             }
             ExprIrKind::FieldAccess { base, field } => {
                 let b = self.eval_expr(base, locals, escaped, return_val);
-                if let AbsVal::Struct(mut map) = b {
+                let out = if let AbsVal::Struct(mut map) = b {
                     map.remove(field).unwrap_or(AbsVal::Other)
                 } else {
                     AbsVal::Other
+                };
+                if out == AbsVal::Other && is_rel_like_type(&expr.ty) {
+                    AbsVal::Rel(RelInfo::implicit_empty())
+                } else {
+                    out
                 }
             }
             ExprIrKind::TupleAccess { base, index } => {
                 let b = self.eval_expr(base, locals, escaped, return_val);
-                if let AbsVal::Tuple(mut ts) = b
+                let out = if let AbsVal::Tuple(mut ts) = b
                     && *index < ts.len()
                 {
                     ts.swap_remove(*index)
                 } else {
                     AbsVal::Other
+                };
+                if out == AbsVal::Other && is_rel_like_type(&expr.ty) {
+                    AbsVal::Rel(RelInfo::implicit_empty())
+                } else {
+                    out
                 }
             }
             ExprIrKind::Unary { expr: inner, .. }
@@ -588,10 +901,14 @@ impl<'a> Analyzer<'a> {
                 let _ = self.eval_expr(inner, locals, escaped, return_val);
                 AbsVal::Other
             }
-            ExprIrKind::Binary { left, right, .. } => {
-                let _ = self.eval_expr(left, locals, escaped, return_val);
-                let _ = self.eval_expr(right, locals, escaped, return_val);
-                AbsVal::Other
+            ExprIrKind::Binary { op, left, right } => {
+                let lv = self.eval_expr(left, locals, escaped, return_val);
+                let rv = self.eval_expr(right, locals, escaped, return_val);
+                if matches!(op, BinOp::Coalesce) {
+                    merge_val(lv, rv)
+                } else {
+                    AbsVal::Other
+                }
             }
             ExprIrKind::AddrOfPlace(lv) => {
                 if let Some(root) = lvalue_root_local(lv) {
@@ -599,8 +916,12 @@ impl<'a> Analyzer<'a> {
                     if let Some(v) = locals.get(&root).cloned() {
                         self.mark_all_val(&v);
                     }
+                    let mut set = BTreeSet::new();
+                    set.insert(root);
+                    AbsVal::Ptr(set)
+                } else {
+                    AbsVal::Other
                 }
-                AbsVal::Other
             }
             ExprIrKind::AddrOfValue(inner) => {
                 let v = self.eval_expr(inner, locals, escaped, return_val);
@@ -608,19 +929,43 @@ impl<'a> Analyzer<'a> {
                 AbsVal::Other
             }
             ExprIrKind::Deref(inner) => {
-                let _ = self.eval_expr(inner, locals, escaped, return_val);
-                if matches!(expr.ty, Type::Rel(_)) {
+                let pv = self.eval_expr(inner, locals, escaped, return_val);
+                let mut targets = BTreeSet::new();
+                pv.collect_ptrs(&mut targets);
+                if !targets.is_empty() {
+                    let mut merged = AbsVal::Bottom;
+                    for tid in targets {
+                        let v = locals.get(&tid).cloned().unwrap_or(AbsVal::Other);
+                        merged = merge_val(merged, v);
+                    }
+                    if let AbsVal::Rel(mut r) = merged {
+                        r.shape = RelShape::Implicit;
+                        return AbsVal::Rel(r);
+                    }
+                    return merged;
+                }
+                if is_rel_like_type(&expr.ty) {
                     AbsVal::Rel(RelInfo::implicit_empty())
                 } else {
                     AbsVal::Other
                 }
             }
             ExprIrKind::QueryCallback(cb) => AbsVal::Callback(summarize_callback(cb, locals)),
-            ExprIrKind::Lambda { body, .. } => {
-                let mut fn_locals = locals.clone();
-                let mut fn_ret = None;
-                let _ = self.eval_expr(body, &mut fn_locals, escaped, &mut fn_ret);
-                AbsVal::Other
+            ExprIrKind::Lambda {
+                param,
+                body,
+                captures,
+                ..
+            } => {
+                let mut env = BTreeMap::new();
+                for cid in captures {
+                    if let Some(v) = locals.get(cid)
+                        && *v != AbsVal::Other
+                    {
+                        env.insert(*cid, v.clone());
+                    }
+                }
+                AbsVal::Closures(vec![ClosureAbs { param, body, env }])
             }
             ExprIrKind::Block(b) => self
                 .eval_block(b, locals, escaped, return_val)
@@ -637,7 +982,13 @@ impl<'a> Analyzer<'a> {
                 let ev = else_expr
                     .as_ref()
                     .map(|e| self.eval_expr(e, &mut else_locals, escaped, return_val));
-                merge_locals(locals, then_locals, else_locals);
+                let then_div = tv == Some(AbsVal::Bottom);
+                let else_div = ev == Some(AbsVal::Bottom);
+                match (then_div, else_div) {
+                    (true, false) => *locals = else_locals,
+                    (false, true) => *locals = then_locals,
+                    _ => merge_locals(locals, then_locals, else_locals),
+                }
                 match (tv, ev) {
                     (Some(a), Some(b)) => merge_val(a, b),
                     (Some(a), None) => a,
@@ -660,7 +1011,13 @@ impl<'a> Analyzer<'a> {
                 let ev = else_expr
                     .as_ref()
                     .map(|e| self.eval_expr(e, &mut else_locals, escaped, return_val));
-                merge_locals(locals, then_locals, else_locals);
+                let then_div = tv == Some(AbsVal::Bottom);
+                let else_div = ev == Some(AbsVal::Bottom);
+                match (then_div, else_div) {
+                    (true, false) => *locals = else_locals,
+                    (false, true) => *locals = then_locals,
+                    _ => merge_locals(locals, then_locals, else_locals),
+                }
                 match (tv, ev) {
                     (Some(a), Some(b)) => merge_val(a, b),
                     (Some(a), None) => a,
@@ -698,11 +1055,22 @@ impl<'a> Analyzer<'a> {
                 out.unwrap_or(AbsVal::Other)
             }
             ExprIrKind::While { cond, body } => {
-                let _ = self.eval_expr(cond, locals, escaped, return_val);
                 let before = locals.clone();
-                let mut body_locals = locals.clone();
-                let _ = self.eval_block(body, &mut body_locals, escaped, return_val);
-                merge_locals(locals, before, body_locals);
+                let err_base = self.errors.len();
+                let mut cur = locals.clone();
+                for _ in 0..32 {
+                    self.errors.truncate(err_base);
+                    let mut iter_locals = cur.clone();
+                    let _ = self.eval_expr(cond, &mut iter_locals, escaped, return_val);
+                    let _ = self.eval_block(body, &mut iter_locals, escaped, return_val);
+                    let mut next = HashMap::new();
+                    merge_locals(&mut next, before.clone(), iter_locals);
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                *locals = cur;
                 AbsVal::Other
             }
             ExprIrKind::For {
@@ -710,53 +1078,133 @@ impl<'a> Analyzer<'a> {
                 iter,
                 body,
             } => {
-                let _ = self.eval_expr(iter, locals, escaped, return_val);
+                let iv = self.eval_expr(iter, locals, escaped, return_val);
+                let elem_val = match iv {
+                    AbsVal::List(e) => *e,
+                    AbsVal::Composite(rels) => {
+                        let mut acc = AbsVal::Bottom;
+                        for r in rels {
+                            acc = merge_val(acc, AbsVal::Rel(r));
+                        }
+                        if acc == AbsVal::Bottom {
+                            AbsVal::Other
+                        } else {
+                            acc
+                        }
+                    }
+                    AbsVal::Other => AbsVal::Other,
+                    _ => AbsVal::Other,
+                };
+                if elem_val == AbsVal::Bottom {
+                    return AbsVal::Other;
+                }
                 let before = locals.clone();
-                let mut body_locals = locals.clone();
-                self.bind_pattern(pattern, AbsVal::Other, &mut body_locals);
-                let _ = self.eval_block(body, &mut body_locals, escaped, return_val);
-                merge_locals(locals, before, body_locals);
+                let err_base = self.errors.len();
+                let mut cur = locals.clone();
+                for _ in 0..32 {
+                    self.errors.truncate(err_base);
+                    let mut iter_locals = cur.clone();
+                    self.bind_pattern(pattern, elem_val.clone(), &mut iter_locals);
+                    let _ = self.eval_block(body, &mut iter_locals, escaped, return_val);
+                    let mut next = HashMap::new();
+                    merge_locals(&mut next, before.clone(), iter_locals);
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                *locals = cur;
                 AbsVal::Other
             }
             ExprIrKind::Call { callee, arg } => {
                 let cv = self.eval_expr(callee, locals, escaped, return_val);
                 let av = self.eval_expr(arg, locals, escaped, return_val);
-                if let AbsVal::Fn(fid) = cv
-                    && let Some(func) = self.fns.get(&fid).copied()
-                    && self.call_stack.insert(fid)
-                {
-                    let mut fn_locals = HashMap::new();
-                    let mut fn_escaped = HashSet::new();
-                    let mut fn_ret = None;
-                    self.bind_pattern(&func.param, av, &mut fn_locals);
-                    let tail = self.eval_block(
-                        &func.body,
-                        &mut fn_locals,
-                        &mut fn_escaped,
-                        &mut fn_ret,
-                    );
-                    self.call_stack.remove(&fid);
-                    return match (fn_ret, tail) {
-                        (Some(r), Some(t)) => merge_val(r, t),
-                        (Some(r), None) => r,
-                        (None, Some(t)) => t,
-                        (None, None) => AbsVal::Other,
+                if let AbsVal::Fn(fid) = cv {
+                    // Pointer arguments refer to the caller's LocalId namespace; taint them
+                    // conservatively since the callee may mutate through them.
+                    let mut passed_ptrs = BTreeSet::new();
+                    av.collect_ptrs(&mut passed_ptrs);
+                    for pid in passed_ptrs {
+                        if let Some(prev) = locals.remove(&pid) {
+                            locals.insert(pid, taint_escaped_val(prev));
+                        }
+                    }
+                    return self.eval_fn_call(fid, strip_ptrs(av));
+                }
+                if let AbsVal::Closures(cls) = cv {
+                    let mut passed_ptrs = BTreeSet::new();
+                    av.collect_ptrs(&mut passed_ptrs);
+                    for pid in passed_ptrs {
+                        if let Some(prev) = locals.remove(&pid) {
+                            locals.insert(pid, taint_escaped_val(prev));
+                        }
+                    }
+                    let mut out = AbsVal::Bottom;
+                    for cl in cls {
+                        let r = self.eval_closure_call(cl, av.clone());
+                        out = merge_val(out, r);
+                    }
+                    return if out == AbsVal::Bottom {
+                        AbsVal::Other
+                    } else {
+                        out
                     };
                 }
                 self.mark_all_val(&av);
-                let preserves_rels = matches!(
-                    callee.kind,
-                    ExprIrKind::EnumTupleCtor { .. }
-                        | ExprIrKind::Builtin(BuiltinFn::Append | BuiltinFn::Concat)
-                );
-                if preserves_rels && av.has_rels() {
-                    let mut rels = Vec::new();
-                    av.collect_rels(&mut rels);
-                    AbsVal::Composite(rels)
-                } else if matches!(expr.ty, Type::Rel(_) | Type::First(_) | Type::One(_)) {
-                    AbsVal::Rel(RelInfo::implicit_empty())
-                } else {
-                    AbsVal::Other
+                match &callee.kind {
+                    ExprIrKind::EnumTupleCtor { variant, .. } => {
+                        let tuple = match av {
+                            AbsVal::Tuple(ts) => ts,
+                            other => vec![other],
+                        };
+                        if tuple.iter().all(|v| *v == AbsVal::Other) {
+                            AbsVal::Other
+                        } else {
+                            let mut map = BTreeMap::new();
+                            map.insert(
+                                variant.clone(),
+                                EnumPayloadAbs {
+                                    tuple,
+                                    fields: BTreeMap::new(),
+                                },
+                            );
+                            AbsVal::Enum(map)
+                        }
+                    }
+                    ExprIrKind::Builtin(BuiltinFn::Append) => {
+                        if let AbsVal::Tuple(mut ts) = av
+                            && ts.len() == 2
+                        {
+                            let item = ts.pop().unwrap();
+                            let list = ts.pop().unwrap();
+                            let prev = match list {
+                                AbsVal::List(e) => *e,
+                                other => other,
+                            };
+                            AbsVal::List(Box::new(merge_val(prev, item)))
+                        } else {
+                            AbsVal::Other
+                        }
+                    }
+                    ExprIrKind::Builtin(BuiltinFn::Concat) => {
+                        if let AbsVal::Tuple(mut ts) = av
+                            && ts.len() == 2
+                        {
+                            let r = match ts.pop().unwrap() {
+                                AbsVal::List(e) => *e,
+                                other => other,
+                            };
+                            let l = match ts.pop().unwrap() {
+                                AbsVal::List(e) => *e,
+                                other => other,
+                            };
+                            AbsVal::List(Box::new(merge_val(l, r)))
+                        } else {
+                            AbsVal::Other
+                        }
+                    }
+                    _ if is_rel_like_type(&expr.ty) => AbsVal::Rel(RelInfo::implicit_empty()),
+                    _ => AbsVal::Other,
                 }
             }
             ExprIrKind::RelOp { base, op } => {
@@ -775,6 +1223,7 @@ impl<'a> Analyzer<'a> {
             ExprIrKind::Insert { base, source } => {
                 let bv = self.eval_expr(base, locals, escaped, return_val);
                 let table = match bv {
+                    AbsVal::Bottom => None,
                     AbsVal::Rel(RelInfo {
                         origin: RelOrigin::Base { table, filtered: false },
                         ..
@@ -791,10 +1240,11 @@ impl<'a> Analyzer<'a> {
                 match source {
                     InsertSourceIr::Values(cb) => {
                         let empty_rows = HashMap::new();
+                        let empty_sum = summarize_callback(cb, locals);
                         if let ScalarIrKind::RecordLit(items) = &cb.body.kind {
                             for (col, val) in items {
                                 supplied.insert(col.clone());
-                                self.mark_scalar(val, cb, &empty_rows, locals);
+                                self.mark_scalar(val, cb, &empty_sum, &empty_rows, locals);
                             }
                         }
                     }
@@ -886,7 +1336,14 @@ impl<'a> Analyzer<'a> {
                         };
                         (r, tbl)
                     }
-                    _ => (RelInfo::implicit_empty(), None),
+                    AbsVal::Bottom => (RelInfo::implicit_empty(), None),
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            self.current_span,
+                            "`update` can only target a filtered imported base table",
+                        ));
+                        (RelInfo::implicit_empty(), None)
+                    }
                 };
                 if let ExprIrKind::QueryCallback(cb) = &updater.kind {
                     if is_inline_empty_updater(&cb.body) {
@@ -903,7 +1360,19 @@ impl<'a> Analyzer<'a> {
                         && let Some(lit) = cb_sum.literal
                     {
                         let rows = single_row_map(&lit.param, &base_rel);
-                        self.check_and_mark_updater(&lit.body, lit, tbl_name, &rows, locals);
+                        let expected_base = match &lit.param {
+                            QueryParamIr::Row(r) => Some(*r),
+                            _ => None,
+                        };
+                        self.check_and_mark_updater(
+                            &lit.body,
+                            lit,
+                            cb_sum,
+                            tbl_name,
+                            expected_base,
+                            &rows,
+                            locals,
+                        );
                     } else if let AbsVal::Callback(cb_sum) = &uv {
                         for f in &cb_sum.single_fields {
                             self.mark_field(&base_rel, f);
@@ -940,7 +1409,14 @@ impl<'a> Analyzer<'a> {
                         };
                         (r, tbl)
                     }
-                    _ => (RelInfo::implicit_empty(), None),
+                    AbsVal::Bottom => (RelInfo::implicit_empty(), None),
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            self.current_span,
+                            "`update_from_join` can only target a single imported base table",
+                        ));
+                        (RelInfo::implicit_empty(), None)
+                    }
                 };
                 let sv = self.eval_expr(source, locals, escaped, return_val);
                 let src_rel = match sv {
@@ -964,7 +1440,19 @@ impl<'a> Analyzer<'a> {
                         && let Some(lit) = cb_sum.literal
                     {
                         let rows = pair_row_map(&lit.param, &base_rel, &src_rel);
-                        self.check_and_mark_updater(&lit.body, lit, tbl_name, &rows, locals);
+                        let expected_base = match &lit.param {
+                            QueryParamIr::Tuple(rs) if rs.len() == 2 => Some(rs[0]),
+                            _ => None,
+                        };
+                        self.check_and_mark_updater(
+                            &lit.body,
+                            lit,
+                            cb_sum,
+                            tbl_name,
+                            expected_base,
+                            &rows,
+                            locals,
+                        );
                     } else if let AbsVal::Callback(cb_sum) = &uv {
                         for f in &cb_sum.pair_fields.0 {
                             self.mark_field(&base_rel, f);
@@ -1006,7 +1494,14 @@ impl<'a> Analyzer<'a> {
                             None
                         }
                     },
-                    _ => None,
+                    AbsVal::Bottom => None,
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            self.current_span,
+                            "`delete` can only target a filtered imported base table",
+                        ));
+                        None
+                    }
                 };
                 if let Some(ref tbl_name) = table {
                     self.mark_table(tbl_name);
@@ -1074,7 +1569,19 @@ impl<'a> Analyzer<'a> {
                             && let Some(lit) = cb_sum.literal
                         {
                             let rows = pair_row_map(&lit.param, &tbl_rel, &tbl_rel);
-                            self.check_and_mark_updater(&lit.body, lit, tbl_name, &rows, locals);
+                            let expected_base = match &lit.param {
+                                QueryParamIr::Tuple(rs) if rs.len() == 2 => Some(rs[0]),
+                                _ => None,
+                            };
+                            self.check_and_mark_updater(
+                                &lit.body,
+                                lit,
+                                cb_sum,
+                                tbl_name,
+                                expected_base,
+                                &rows,
+                                locals,
+                            );
                         } else if let AbsVal::Callback(cb_sum) = &uv {
                             for f in &cb_sum.pair_fields.0 {
                                 self.mark_field(&tbl_rel, f);
@@ -1143,6 +1650,98 @@ impl<'a> Analyzer<'a> {
             | ExprIrKind::Assert { .. }
             | ExprIrKind::AssertErr { .. } => AbsVal::Other,
         }
+    }
+
+    fn eval_fn_call(&mut self, fid: FnId, av: AbsVal<'a>) -> AbsVal<'a> {
+        if let Some(active) = self.active_fns.get_mut(&fid) {
+            let prev_arg = std::mem::replace(&mut active.arg, AbsVal::Bottom);
+            active.arg = merge_val(prev_arg, av);
+            active.reentered = true;
+            return active.ret.clone();
+        }
+        let Some(func) = self.fns.get(&fid).copied() else {
+            self.mark_all_val(&av);
+            return AbsVal::Other;
+        };
+        let mut cur_arg = av;
+        let mut cur_ret = AbsVal::Bottom;
+        let err_base = self.errors.len();
+        for _ in 0..16 {
+            self.errors.truncate(err_base);
+            self.active_fns.insert(
+                fid,
+                ActiveCall {
+                    arg: cur_arg.clone(),
+                    ret: cur_ret.clone(),
+                    reentered: false,
+                },
+            );
+            let mut fn_locals = HashMap::new();
+            let mut fn_escaped = HashSet::new();
+            let mut fn_ret = None;
+            self.bind_pattern(&func.param, cur_arg.clone(), &mut fn_locals);
+            let tail = self.eval_block(&func.body, &mut fn_locals, &mut fn_escaped, &mut fn_ret);
+            let active = self.active_fns.remove(&fid).unwrap();
+            let iter_ret = match (fn_ret, tail) {
+                (Some(r), Some(t)) => merge_val(r, t),
+                (Some(r), None) => r,
+                (None, Some(t)) => t,
+                (None, None) => AbsVal::Other,
+            };
+            let next_ret = merge_val(cur_ret.clone(), iter_ret);
+            if !active.reentered || (active.arg == cur_arg && next_ret == cur_ret) {
+                return if next_ret == AbsVal::Bottom {
+                    AbsVal::Other
+                } else {
+                    next_ret
+                };
+            }
+            cur_arg = active.arg;
+            cur_ret = next_ret;
+        }
+        cur_ret
+    }
+
+    fn eval_closure_call(&mut self, cl: ClosureAbs<'a>, av: AbsVal<'a>) -> AbsVal<'a> {
+        let key = std::ptr::from_ref(cl.body);
+        if let Some(active) = self.active_lambdas.get_mut(&key) {
+            let prev_arg = std::mem::replace(&mut active.arg, AbsVal::Bottom);
+            active.arg = merge_val(prev_arg, av);
+            active.reentered = true;
+            return active.ret.clone();
+        }
+        let mut cur_arg = av;
+        let mut cur_ret = AbsVal::Bottom;
+        let err_base = self.errors.len();
+        for _ in 0..16 {
+            self.errors.truncate(err_base);
+            self.active_lambdas.insert(
+                key,
+                ActiveCall {
+                    arg: cur_arg.clone(),
+                    ret: cur_ret.clone(),
+                    reentered: false,
+                },
+            );
+            let mut fn_locals: HashMap<LocalId, AbsVal<'a>> =
+                cl.env.iter().map(|(k, v)| (*k, v.clone())).collect();
+            let mut fn_escaped = HashSet::new();
+            let mut fn_ret = None;
+            self.bind_pattern(cl.param, cur_arg.clone(), &mut fn_locals);
+            let tail = self.eval_expr(cl.body, &mut fn_locals, &mut fn_escaped, &mut fn_ret);
+            let active = self.active_lambdas.remove(&key).unwrap();
+            let iter_ret = match fn_ret {
+                Some(r) => merge_val(r, tail),
+                None => tail,
+            };
+            let next_ret = merge_val(cur_ret.clone(), iter_ret);
+            if !active.reentered || (active.arg == cur_arg && next_ret == cur_ret) {
+                return next_ret;
+            }
+            cur_arg = active.arg;
+            cur_ret = next_ret;
+        }
+        cur_ret
     }
 
     fn eval_rel_op(
@@ -1283,7 +1882,7 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(lit) = cb.literal {
                     let rows = single_row_map(&lit.param, base);
-                    self.mark_scalar(&lit.body, lit, &rows, locals);
+                    self.mark_scalar(&lit.body, lit, cb, &rows, locals);
                 } else {
                     for f in &cb.single_fields {
                         self.mark_field(base, f);
@@ -1309,7 +1908,7 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(lit) = cb.literal {
                     let rows = pair_row_map(&lit.param, left, right);
-                    self.mark_scalar(&lit.body, lit, &rows, locals);
+                    self.mark_scalar(&lit.body, lit, cb, &rows, locals);
                 } else {
                     for f in &cb.pair_fields.0 {
                         self.mark_field(left, f);
@@ -1336,7 +1935,7 @@ impl<'a> Analyzer<'a> {
             AbsVal::Callback(cb) => {
                 if let Some(lit) = cb.literal {
                     let rows = single_row_map(&lit.param, base);
-                    self.eval_proj_scalar(&lit.body, lit, &rows, locals)
+                    self.eval_proj_scalar(&lit.body, lit, cb, &rows, locals)
                 } else {
                     self.mark_all(base);
                     RelInfo {
@@ -1368,7 +1967,7 @@ impl<'a> Analyzer<'a> {
             AbsVal::Callback(cb) => {
                 if let Some(lit) = cb.literal {
                     let rows = pair_row_map(&lit.param, left, right);
-                    self.eval_proj_scalar(&lit.body, lit, &rows, locals)
+                    self.eval_proj_scalar(&lit.body, lit, cb, &rows, locals)
                 } else {
                     self.mark_all(left);
                     self.mark_all(right);
@@ -1395,6 +1994,7 @@ impl<'a> Analyzer<'a> {
         &mut self,
         s: &ScalarIr,
         cb: &QueryCallbackIr,
+        cb_sum: &CallbackSummary<'a>,
         rows: &HashMap<RowId, &RelInfo>,
         locals: &HashMap<LocalId, AbsVal<'a>>,
     ) -> RelInfo {
@@ -1402,7 +2002,7 @@ impl<'a> Analyzer<'a> {
             ScalarIrKind::RecordLit(items) => {
                 let mut cols = BTreeMap::new();
                 for (name, expr) in items {
-                    self.mark_scalar(expr, cb, rows, locals);
+                    self.mark_scalar(expr, cb, cb_sum, rows, locals);
                     let origins = match &expr.kind {
                         ScalarIrKind::Col { row, field } => rows
                             .get(row)
@@ -1429,7 +2029,7 @@ impl<'a> Analyzer<'a> {
                 removes,
                 renames,
             } => {
-                let mut info = self.eval_proj_scalar(base, cb, rows, locals);
+                let mut info = self.eval_proj_scalar(base, cb, cb_sum, rows, locals);
                 let orig = info.cols.clone();
                 for rem in removes {
                     info.cols.remove(rem);
@@ -1443,7 +2043,7 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 for (k, expr) in assigns {
-                    self.mark_scalar(expr, cb, rows, locals);
+                    self.mark_scalar(expr, cb, cb_sum, rows, locals);
                     let origins = match &expr.kind {
                         ScalarIrKind::Col { row, field } => rows
                             .get(row)
@@ -1456,8 +2056,79 @@ impl<'a> Analyzer<'a> {
                 }
                 info
             }
+            ScalarIrKind::CallbackCall { capture, args } => {
+                if let Some(callee) = cb_sum.lookup_capture(cb, *capture, locals) {
+                    if args.len() == 1
+                        && let ScalarIrKind::Row(rid) = args[0].kind
+                        && let Some(r) = rows.get(&rid)
+                    {
+                        if let Some(lit) = callee.literal {
+                            let inner_rows = single_row_map(&lit.param, r);
+                            return self.eval_proj_scalar(&lit.body, lit, callee, &inner_rows, locals);
+                        }
+                        if callee.reads_all {
+                            self.mark_all(r);
+                        } else {
+                            for f in &callee.single_fields {
+                                self.mark_field(r, f);
+                            }
+                        }
+                        return RelInfo {
+                            cols: BTreeMap::new(),
+                            shape: if callee.explicit_proj {
+                                RelShape::Explicit
+                            } else {
+                                RelShape::Implicit
+                            },
+                            origin: RelOrigin::Derived,
+                        };
+                    }
+                    if args.len() == 2
+                        && let (ScalarIrKind::Row(l), ScalarIrKind::Row(rr)) =
+                            (args[0].kind.clone(), args[1].kind.clone())
+                        && let (Some(lr), Some(rr_info)) = (rows.get(&l), rows.get(&rr))
+                    {
+                        if let Some(lit) = callee.literal {
+                            let inner_rows = pair_row_map(&lit.param, lr, rr_info);
+                            return self.eval_proj_scalar(&lit.body, lit, callee, &inner_rows, locals);
+                        }
+                        if callee.reads_all {
+                            self.mark_all(lr);
+                            self.mark_all(rr_info);
+                        } else {
+                            for f in &callee.pair_fields.0 {
+                                self.mark_field(lr, f);
+                            }
+                            for f in &callee.pair_fields.1 {
+                                self.mark_field(rr_info, f);
+                            }
+                        }
+                        return RelInfo {
+                            cols: BTreeMap::new(),
+                            shape: if callee.explicit_proj {
+                                RelShape::Explicit
+                            } else {
+                                RelShape::Implicit
+                            },
+                            origin: RelOrigin::Derived,
+                        };
+                    }
+                }
+                self.mark_scalar(s, cb, cb_sum, rows, locals);
+                RelInfo::implicit_empty()
+            }
+            ScalarIrKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.mark_scalar(cond, cb, cb_sum, rows, locals);
+                let t = self.eval_proj_scalar(then_expr, cb, cb_sum, rows, locals);
+                let e = self.eval_proj_scalar(else_expr, cb, cb_sum, rows, locals);
+                t.merge(e)
+            }
             _ => {
-                self.mark_scalar(s, cb, rows, locals);
+                self.mark_scalar(s, cb, cb_sum, rows, locals);
                 RelInfo::implicit_empty()
             }
         }
@@ -1467,6 +2138,7 @@ impl<'a> Analyzer<'a> {
         &mut self,
         s: &ScalarIr,
         cb: &QueryCallbackIr,
+        cb_sum: &CallbackSummary<'a>,
         rows: &HashMap<RowId, &RelInfo>,
         locals: &HashMap<LocalId, AbsVal<'a>>,
     ) {
@@ -1485,44 +2157,42 @@ impl<'a> Analyzer<'a> {
             ScalarIrKind::Unary { expr, .. }
             | ScalarIrKind::IsUnknown(expr)
             | ScalarIrKind::Cast { expr, .. } => {
-                self.mark_scalar(expr, cb, rows, locals);
+                self.mark_scalar(expr, cb, cb_sum, rows, locals);
             }
             ScalarIrKind::Binary { left, right, .. } => {
-                self.mark_scalar(left, cb, rows, locals);
-                self.mark_scalar(right, cb, rows, locals);
+                self.mark_scalar(left, cb, cb_sum, rows, locals);
+                self.mark_scalar(right, cb, cb_sum, rows, locals);
             }
             ScalarIrKind::InList { expr, items } => {
-                self.mark_scalar(expr, cb, rows, locals);
+                self.mark_scalar(expr, cb, cb_sum, rows, locals);
                 for it in items {
-                    self.mark_scalar(it, cb, rows, locals);
+                    self.mark_scalar(it, cb, cb_sum, rows, locals);
                 }
             }
             ScalarIrKind::InCapture { expr, .. } | ScalarIrKind::InParam { expr, .. } => {
-                self.mark_scalar(expr, cb, rows, locals);
+                self.mark_scalar(expr, cb, cb_sum, rows, locals);
             }
             ScalarIrKind::If {
                 cond,
                 then_expr,
                 else_expr,
             } => {
-                self.mark_scalar(cond, cb, rows, locals);
-                self.mark_scalar(then_expr, cb, rows, locals);
-                self.mark_scalar(else_expr, cb, rows, locals);
+                self.mark_scalar(cond, cb, cb_sum, rows, locals);
+                self.mark_scalar(then_expr, cb, cb_sum, rows, locals);
+                self.mark_scalar(else_expr, cb, cb_sum, rows, locals);
             }
             ScalarIrKind::HostCall { args, .. } | ScalarIrKind::WindowCall { args, .. } => {
                 for a in args {
-                    self.mark_scalar(a, cb, rows, locals);
+                    self.mark_scalar(a, cb, cb_sum, rows, locals);
                 }
             }
             ScalarIrKind::Agg { arg, .. } => {
                 if let Some(a) = arg {
-                    self.mark_scalar(a, cb, rows, locals);
+                    self.mark_scalar(a, cb, cb_sum, rows, locals);
                 }
             }
             ScalarIrKind::CallbackCall { capture, args } => {
-                if let Some(cap) = cb.captures.iter().find(|c| c.index == *capture)
-                    && let Some(AbsVal::Callback(callee)) = locals.get(&cap.local)
-                {
+                if let Some(callee) = cb_sum.lookup_capture(cb, *capture, locals) {
                     if args.len() == 1
                         && let ScalarIrKind::Row(rid) = args[0].kind
                         && let Some(r) = rows.get(&rid)
@@ -1556,33 +2226,45 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 for a in args {
-                    self.mark_scalar(a, cb, rows, locals);
+                    self.mark_scalar(a, cb, cb_sum, rows, locals);
                 }
             }
             ScalarIrKind::RecordLit(items) => {
                 for (_, e) in items {
-                    self.mark_scalar(e, cb, rows, locals);
+                    self.mark_scalar(e, cb, cb_sum, rows, locals);
                 }
             }
             ScalarIrKind::RecordUpdate { base, assigns, .. } => {
-                self.mark_scalar(base, cb, rows, locals);
+                self.mark_scalar(base, cb, cb_sum, rows, locals);
                 for (_, e) in assigns {
-                    self.mark_scalar(e, cb, rows, locals);
+                    self.mark_scalar(e, cb, cb_sum, rows, locals);
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_and_mark_updater(
         &mut self,
         scalar: &'a ScalarIr,
         cb: &'a QueryCallbackIr,
+        cb_sum: &CallbackSummary<'a>,
         table: &str,
+        expected_base: Option<RowId>,
         rows: &HashMap<RowId, &RelInfo>,
         locals: &HashMap<LocalId, AbsVal<'a>>,
     ) {
         match &scalar.kind {
-            ScalarIrKind::Row(_) => {}
+            ScalarIrKind::Row(rid) => {
+                if let Some(exp) = expected_base
+                    && *rid != exp
+                {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        "`update` callback must update the target/existing row (first parameter)",
+                    ));
+                }
+            }
             ScalarIrKind::RecordUpdate {
                 base,
                 assigns,
@@ -1619,23 +2301,71 @@ impl<'a> Analyzer<'a> {
                         .entry(table.to_string())
                         .or_default()
                         .insert(col.clone());
-                    self.mark_scalar(expr, cb, rows, locals);
+                    self.mark_scalar(expr, cb, cb_sum, rows, locals);
                 }
-                self.check_and_mark_updater(base, cb, table, rows, locals);
+                self.check_and_mark_updater(base, cb, cb_sum, table, expected_base, rows, locals);
             }
             ScalarIrKind::CallbackCall { capture, args } => {
-                if let Some(cap) = cb.captures.iter().find(|c| c.index == *capture)
-                    && let Some(AbsVal::Callback(callee)) = locals.get(&cap.local)
-                    && let Some(lit) = callee.literal
-                {
-                    let fallback = RelInfo::implicit_empty();
-                    let inner_rows = single_row_map(&lit.param, rows.values().next().copied().unwrap_or(&fallback));
-                    self.check_and_mark_updater(&lit.body, lit, table, &inner_rows, locals);
-                } else {
-                    for arg in args {
-                        if !matches!(arg.kind, ScalarIrKind::Row(_)) {
-                            self.mark_scalar(arg, cb, rows, locals);
+                if let Some(callee) = cb_sum.lookup_capture(cb, *capture, locals) {
+                    if args.len() == 2
+                        && let (ScalarIrKind::Row(l), ScalarIrKind::Row(r)) =
+                            (args[0].kind.clone(), args[1].kind.clone())
+                    {
+                        let fallback = RelInfo::implicit_empty();
+                        let lr = rows.get(&l).copied().unwrap_or(&fallback);
+                        let rr = rows.get(&r).copied().unwrap_or(&fallback);
+                        if let Some(lit) = callee.literal {
+                            let inner_rows = pair_row_map(&lit.param, lr, rr);
+                            let inner_exp = match (&lit.param, expected_base) {
+                                (QueryParamIr::Tuple(rs), Some(exp)) if rs.len() == 2 => {
+                                    if exp == l {
+                                        Some(rs[0])
+                                    } else if exp == r {
+                                        Some(rs[1])
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            self.check_and_mark_updater(
+                                &lit.body, lit, callee, table, inner_exp, &inner_rows, locals,
+                            );
+                        } else {
+                            for f in &callee.pair_fields.0 {
+                                self.mark_field(lr, f);
+                            }
+                            for f in &callee.pair_fields.1 {
+                                self.mark_field(rr, f);
+                            }
                         }
+                        return;
+                    }
+                    if args.len() == 1
+                        && let ScalarIrKind::Row(rid) = args[0].kind
+                    {
+                        let fallback = RelInfo::implicit_empty();
+                        let rinfo = rows.get(&rid).copied().unwrap_or(&fallback);
+                        if let Some(lit) = callee.literal {
+                            let inner_rows = single_row_map(&lit.param, rinfo);
+                            let inner_exp = match (&lit.param, expected_base) {
+                                (QueryParamIr::Row(ir), Some(exp)) if exp == rid => Some(*ir),
+                                _ => None,
+                            };
+                            self.check_and_mark_updater(
+                                &lit.body, lit, callee, table, inner_exp, &inner_rows, locals,
+                            );
+                        } else {
+                            for f in &callee.single_fields {
+                                self.mark_field(rinfo, f);
+                            }
+                        }
+                        return;
+                    }
+                }
+                for arg in args {
+                    if !matches!(arg.kind, ScalarIrKind::Row(_)) {
+                        self.mark_scalar(arg, cb, cb_sum, rows, locals);
                     }
                 }
             }
@@ -1691,16 +2421,50 @@ fn pair_row_map<'a>(
     map
 }
 
+fn is_explicit_proj_scalar(
+    s: &ScalarIr,
+    cb: &QueryCallbackIr,
+    locals: &HashMap<LocalId, AbsVal<'_>>,
+) -> bool {
+    match &s.kind {
+        ScalarIrKind::RecordLit(_) => true,
+        ScalarIrKind::RecordUpdate { base, .. } => is_explicit_proj_scalar(base, cb, locals),
+        ScalarIrKind::If {
+            then_expr,
+            else_expr,
+            ..
+        } => is_explicit_proj_scalar(then_expr, cb, locals)
+            && is_explicit_proj_scalar(else_expr, cb, locals),
+        ScalarIrKind::CallbackCall { capture, .. } => cb
+            .captures
+            .iter()
+            .find(|c| c.index == *capture)
+            .and_then(|cap| match locals.get(&cap.local) {
+                Some(AbsVal::Callback(callee)) => Some(callee.explicit_proj),
+                _ => None,
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn summarize_callback<'a>(
     cb: &'a QueryCallbackIr,
     locals: &HashMap<LocalId, AbsVal<'a>>,
 ) -> CallbackSummary<'a> {
+    let mut captured_cbs = BTreeMap::new();
+    for cap in &cb.captures {
+        if let Some(AbsVal::Callback(callee)) = locals.get(&cap.local) {
+            captured_cbs.insert(cap.index, callee.clone());
+        }
+    }
     let mut summary = CallbackSummary {
         literal: Some(cb),
+        captured_cbs,
         single_fields: BTreeSet::new(),
         pair_fields: (BTreeSet::new(), BTreeSet::new()),
         reads_all: false,
-        explicit_proj: matches!(cb.body.kind, ScalarIrKind::RecordLit(_)),
+        explicit_proj: is_explicit_proj_scalar(&cb.body, cb, locals),
     };
     collect_cb_fields(&cb.body, cb, locals, &mut summary);
     summary
@@ -1753,6 +2517,31 @@ fn collect_cb_fields<'a>(
                         _ => {}
                     }
                     return;
+                }
+                if args.len() == 2
+                    && let (ScalarIrKind::Row(l), ScalarIrKind::Row(r)) =
+                        (args[0].kind.clone(), args[1].kind.clone())
+                    && let QueryParamIr::Tuple(rs) = &cb.param
+                    && rs.len() == 2
+                {
+                    if rs[0] == l && rs[1] == r {
+                        out.pair_fields
+                            .0
+                            .extend(callee.pair_fields.0.iter().cloned());
+                        out.pair_fields
+                            .1
+                            .extend(callee.pair_fields.1.iter().cloned());
+                        return;
+                    }
+                    if rs[0] == r && rs[1] == l {
+                        out.pair_fields
+                            .0
+                            .extend(callee.pair_fields.1.iter().cloned());
+                        out.pair_fields
+                            .1
+                            .extend(callee.pair_fields.0.iter().cloned());
+                        return;
+                    }
                 }
             }
             for a in args {
@@ -1813,6 +2602,83 @@ fn lvalue_root_local(lv: &LValueIr) -> Option<LocalId> {
         LValueIr::Local(id) => Some(*id),
         LValueIr::Field { base, .. } => lvalue_root_local(base),
         LValueIr::Deref(_) => None,
+    }
+}
+
+fn eval_lvalue_read<'a>(lv: &LValueIr, locals: &HashMap<LocalId, AbsVal<'a>>) -> AbsVal<'a> {
+    match lv {
+        LValueIr::Local(id) => locals.get(id).cloned().unwrap_or(AbsVal::Other),
+        LValueIr::Field { base, field } => {
+            if let AbsVal::Struct(mut map) = eval_lvalue_read(base, locals) {
+                map.remove(field).unwrap_or(AbsVal::Other)
+            } else {
+                AbsVal::Other
+            }
+        }
+        LValueIr::Deref(_) => AbsVal::Other,
+    }
+}
+
+fn strip_ptrs<'a>(v: AbsVal<'a>) -> AbsVal<'a> {
+    match v {
+        AbsVal::Ptr(_) => AbsVal::Other,
+        AbsVal::List(e) => AbsVal::List(Box::new(strip_ptrs(*e))),
+        AbsVal::Tuple(ts) => AbsVal::Tuple(ts.into_iter().map(strip_ptrs).collect()),
+        AbsVal::Struct(fs) => {
+            AbsVal::Struct(fs.into_iter().map(|(k, val)| (k, strip_ptrs(val))).collect())
+        }
+        AbsVal::Enum(vs) => AbsVal::Enum(
+            vs.into_iter()
+                .map(|(k, p)| {
+                    (
+                        k,
+                        EnumPayloadAbs {
+                            tuple: p.tuple.into_iter().map(strip_ptrs).collect(),
+                            fields: p
+                                .fields
+                                .into_iter()
+                                .map(|(fk, fv)| (fk, strip_ptrs(fv)))
+                                .collect(),
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn taint_escaped_val<'a>(v: AbsVal<'a>) -> AbsVal<'a> {
+    match v {
+        AbsVal::Rel(mut r) => {
+            r.shape = RelShape::Implicit;
+            if let RelOrigin::Base {
+                ref mut filtered, ..
+            } = r.origin
+            {
+                *filtered = false;
+            }
+            AbsVal::Rel(r)
+        }
+        AbsVal::Mod {
+            is_insert,
+            has_on_conflict,
+            has_returning,
+            ..
+        } => AbsVal::Mod {
+            table: None,
+            is_insert,
+            has_on_conflict,
+            has_returning,
+        },
+        AbsVal::Callback(mut c) => {
+            c.literal = None;
+            c.captured_cbs.clear();
+            c.reads_all = true;
+            c.explicit_proj = false;
+            AbsVal::Callback(c)
+        }
+        other => other,
     }
 }
 

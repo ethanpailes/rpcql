@@ -483,7 +483,6 @@ CREATE TEMP TABLE copy_tbl LIKE base;
 }
 
 #[test]
-#[ignore = "BUG: ALTER COLUMN SET DATA TYPE never adds, updates, or clears TableSchema.custom_types for ENUM columns (ddl.rs:182-194)"]
 fn bug_ddl_alter_column_set_data_type_updates_custom_types() {
     let ddl = r#"
 CREATE TYPE ea AS ENUM ('x');
@@ -505,14 +504,12 @@ ALTER TABLE t ALTER COLUMN c SET DATA TYPE eb;
 }
 
 #[test]
-#[ignore = "BUG: ALTER TABLE ADD COLUMN without IF NOT EXISTS silently overwrites an existing column instead of erroring (ddl.rs:100-119)"]
 fn bug_ddl_add_column_without_if_not_exists_rejects_duplicate() {
     let res = PgDialect.load_schema_ddl("CREATE TABLE t (id INT); ALTER TABLE t ADD COLUMN ID TEXT;");
     assert!(res.is_err(), "expected duplicate column error, got: {res:?}");
 }
 
 #[test]
-#[ignore = "BUG: ALTER TABLE RENAME TO silently overwrites an existing target table instead of erroring (ddl.rs:161-171)"]
 fn bug_ddl_rename_table_to_existing_rejects_collision() {
     let res = PgDialect.load_schema_ddl(
         "CREATE TABLE a (x INT); CREATE TABLE b (y TEXT); ALTER TABLE a RENAME TO b;",
@@ -521,7 +518,6 @@ fn bug_ddl_rename_table_to_existing_rejects_collision() {
 }
 
 #[test]
-#[ignore = "BUG: ALTER TABLE RENAME COLUMN silently overwrites an existing target column instead of erroring (ddl.rs:138-159)"]
 fn bug_ddl_rename_column_to_existing_rejects_collision() {
     let res = PgDialect.load_schema_ddl(
         "CREATE TABLE t (a INT, b TEXT); ALTER TABLE t RENAME COLUMN a TO b;",
@@ -530,14 +526,12 @@ fn bug_ddl_rename_column_to_existing_rejects_collision() {
 }
 
 #[test]
-#[ignore = "BUG: CREATE TABLE silently overwrites duplicate column names instead of erroring (ddl.rs:53-65)"]
 fn bug_ddl_create_table_duplicate_column_rejected() {
     let res = PgDialect.load_schema_ddl("CREATE TABLE t (id INT, ID TEXT);");
     assert!(res.is_err(), "expected duplicate column error, got: {res:?}");
 }
 
 #[test]
-#[ignore = "BUG: DROP TYPE is ignored so dropped ENUMs remain in custom_enums and pollute subsequent columns (ddl.rs:241)"]
 fn bug_ddl_drop_type_removes_custom_enum() {
     let ddl = r#"
 CREATE TYPE status AS ENUM ('open');
@@ -552,14 +546,12 @@ CREATE TABLE t (s status);
 }
 
 #[test]
-#[ignore = "BUG: CREATE TABLE ... LIKE missing silently creates an empty table instead of erroring (ddl.rs:43-51)"]
 fn bug_ddl_create_table_like_unknown_table_rejected() {
     let res = PgDialect.load_schema_ddl("CREATE TABLE copy_tbl LIKE does_not_exist;");
     assert!(res.is_err(), "expected error for LIKE missing table, got: {res:?}");
 }
 
 #[test]
-#[ignore = "BUG: PostgreSQL parenthesized `CREATE TABLE copy (LIKE base)` is parsed by sqlparser 0.53 as a column named `like` of type `base` instead of copying `base`'s columns (ddl.rs:43-51)"]
 fn bug_ddl_create_table_pg_parenthesized_like() {
     let cat = PgDialect
         .load_schema_ddl("CREATE TABLE base (id INT NOT NULL); CREATE TABLE copy_tbl (LIKE base);")
@@ -570,7 +562,6 @@ fn bug_ddl_create_table_pg_parenthesized_like() {
 }
 
 #[test]
-#[ignore = "BUG: DDL parses array types as `text[]`/`int[]`/`uuid[]` while PG_INTROSPECT_SQL returns `_text`/`_int4`/`_uuid`, breaking verify_pg_schema (ddl.rs:408 vs schema.rs:41-59)"]
 fn bug_ddl_and_schema_introspection_align_on_array_columns() {
     let ddl = "CREATE TABLE t (tags TEXT[] NOT NULL, nums INT[] NOT NULL, ids UUID[]);";
     let expected = PgDialect.load_schema_ddl(ddl).unwrap();
@@ -820,9 +811,12 @@ fn eval_cast_identity_text_numeric_json_and_errors() {
             .unwrap(),
         PgScalar::Bytea(b"abc".to_vec())
     );
-    assert!(PgRuntime
-        .eval_cast(&PgScalar::Bytea(vec![0xff, 0xfe]), &s_ty("text"))
-        .is_err());
+    assert_eq!(
+        PgRuntime
+            .eval_cast(&PgScalar::Bytea(vec![0xff, 0xfe]), &s_ty("text"))
+            .unwrap(),
+        PgScalar::Text("\\xfffe".into())
+    );
     assert!(PgRuntime
         .eval_cast(&PgScalar::Bool(true), &s_ty("uuid"))
         .is_err());
@@ -920,7 +914,6 @@ fn runtime_literals_arithmetic_and_comparisons() {
 }
 
 #[test]
-#[ignore = "BUG: PgDialect::can_cast allows all 10 temporal cast pairs while PgRuntime::eval_cast rejects every one of them (dialect.rs:70-80 vs runtime.rs:142-218)"]
 fn bug_can_cast_and_eval_cast_agree_on_temporal_pairs() {
     let cases = [
         (PgScalar::Date("2026-01-02".into()), "date", "timestamp"),
@@ -944,7 +937,6 @@ fn bug_can_cast_and_eval_cast_agree_on_temporal_pairs() {
 }
 
 #[test]
-#[ignore = "BUG: PgDialect::can_cast rejects bool<->int while PgRuntime::eval_cast accepts both (dialect.rs:58-82 vs runtime.rs:195,202)"]
 fn bug_can_cast_and_eval_cast_agree_on_bool_int() {
     assert!(!PgDialect.can_cast(&s_ty("bool"), &s_ty("int")));
     assert!(!PgDialect.can_cast(&s_ty("int"), &s_ty("bool")));
@@ -953,7 +945,6 @@ fn bug_can_cast_and_eval_cast_agree_on_bool_int() {
 }
 
 #[test]
-#[ignore = "BUG: eval_cast(Numeric, int) uses i64::from_str and rejects fractional numeric strings like `1.00` that PostgreSQL casts to BIGINT (runtime.rs:197-201)"]
 fn bug_eval_cast_decimal_numeric_to_int() {
     assert_eq!(
         PgRuntime
@@ -964,7 +955,6 @@ fn bug_eval_cast_decimal_numeric_to_int() {
 }
 
 #[test]
-#[ignore = "BUG: eval_cast(Float8, int) uses saturating `as i64`, silently turning NaN into 0 and Inf into i64::MAX instead of erroring (runtime.rs:196)"]
 fn bug_eval_cast_float8_non_finite_to_int_rejected() {
     assert!(PgRuntime
         .eval_cast(&PgScalar::Float8(f64::NAN), &s_ty("int"))
@@ -978,7 +968,6 @@ fn bug_eval_cast_float8_non_finite_to_int_rejected() {
 }
 
 #[test]
-#[ignore = "BUG: eval_cast(Text, bytea) copies raw ASCII bytes for `\\xdeadbeef` instead of decoding PG hex like CAST(... AS BYTEA) and decode_value (runtime.rs:208)"]
 fn bug_eval_cast_text_hex_to_bytea_matches_postgres() {
     assert_eq!(
         PgRuntime
@@ -989,7 +978,6 @@ fn bug_eval_cast_text_hex_to_bytea_matches_postgres() {
 }
 
 #[test]
-#[ignore = "BUG: PgDialect::is_orderable is true for numeric/interval/jsonb/inet, but PgRuntime::cmp_scalar returns Err for all four (dialect.rs:42-44 vs runtime.rs:124-140)"]
 fn bug_dialect_and_runtime_agree_on_orderable_scalars() {
     for (name, a, b) in [
         ("numeric", PgScalar::Numeric("2".into()), PgScalar::Numeric("10".into())),
@@ -1006,7 +994,6 @@ fn bug_dialect_and_runtime_agree_on_orderable_scalars() {
 }
 
 #[test]
-#[ignore = "BUG: PgDialect::is_numeric is true for numeric, but PgRuntime::eval_binop and eval_unop reject numeric in script phase (dialect.rs:38-40 vs runtime.rs:60-122)"]
 fn bug_dialect_and_runtime_agree_on_numeric_arithmetic() {
     let (_cat, module) = compile_ok(
         "CREATE TABLE t (id INT PRIMARY KEY);",
@@ -1268,7 +1255,6 @@ modify m_two(a: int, b: Maybe<text>) {
 }
 
 #[test]
-#[ignore = "BUG: decode_value rejects JSON null for Type::Unit while accepting arbitrary non-null values like 123 (runtime.rs:265-274)"]
 fn bug_decode_value_unit_accepts_json_null() {
     let m = empty_module();
     assert_eq!(decode_value(&m, &Type::Unit, &json!(null)).unwrap(), Value::Unit);
@@ -1276,7 +1262,6 @@ fn bug_decode_value_unit_accepts_json_null() {
 }
 
 #[test]
-#[ignore = "BUG: decode_value for `numeric` accepts JSON booleans/objects/arrays by stringifying them instead of returning Err (runtime.rs:450-455)"]
 fn bug_decode_value_numeric_rejects_bool_object_array() {
     let m = empty_module();
     let ty = Type::scalar("numeric");
@@ -1286,7 +1271,6 @@ fn bug_decode_value_numeric_rejects_bool_object_array() {
 }
 
 #[test]
-#[ignore = "BUG: decode_value silently accepts a unit enum variant with an unexpected payload object like `{\"All\": 123}` (runtime.rs:379)"]
 fn bug_decode_value_enum_unit_variant_rejects_payload() {
     let (_cat, module) = compile_ok(
         "CREATE TABLE t (id INT PRIMARY KEY);",
@@ -2127,7 +2111,6 @@ modify update_from_cte(tag: int) {
 }
 
 #[test]
-#[ignore = "BUG: RelNodeKind::Distinct emits SELECT DISTINCT over pruned `cols` instead of full row columns, changing cardinality when followed by map (sql.rs:777-785)"]
 fn bug_sql_distinct_preserves_full_row_before_projection_pruning() {
     let (_cat, module) = compile_ok(
         "CREATE TABLE t (id INT NOT NULL, tag TEXT NOT NULL);",
@@ -2145,7 +2128,6 @@ fn bug_sql_distinct_preserves_full_row_before_projection_pruning() {
 }
 
 #[test]
-#[ignore = "BUG: InsertMany with empty columns and non-empty rows emits invalid `INSERT INTO \"t\" () VALUES (), ()` (sql.rs:235-260)"]
 fn bug_sql_insert_many_empty_columns_nonempty_rows_valid_sql() {
     let plan = ModPlan {
         table: "defs".into(),
@@ -2163,7 +2145,6 @@ fn bug_sql_insert_many_empty_columns_nonempty_rows_valid_sql() {
 }
 
 #[test]
-#[ignore = "BUG: InsertRel with empty columns emits invalid `INSERT INTO \"t\" () SELECT 1 FROM ...` (sql.rs:261-284)"]
 fn bug_sql_insert_rel_empty_columns_valid_sql() {
     let plan = ModPlan {
         table: "defs".into(),
@@ -2190,7 +2171,6 @@ fn bug_sql_insert_rel_empty_columns_valid_sql() {
 }
 
 #[test]
-#[ignore = "BUG: Literal::Float(NaN/Infinity) emits bare `NaN`/`inf` via Debug formatting instead of PG `'NaN'::float8`/`'Infinity'::float8` (sql.rs:845)"]
 fn bug_sql_non_finite_float_literal_valid_pg_sql() {
     let rec = Type::Record(RecordType::new(BTreeMap::from([("x".into(), Type::scalar("float8"))])));
     let graph = RelGraph {
@@ -2301,8 +2281,8 @@ modify m_ret(id: int, name: text) {
 
     let s = fn_section(&wrappers, "rpcql.\"q_rel\"");
     assert!(s.contains("STABLE") && s.contains("rpcql._exec(") && s.contains("RETURNS TABLE"), "{s}");
-    assert!(s.contains("(_row->'meta') AS \"meta\""), "{s}");
-    assert!(s.contains("(_row->'opt_meta') AS \"opt_meta\""), "{s}");
+    assert!(s.contains("NULLIF(_row->'meta', 'null'::jsonb) AS \"meta\""), "{s}");
+    assert!(s.contains("NULLIF(_row->'opt_meta', 'null'::jsonb) AS \"opt_meta\""), "{s}");
     assert!(s.contains("(_row->>'id')::BIGINT AS \"id\""), "{s}");
 
     let s = fn_section(&wrappers, "rpcql.\"q_rel_lock\"");
@@ -2322,7 +2302,7 @@ modify m_ret(id: int, name: text) {
 
     let s = fn_section(&wrappers, "rpcql.\"m_ret\"");
     assert!(s.contains("VOLATILE") && s.contains("RETURNS TABLE") && s.contains("rpcql._exec_mod("), "{s}");
-    assert!(s.contains("(_row->'meta') AS \"meta\""), "{s}");
+    assert!(s.contains("NULLIF(_row->'meta', 'null'::jsonb) AS \"meta\""), "{s}");
 }
 
 #[test]
@@ -2470,7 +2450,6 @@ fn pg_sql_type_exhaustive() {
 }
 
 #[test]
-#[ignore = "BUG: emit_sql_wrappers hardcodes `AS $$ ... $$;` for function bodies, so `$$` in module_name breaks out of the body (codegen.rs:142,165,209,260)"]
 fn bug_codegen_escapes_dollar_quotes_in_function_body() {
     let (_cat, module) = compile_ok(
         "CREATE TABLE t (id INT PRIMARY KEY);",
@@ -2481,7 +2460,6 @@ fn bug_codegen_escapes_dollar_quotes_in_function_body() {
 }
 
 #[test]
-#[ignore = "BUG: emit_sql_wrappers emits `RETURNS TABLE ()` (empty column list, syntax error in PG) alongside `SELECT 1 AS \"__empty\"` for empty-record returns (codegen.rs:147-154,265-272)"]
 fn bug_codegen_empty_record_returns_table_valid_sql() {
     let empty_rec = Type::Record(RecordType::new(BTreeMap::new()));
     let mut m = empty_module();
@@ -2518,7 +2496,6 @@ fn bug_codegen_empty_record_returns_table_valid_sql() {
 }
 
 #[test]
-#[ignore = "BUG: emit_sql_wrappers extracts `json` columns as `(_row->>'k')::JSON`, which fails on valid JSON strings like `\"hello\"` in PostgreSQL (codegen.rs:124-131,244-251)"]
 fn bug_codegen_json_column_extracts_without_unquoting_strings() {
     let (_cat, module) = compile_ok(
         "CREATE TABLE docs (id INT PRIMARY KEY, raw JSON NOT NULL);",
@@ -2671,7 +2648,6 @@ CREATE TABLE t (
 }
 
 #[test]
-#[ignore = "BUG: map_pg_type_name checks built-in names before `is_enum`, so a quoted PG enum named `int` maps to int instead of text (schema.rs:41-59)"]
 fn bug_schema_enum_named_like_builtin_maps_to_text() {
     let cat = catalog_from_pg_columns(&[pg_col("t", "e", "int", true, true)]);
     assert_eq!(cat.get("t").unwrap().columns.get("e"), Some(&Type::scalar("text")));

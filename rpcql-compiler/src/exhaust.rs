@@ -107,7 +107,9 @@ fn lower_pat(
             Literal::Unknown => Pat::Ctor(Ctor::Unknown, vec![]),
         },
         PatternKind::Tuple(elems) => {
-            if let InfType::Tuple(elem_tys) = &ty {
+            if let InfType::Tuple(elem_tys) = &ty
+                && elems.len() == elem_tys.len()
+            {
                 let subs = elems
                     .iter()
                     .zip(elem_tys.iter())
@@ -123,7 +125,9 @@ fn lower_pat(
                 if path.segments.len() >= 2 {
                     let member = path.last();
                     if let Some(def) = enums.get(id) {
-                        if let Some(idx) = def.variants.iter().position(|v| v.name == member.node) {
+                        if let Some(idx) = def.variants.iter().position(|v| v.name == member.node)
+                            && matches!(def.variants[idx].kind, EnumVariantKind::Unit)
+                        {
                             return Pat::Ctor(Ctor::EnumVariant(*id, idx), vec![]);
                         }
                     }
@@ -137,7 +141,9 @@ fn lower_pat(
                     let member = path.last();
                     if let Some(def) = enums.get(id) {
                         if let Some(idx) = def.variants.iter().position(|v| v.name == member.node) {
-                            if let EnumVariantKind::Tuple(vtys) = &def.variants[idx].kind {
+                            if let EnumVariantKind::Tuple(vtys) = &def.variants[idx].kind
+                                && elems.len() == vtys.len()
+                            {
                                 let subs = elems
                                     .iter()
                                     .zip(vtys.iter())

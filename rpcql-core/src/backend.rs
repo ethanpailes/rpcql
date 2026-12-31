@@ -169,7 +169,7 @@ impl BackendRegistry {
 
 struct ChildPipe {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     label: String,
@@ -198,7 +198,7 @@ impl ChildPipe {
             .ok_or_else(|| "backend process missing piped stdout".to_string())?;
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             next_id: 1,
             label: executable.display().to_string(),
@@ -230,8 +230,11 @@ impl ChildPipe {
         self.next_id += 1;
         let line = serde_json::to_string(&Req { id, method, params })
             .map_err(|e| format!("failed to serialize backend request `{method}`: {e}"))?;
-        writeln!(self.stdin, "{line}")
-            .and_then(|()| self.stdin.flush())
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            format!("backend `{}` stdin is closed", self.label)
+        })?;
+        writeln!(stdin, "{line}")
+            .and_then(|()| stdin.flush())
             .map_err(|e| {
                 format!(
                     "failed writing `{method}` request to backend `{}`: {e}",
@@ -288,14 +291,29 @@ impl ChildPipe {
 
 impl Drop for ChildPipe {
     fn drop(&mut self) {
-        let _ = writeln!(
-            self.stdin,
-            "{{\"id\":{},\"method\":\"shutdown\",\"params\":{{}}}}",
-            self.next_id
-        );
-        let _ = self.stdin.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(
+                stdin,
+                "{{\"id\":{},\"method\":\"shutdown\",\"params\":{{}}}}",
+                self.next_id
+            );
+            let _ = stdin.flush();
+            // Drop stdin so backends exit cleanly if reading until EOF.
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -434,9 +452,17 @@ impl Dialect for SubprocessDialect {
             .pipe
             .lock()
             .map_err(|_| DialectError("backend process mutex poisoned".to_string()))?;
-        guard
+        let catalog: Catalog = guard
             .call("load_ddl", &Params { ddl })
-            .map_err(DialectError)
+            .map_err(DialectError)?;
+        if catalog.format_version != crate::FORMAT_VERSION {
+            return Err(DialectError(format!(
+                "backend load_ddl returned catalog format_version {}, expected {}",
+                catalog.format_version,
+                crate::FORMAT_VERSION
+            )));
+        }
+        Ok(catalog)
     }
 
     fn lower_to_sql(

@@ -154,11 +154,11 @@ pub(super) fn emit_client(
 
     let mut has_value_queries = false;
     let blob_is_vec_u8 = matches!(
-        ctx.config.rust_mysql_scalar("blob"),
+        ctx.config.rust_mysql_scalar(&ctx.interface.dialect, "blob"),
         "Vec<u8>" | "std::vec::Vec<u8>"
     );
     let json_is_string = matches!(
-        ctx.config.rust_mysql_scalar("json"),
+        ctx.config.rust_mysql_scalar(&ctx.interface.dialect, "json"),
         "String" | "std::string::String"
     );
     let mut needs_blob_norm = false;

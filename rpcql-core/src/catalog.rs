@@ -2,6 +2,7 @@ use crate::dialect::Dialect;
 use crate::span::Span;
 use crate::types::{RecordType, Type};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -255,6 +256,84 @@ pub fn find_ddl_symbol_span(ddl: &str, table: &str, column: Option<&str>) -> Opt
     let tokens = tokenize_ddl(ddl);
     let mut idx = 0usize;
     while idx < tokens.len() {
+        if tokens[idx].eq_kw("alter") {
+            idx += 1;
+            if idx >= tokens.len() || !tokens[idx].eq_kw("table") {
+                continue;
+            }
+            idx += 1;
+            if idx + 1 < tokens.len()
+                && tokens[idx].eq_kw("if")
+                && tokens[idx + 1].eq_kw("exists")
+            {
+                idx += 2;
+            }
+            if idx < tokens.len() && tokens[idx].eq_kw("only") {
+                idx += 1;
+            }
+            if idx >= tokens.len() || !tokens[idx].is_ident {
+                continue;
+            }
+            let mut table_tok = &tokens[idx];
+            idx += 1;
+            if idx + 1 < tokens.len() && tokens[idx].text == "." && tokens[idx + 1].is_ident {
+                table_tok = &tokens[idx + 1];
+                idx += 2;
+            }
+            let matches_table = table_tok.unquoted().eq_ignore_ascii_case(table);
+            let mut depth = 0usize;
+            let mut at_action_start = true;
+            while idx < tokens.len() {
+                if depth == 0 && tokens[idx].text == ";" {
+                    idx += 1;
+                    break;
+                }
+                if tokens[idx].text == "(" {
+                    depth += 1;
+                    at_action_start = false;
+                    idx += 1;
+                    continue;
+                }
+                if tokens[idx].text == ")" {
+                    depth = depth.saturating_sub(1);
+                    at_action_start = false;
+                    idx += 1;
+                    continue;
+                }
+                if depth == 0 && tokens[idx].text == "," {
+                    at_action_start = true;
+                    idx += 1;
+                    continue;
+                }
+                if depth == 0 && at_action_start && tokens[idx].eq_kw("add") {
+                    at_action_start = false;
+                    idx += 1;
+                    if idx < tokens.len() && tokens[idx].eq_kw("column") {
+                        idx += 1;
+                    }
+                    if idx + 2 < tokens.len()
+                        && tokens[idx].eq_kw("if")
+                        && tokens[idx + 1].eq_kw("not")
+                        && tokens[idx + 2].eq_kw("exists")
+                    {
+                        idx += 3;
+                    }
+                    if let Some(target_col) = column
+                        && matches_table
+                        && idx < tokens.len()
+                        && tokens[idx].is_ident
+                        && !is_ddl_constraint_kw(&tokens[idx])
+                        && tokens[idx].unquoted().eq_ignore_ascii_case(target_col)
+                    {
+                        return Some(tokens[idx].span);
+                    }
+                    continue;
+                }
+                at_action_start = false;
+                idx += 1;
+            }
+            continue;
+        }
         if !tokens[idx].eq_kw("create") {
             idx += 1;
             continue;
@@ -333,11 +412,18 @@ impl<'a> DdlTok<'a> {
         self.is_ident && !self.quoted && self.text.eq_ignore_ascii_case(kw)
     }
 
-    fn unquoted(&self) -> &'a str {
+    fn unquoted(&self) -> Cow<'a, str> {
         if self.quoted && self.text.len() >= 2 {
-            &self.text[1..self.text.len() - 1]
+            let quote = self.text.as_bytes()[0] as char;
+            let inner = &self.text[1..self.text.len() - 1];
+            let doubled = if quote == '"' { "\"\"" } else { "``" };
+            if inner.contains(doubled) {
+                Cow::Owned(inner.replace(doubled, &quote.to_string()))
+            } else {
+                Cow::Borrowed(inner)
+            }
         } else {
-            self.text
+            Cow::Borrowed(self.text)
         }
     }
 }
@@ -407,24 +493,28 @@ fn tokenize_ddl(ddl: &str) -> Vec<DdlTok<'_>> {
             let quote = b;
             let start = i;
             i += 1;
+            let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == quote {
                     i += 1;
                     if i < bytes.len() && bytes[i] == quote {
                         i += 1;
                     } else {
+                        closed = true;
                         break;
                     }
                 } else {
                     i += 1;
                 }
             }
-            out.push(DdlTok {
-                text: &ddl[start..i],
-                span: Span::new(start, i),
-                is_ident: true,
-                quoted: true,
-            });
+            if closed {
+                out.push(DdlTok {
+                    text: &ddl[start..i],
+                    span: Span::new(start, i),
+                    is_ident: true,
+                    quoted: true,
+                });
+            }
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {

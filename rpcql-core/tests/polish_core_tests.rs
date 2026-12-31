@@ -1375,7 +1375,6 @@ fn line_index_crlf_basic_positions() {
 }
 
 #[test]
-#[ignore = "BUG: LineIndex::offset_from_utf16(\"ab\\r\\ncd\", 0, 99) returns 3 (between \\r and \\n) instead of 2 (end of line before \\r\\n)"]
 fn line_index_crlf_clamps_past_eol_before_cr() {
     let src = "ab\r\ncd";
     let idx = LineIndex::new(src);
@@ -1500,7 +1499,6 @@ CREATE TABLE t3 (id INT, \"café\" TEXT);
 }
 
 #[test]
-#[ignore = "BUG: find_ddl_symbol_span does not unescape doubled quotes (\"\" / ``) in quoted identifiers; returns None instead of the span"]
 fn find_ddl_symbol_span_unescapes_doubled_quotes() {
     let ddl = r#"CREATE TABLE "a""b" ("c""d" INT);"#;
     let t = find_ddl_symbol_span(ddl, "a\"b", None).expect("expected escaped table span");
@@ -1511,7 +1509,6 @@ fn find_ddl_symbol_span_unescapes_doubled_quotes() {
 }
 
 #[test]
-#[ignore = "BUG: find_ddl_symbol_span strips the last char of an unterminated quoted identifier at EOF, falsely matching \"users as user"]
 fn find_ddl_symbol_span_unterminated_quoted_ident_does_not_truncate() {
     assert_eq!(find_ddl_symbol_span("CREATE TABLE \"users", "user", None), None);
 }

@@ -61,7 +61,13 @@ pub(crate) fn bind_mysql_params(
 
 fn decode_mysql_cell(val: &mysql::Value, ty: &Type) -> Result<Value<MysqlScalar>, String> {
     if matches!(val, mysql::Value::NULL) {
-        return Ok(Value::Unknown);
+        return if matches!(ty, Type::Maybe(_)) {
+            Ok(Value::Unknown)
+        } else {
+            Err(format!(
+                "unexpected SQL NULL for non-nullable column type `{ty}`"
+            ))
+        };
     }
     let inner = match ty {
         Type::Maybe(i) => i.as_ref(),
@@ -518,11 +524,22 @@ pub fn run_test_plan(
             format!("{}::{}", suite.module.join("::"), suite.name)
         };
         for test in &suite.tests {
-            let cases: Vec<(Option<String>, Vec<Value<MysqlScalar>>)> = if test.cases.is_empty() {
-                vec![(None, Vec::new())]
+            if test.cases.is_empty() {
+                let full_name = format!("{suite_prefix}::{}", test.name);
+                if let Some(f) = filter
+                    && !full_name.contains(f)
+                {
+                    continue;
+                }
+                planned_cases.push((planned_cases.len(), test.db, test, full_name, Vec::new()));
             } else {
-                let mut out = Vec::with_capacity(test.cases.len());
                 for c in &test.cases {
+                    let full_name = format!("{suite_prefix}::{} [{}]", test.name, c.label);
+                    if let Some(f) = filter
+                        && !full_name.contains(f)
+                    {
+                        continue;
+                    }
                     let mut vals = Vec::with_capacity(c.args.len());
                     for a in &c.args {
                         let v = interp.eval_expr_standalone(a).map_err(|e| {
@@ -533,21 +550,8 @@ pub fn run_test_plan(
                         })?;
                         vals.push(v);
                     }
-                    out.push((Some(c.label.clone()), vals));
+                    planned_cases.push((planned_cases.len(), test.db, test, full_name, vals));
                 }
-                out
-            };
-            for (label, args) in cases {
-                let full_name = match label {
-                    Some(l) => format!("{suite_prefix}::{} [{l}]", test.name),
-                    None => format!("{suite_prefix}::{}", test.name),
-                };
-                if let Some(f) = filter
-                    && !full_name.contains(f)
-                {
-                    continue;
-                }
-                planned_cases.push((planned_cases.len(), test.db, test, full_name, args));
             }
         }
     }

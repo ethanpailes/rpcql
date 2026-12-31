@@ -1,8 +1,9 @@
+use crate::dialect::MysqlFlavor;
 use rpcql_core::{
     AggKind, BinOp, DialectError, JoinKind, Literal, ModPlan, ModPlanKind, OnConflictAction,
-    OnConflictClause, ParamBinding,
-    ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId, ScalarIr, ScalarIrKind, SetOpKind,
-    SortDir, SqlQuery, Type, UnOp, UnknownsOrder, compute_needed_cols, expand_record,
+    OnConflictClause, ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId,
+    ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp, UnknownsOrder, WindowFnKind,
+    compute_needed_cols, expand_record,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -20,7 +21,14 @@ pub(crate) fn lower_with_flavor(
 ) -> Result<SqlQuery, DialectError> {
     let mut bindings = Vec::new();
     let mut next_alias = 0;
-    let mut sql = lower_graph_sql(graph, param_shapes, &mut bindings, &mut next_alias)?;
+    let mut sql = lower_graph_sql(
+        graph,
+        param_shapes,
+        flavor,
+        graph.row_lock.is_some(),
+        &mut bindings,
+        &mut next_alias,
+    )?;
     if let Some(lock) = graph.row_lock {
         match (lock.mode, lock.wait, flavor) {
             (rpcql_core::RowLockMode::Update, rpcql_core::RowLockWait::Wait, _) => {
@@ -73,6 +81,8 @@ pub(crate) fn lower_with_flavor(
 fn lower_graph_sql(
     graph: &RelGraph,
     param_shapes: &[ParamShape],
+    flavor: MysqlFlavor,
+    flatten_for_lock: bool,
     bindings: &mut Vec<ParamBinding>,
     next_alias: &mut u32,
 ) -> Result<String, DialectError> {
@@ -101,6 +111,7 @@ fn lower_graph_sql(
     let mut emitter = Emitter {
         graph,
         param_shapes,
+        flavor,
         cte_names,
         emitted_ctes: HashSet::new(),
         needed_cols,
@@ -108,6 +119,7 @@ fn lower_graph_sql(
         next_alias: *next_alias,
         window_over: None,
         excluded_row: None,
+        saved_row_cols: None,
     };
 
     let mut sql = String::new();
@@ -125,7 +137,14 @@ fn lower_graph_sql(
         sql.push(' ');
     }
 
-    let root_sql = emitter.emit_node_ref(graph.root, None)?;
+    let root_sql = if flatten_for_lock && cte_ids.is_empty() {
+        match emitter.try_emit_flat_locked_root(graph.root)? {
+            Some(flat) => flat,
+            None => emitter.emit_node_ref(graph.root, None)?,
+        }
+    } else {
+        emitter.emit_node_ref(graph.root, None)?
+    };
     sql.push_str(&root_sql);
     *bindings = emitter.bindings;
     *next_alias = emitter.next_alias;
@@ -141,7 +160,7 @@ fn graph_scans_table(graph: &RelGraph, target_table: &str) -> bool {
         }
         match &node(graph, id).kind {
             RelNodeKind::Scan { table } => {
-                if table == target_table {
+                if table.eq_ignore_ascii_case(target_table) {
                     return true;
                 }
             }
@@ -193,8 +212,14 @@ fn emit_mod_exists_filters(
 ) -> Result<(), DialectError> {
     for ef in exists_filters {
         let mut bindings = std::mem::take(&mut emitter.bindings);
-        let sub_sql =
-            lower_graph_sql(&ef.source, param_shapes, &mut bindings, &mut emitter.next_alias)?;
+        let sub_sql = lower_graph_sql(
+            &ef.source,
+            param_shapes,
+            flavor,
+            false,
+            &mut bindings,
+            &mut emitter.next_alias,
+        )?;
         emitter.bindings = bindings;
         let sub_sql =
             maybe_wrap_self_ref(sub_sql, &ef.source, table, flavor, &mut emitter.next_alias);
@@ -242,6 +267,7 @@ pub(crate) fn lower_mod_with_flavor(
     let mut emitter = Emitter {
         graph: &empty_graph,
         param_shapes,
+        flavor,
         cte_names: HashMap::new(),
         emitted_ctes: HashSet::new(),
         needed_cols: HashMap::new(),
@@ -249,11 +275,13 @@ pub(crate) fn lower_mod_with_flavor(
         next_alias: 0,
         window_over: None,
         excluded_row: None,
+        saved_row_cols: None,
     };
 
     let classify_on_conflict = |oc: Option<&OnConflictClause>,
                                 emitter: &mut Emitter<'_>,
-                                table: &str|
+                                table: &str,
+                                row_type: &rpcql_core::RecordType|
      -> Result<(bool, String), DialectError> {
         let Some(oc) = oc else {
             return Ok((false, String::new()));
@@ -275,13 +303,18 @@ pub(crate) fn lower_mod_with_flavor(
                 }
                 let mut rows = HashMap::new();
                 rows.insert(*existing_row, table.to_string());
-                emitter.excluded_row = Some(*excluded_row);
-                let mut set_parts = Vec::with_capacity(assignments.len());
-                for (col, expr) in assignments {
-                    let rhs = emitter.emit_scalar(expr, &rows)?;
-                    set_parts.push(format!("{} = {rhs}", quote_ident(col)));
-                }
-                emitter.excluded_row = None;
+                let prev_excl = emitter.excluded_row.replace(*excluded_row);
+                let set_res = emit_assignments(
+                    emitter,
+                    table,
+                    row_type,
+                    *existing_row,
+                    assignments,
+                    &rows,
+                    false,
+                );
+                emitter.excluded_row = prev_excl;
+                let set_parts = set_res?;
                 Ok((
                     false,
                     format!(" ON DUPLICATE KEY UPDATE {}", set_parts.join(", ")),
@@ -307,8 +340,12 @@ pub(crate) fn lower_mod_with_flavor(
                 }
                 format!("({}) VALUES ({})", cols_sql.join(", "), vals_sql.join(", "))
             };
-            let (ignore, suffix) =
-                classify_on_conflict(on_conflict.as_ref(), &mut emitter, &plan.table)?;
+            let (ignore, suffix) = classify_on_conflict(
+                on_conflict.as_ref(),
+                &mut emitter,
+                &plan.table,
+                &plan.row_type,
+            )?;
             let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
             format!("{kw} {table_sql} {body}{suffix}")
         }
@@ -330,8 +367,12 @@ pub(crate) fn lower_mod_with_flavor(
                 }
                 tuples_sql.push(format!("({})", vals_sql.join(", ")));
             }
-            let (ignore, suffix) =
-                classify_on_conflict(on_conflict.as_ref(), &mut emitter, &plan.table)?;
+            let (ignore, suffix) = classify_on_conflict(
+                on_conflict.as_ref(),
+                &mut emitter,
+                &plan.table,
+                &plan.row_type,
+            )?;
             let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
             format!(
                 "{kw} {table_sql} ({}) VALUES {}{suffix}",
@@ -344,24 +385,29 @@ pub(crate) fn lower_mod_with_flavor(
             source,
             on_conflict,
         } => {
-            let sub = lower(source, param_shapes)?;
+            if columns.is_empty() {
+                return Err(DialectError(
+                    "MySQL does not support `INSERT INTO ... SELECT` with zero columns".to_string(),
+                ));
+            }
+            let sub = lower_with_flavor(source, param_shapes, flavor)?;
             emitter.bindings = sub.param_bindings;
             let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
             let select_sql: Vec<String> = columns
                 .iter()
                 .map(|c| format!("`_src`.{}", quote_ident(c)))
                 .collect();
-            let (ignore, suffix) =
-                classify_on_conflict(on_conflict.as_ref(), &mut emitter, &plan.table)?;
+            let (ignore, suffix) = classify_on_conflict(
+                on_conflict.as_ref(),
+                &mut emitter,
+                &plan.table,
+                &plan.row_type,
+            )?;
             let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
             format!(
                 "{kw} {table_sql} ({}) SELECT {} FROM ({}) AS `_src`{suffix}",
                 cols_sql.join(", "),
-                if select_sql.is_empty() {
-                    "1".to_string()
-                } else {
-                    select_sql.join(", ")
-                },
+                select_sql.join(", "),
                 sub.sql
             )
         }
@@ -388,6 +434,8 @@ pub(crate) fn lower_mod_with_flavor(
                 let sub_sql = lower_graph_sql(
                     &f.source,
                     param_shapes,
+                    flavor,
+                    false,
                     &mut bindings,
                     &mut emitter.next_alias,
                 )?;
@@ -401,11 +449,15 @@ pub(crate) fn lower_mod_with_flavor(
                 );
                 let on_sql = emitter.emit_scalar(&f.pred, &rows)?;
 
-                let mut set_parts = Vec::with_capacity(assignments.len());
-                for (col, expr) in assignments {
-                    let rhs = emitter.emit_scalar(expr, &rows)?;
-                    set_parts.push(format!("{table_sql}.{} = {rhs}", quote_ident(col)));
-                }
+                let set_parts = emit_assignments(
+                    &mut emitter,
+                    &plan.table,
+                    &plan.row_type,
+                    *row,
+                    assignments,
+                    &rows,
+                    true,
+                )?;
 
                 let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
                 for (_, pred) in predicates {
@@ -432,11 +484,15 @@ pub(crate) fn lower_mod_with_flavor(
                     set_parts.join(", ")
                 )
             } else {
-                let mut set_parts = Vec::with_capacity(assignments.len());
-                for (col, expr) in assignments {
-                    let rhs = emitter.emit_scalar(expr, &rows)?;
-                    set_parts.push(format!("{} = {rhs}", quote_ident(col)));
-                }
+                let set_parts = emit_assignments(
+                    &mut emitter,
+                    &plan.table,
+                    &plan.row_type,
+                    *row,
+                    assignments,
+                    &rows,
+                    false,
+                )?;
 
                 let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
                 for (_, pred) in predicates {
@@ -534,16 +590,25 @@ fn count_refs(
     }
 }
 
+#[derive(Clone)]
+struct WindowOver {
+    full: String,
+    partition_only: String,
+    without_frame: String,
+}
+
 struct Emitter<'a> {
     graph: &'a RelGraph,
     param_shapes: &'a [ParamShape],
+    flavor: MysqlFlavor,
     cte_names: HashMap<RelId, String>,
     emitted_ctes: HashSet<RelId>,
     needed_cols: HashMap<RelId, BTreeSet<String>>,
     bindings: Vec<ParamBinding>,
     next_alias: u32,
-    window_over: Option<String>,
+    window_over: Option<WindowOver>,
     excluded_row: Option<RowId>,
+    saved_row_cols: Option<(RowId, HashMap<String, String>)>,
 }
 
 impl<'a> Emitter<'a> {
@@ -784,19 +849,30 @@ impl<'a> Emitter<'a> {
                 let alias = row_alias(*row);
                 let sub = self.emit_node_ref(*input, None)?;
                 let mut parts = Vec::new();
-                if !partition_by.is_empty() {
+                let partition_only = if !partition_by.is_empty() {
                     let pb: Vec<String> = partition_by
                         .iter()
                         .map(|k| format!("{}.{}", quote_ident(&alias), quote_ident(k)))
                         .collect();
-                    parts.push(format!("PARTITION BY {}", pb.join(", ")));
-                }
+                    let clause = format!("PARTITION BY {}", pb.join(", "));
+                    parts.push(clause.clone());
+                    clause
+                } else {
+                    String::new()
+                };
                 if !order_by.is_empty() {
                     // MySQL requires a single ORDER BY expression when `RANGE` uses an explicit
-                    // offset, so omit the `(col IS NULL)` prefix in that case.
+                    // offset, so omit the `(col IS NULL)` prefix in that case. When a nullable
+                    // numeric sort key requests NULL ordering opposite MySQL's default (`ASC` is
+                    // NULLS FIRST, `DESC` is NULLS LAST), negate the key and flip the direction
+                    // so NULLs remain at the requested end without adding a second sort key.
                     let single_range_offset = frame.is_some_and(|f| {
                         f.mode == rpcql_core::WindowFrameMode::Range && f.has_offset()
                     });
+                    let input_fields = match &node(self.graph, *input).row_type {
+                        Type::Record(r) => Some(&r.fields),
+                        _ => None,
+                    };
                     let ob: Vec<String> = order_by
                         .iter()
                         .map(|k| {
@@ -806,7 +882,36 @@ impl<'a> Emitter<'a> {
                                 SortDir::Desc => "DESC",
                             };
                             if single_range_offset {
-                                format!("{col_ref} {dir}")
+                                let flipped_nulls = matches!(
+                                    (k.dir, k.unknowns),
+                                    (SortDir::Asc, UnknownsOrder::Last)
+                                        | (SortDir::Desc, UnknownsOrder::First)
+                                );
+                                let field_ty = input_fields.and_then(|fs| fs.get(&k.field));
+                                if flipped_nulls
+                                    && let Some(ty) = field_ty
+                                    && ty.is_maybe()
+                                {
+                                    let flip_dir = match k.dir {
+                                        SortDir::Asc => "DESC",
+                                        SortDir::Desc => "ASC",
+                                    };
+                                    match ty.unwrap_maybe() {
+                                        Type::Scalar(sc) if sc.as_str() == "int" => {
+                                            format!(
+                                                "(-CAST({col_ref} AS DECIMAL(20, 0))) {flip_dir}"
+                                            )
+                                        }
+                                        Type::Scalar(sc)
+                                            if matches!(sc.as_str(), "float8" | "numeric") =>
+                                        {
+                                            format!("(-({col_ref})) {flip_dir}")
+                                        }
+                                        _ => format!("{col_ref} {dir}"),
+                                    }
+                                } else {
+                                    format!("{col_ref} {dir}")
+                                }
                             } else {
                                 let null_dir = match k.unknowns {
                                     UnknownsOrder::First => "DESC",
@@ -818,13 +923,19 @@ impl<'a> Emitter<'a> {
                         .collect();
                     parts.push(format!("ORDER BY {}", ob.join(", ")));
                 }
+                let without_frame = parts.join(" ");
                 if let Some(f) = frame {
                     parts.push(f.to_sql());
                 }
+                let over = WindowOver {
+                    full: parts.join(" "),
+                    partition_only,
+                    without_frame,
+                };
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let prev_over = self.window_over.replace(parts.join(" "));
+                let prev_over = self.window_over.replace(over);
                 let select_res = self.emit_select_map(&fields, &col_set, &rows);
                 self.window_over = prev_over;
                 let select = select_res?;
@@ -844,12 +955,23 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Distinct { input } => {
                 let alias = format!("_s{}", id.0);
+                let all_cols = record_columns(&n.row_type);
                 let sub = self.emit_node_ref(*input, None)?;
-                let select = select_cols_qualified(&alias, &cols);
-                Ok(format!(
-                    "SELECT DISTINCT {select} FROM ({sub}) AS {}",
+                let distinct_select = select_cols_qualified(&alias, &all_cols);
+                let distinct_sql = format!(
+                    "SELECT DISTINCT {distinct_select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
-                ))
+                );
+                if cols == all_cols {
+                    Ok(distinct_sql)
+                } else {
+                    let outer_alias = self.fresh_alias();
+                    Ok(format!(
+                        "SELECT {} FROM ({distinct_sql}) AS {}",
+                        select_cols_qualified(&outer_alias, &cols),
+                        quote_ident(&outer_alias)
+                    ))
+                }
             }
             RelNodeKind::SetOp { kind, left, right } => {
                 let all_cols = record_columns(&n.row_type);
@@ -875,6 +997,178 @@ impl<'a> Emitter<'a> {
                 ))
             }
         }
+    }
+
+    /// Collapses a single-table `Scan` -> (`Filter`/`Map`/`Sort`/`Limit`/`Offset`)* chain into a
+    /// flat `SELECT ... FROM base_table ...` so InnoDB applies trailing row locks (`FOR UPDATE`,
+    /// `NOWAIT`, `SKIP LOCKED`, `FOR SHARE` / `LOCK IN SHARE MODE`) instead of ignoring them on a
+    /// derived table. Leaves `self.bindings` untouched if the chain cannot be flattened.
+    fn try_emit_flat_locked_root(&mut self, root: RelId) -> Result<Option<String>, DialectError> {
+        let mut chain = Vec::new();
+        let mut cur = root;
+        loop {
+            if self.cte_names.contains_key(&cur) {
+                return Ok(None);
+            }
+            chain.push(cur);
+            match &node(self.graph, cur).kind {
+                RelNodeKind::Scan { .. } => break,
+                RelNodeKind::Filter { input, .. }
+                | RelNodeKind::Map { input, .. }
+                | RelNodeKind::Sort { input, .. }
+                | RelNodeKind::Limit { input, .. }
+                | RelNodeKind::Offset { input, .. } => cur = *input,
+                _ => return Ok(None),
+            }
+        }
+        chain.reverse();
+
+        let scan_node = node(self.graph, chain[0]);
+        let RelNodeKind::Scan { table } = &scan_node.kind else {
+            unreachable!();
+        };
+        let Type::Record(scan_rec) = &scan_node.row_type else {
+            return Ok(None);
+        };
+        let table_name = table.clone();
+        let base_row = RowId(0);
+        let mut env: BTreeMap<String, ScalarIr> = scan_rec
+            .fields
+            .iter()
+            .map(|(k, ty)| {
+                (
+                    k.clone(),
+                    ScalarIr {
+                        kind: ScalarIrKind::Col {
+                            row: base_row,
+                            field: k.clone(),
+                        },
+                        ty: ty.clone(),
+                    },
+                )
+            })
+            .collect();
+
+        let mut where_preds: Vec<ScalarIr> = Vec::new();
+        let mut order_by: Option<Vec<(ScalarIr, SortDir, UnknownsOrder)>> = None;
+        let mut limit: Option<u64> = None;
+        let mut offset: Option<u64> = None;
+
+        for &nid in &chain[1..] {
+            match &node(self.graph, nid).kind {
+                RelNodeKind::Filter { row, pred, .. } => {
+                    if limit.is_some() || offset.is_some() {
+                        return Ok(None);
+                    }
+                    let Some(inlined) = subst_row_cols(pred, *row, &env) else {
+                        return Ok(None);
+                    };
+                    where_preds.push(inlined);
+                }
+                RelNodeKind::Map { row, proj, .. } => {
+                    let fields = expand_record(proj)?;
+                    let mut next_env = BTreeMap::new();
+                    for (name, expr) in fields {
+                        let Some(inlined) = subst_row_cols(&expr, *row, &env) else {
+                            return Ok(None);
+                        };
+                        next_env.insert(name, inlined);
+                    }
+                    env = next_env;
+                }
+                RelNodeKind::Sort { keys, .. } => {
+                    if limit.is_some() || offset.is_some() || order_by.is_some() {
+                        return Ok(None);
+                    }
+                    let mut ob = Vec::with_capacity(keys.len());
+                    for k in keys {
+                        let Some(expr) = env.get(&k.field) else {
+                            return Ok(None);
+                        };
+                        ob.push((expr.clone(), k.dir, k.unknowns));
+                    }
+                    order_by = Some(ob);
+                }
+                RelNodeKind::Limit { count, .. } => {
+                    limit = Some(match limit {
+                        Some(prev) => prev.min(*count),
+                        None => *count,
+                    });
+                }
+                RelNodeKind::Offset { count, .. } => {
+                    if limit.is_some() || offset.is_some() {
+                        return Ok(None);
+                    }
+                    offset = Some(*count);
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        let root_cols = self.node_cols(root);
+        if root_cols.iter().any(|c| !env.contains_key(c)) {
+            return Ok(None);
+        }
+
+        let mut rows = HashMap::new();
+        rows.insert(base_row, table_name.clone());
+
+        let select_sql = if root_cols.is_empty() {
+            "1 AS `__empty`".to_string()
+        } else {
+            let mut parts = Vec::with_capacity(root_cols.len());
+            for col in &root_cols {
+                let e = self.emit_scalar(&env[col], &rows)?;
+                parts.push(format!("{e} AS {}", quote_ident(col)));
+            }
+            parts.join(", ")
+        };
+
+        let mut out = format!("SELECT {select_sql} FROM {}", quote_ident(&table_name));
+        if !where_preds.is_empty() {
+            let mut pred_parts = Vec::with_capacity(where_preds.len());
+            for pred in &where_preds {
+                let p = self.emit_scalar(pred, &rows)?;
+                pred_parts.push(format!("({p})"));
+            }
+            let _ = write!(out, " WHERE {}", pred_parts.join(" AND "));
+        }
+        if let Some(keys) = &order_by
+            && !keys.is_empty()
+        {
+            let mut ob_parts = Vec::with_capacity(keys.len());
+            for (expr, dir, unknowns) in keys {
+                let dir_sql = match dir {
+                    SortDir::Asc => "ASC",
+                    SortDir::Desc => "DESC",
+                };
+                let e1 = self.emit_scalar(expr, &rows)?;
+                if expr.ty.is_maybe() {
+                    let e2 = self.emit_scalar(expr, &rows)?;
+                    let null_dir = match unknowns {
+                        UnknownsOrder::First => "DESC",
+                        UnknownsOrder::Last => "ASC",
+                    };
+                    ob_parts.push(format!("({e1} IS NULL) {null_dir}, {e2} {dir_sql}"));
+                } else {
+                    ob_parts.push(format!("{e1} {dir_sql}"));
+                }
+            }
+            let _ = write!(out, " ORDER BY {}", ob_parts.join(", "));
+        }
+        match (limit, offset) {
+            (Some(l), Some(o)) => {
+                let _ = write!(out, " LIMIT {l} OFFSET {o}");
+            }
+            (Some(l), None) => {
+                let _ = write!(out, " LIMIT {l}");
+            }
+            (None, Some(o)) => {
+                let _ = write!(out, " LIMIT 18446744073709551615 OFFSET {o}");
+            }
+            (None, None) => {}
+        }
+        Ok(Some(out))
     }
 
     fn emit_limit_offset_chain(
@@ -1016,9 +1310,21 @@ impl<'a> Emitter<'a> {
         match &s.kind {
             ScalarIrKind::Literal(lit) => Ok(match lit {
                 Literal::Int(i) => i.to_string(),
-                Literal::Float(f) => format!("{f:?}"),
+                Literal::Float(f) => {
+                    if !f.is_finite() {
+                        return Err(DialectError(format!(
+                            "MySQL does not support non-finite float literal `{f}`"
+                        )));
+                    }
+                    format!("{f:?}")
+                }
                 Literal::String(st) => {
-                    format!("'{}'", st.replace('\\', "\\\\").replace('\'', "''"))
+                    format!(
+                        "'{}'",
+                        st.replace('\\', "\\\\")
+                            .replace('\'', "''")
+                            .replace('\0', "\\0")
+                    )
                 }
                 Literal::Bool(true) => "TRUE".to_string(),
                 Literal::Bool(false) => "FALSE".to_string(),
@@ -1027,6 +1333,12 @@ impl<'a> Emitter<'a> {
             ScalarIrKind::Col { row, field } => {
                 if self.excluded_row == Some(*row) {
                     return Ok(format!("VALUES({})", quote_ident(field)));
+                }
+                if let Some((saved_row, saved_map)) = &self.saved_row_cols
+                    && saved_row == row
+                    && let Some(expr) = saved_map.get(&field.to_ascii_lowercase())
+                {
+                    return Ok(expr.clone());
                 }
                 let alias = rows.get(row).ok_or_else(|| {
                     DialectError(format!("unbound row {row:?} during SQL lowering"))
@@ -1049,7 +1361,13 @@ impl<'a> Emitter<'a> {
                     BinOp::Add => format!("({l} + {r})"),
                     BinOp::Sub => format!("({l} - {r})"),
                     BinOp::Mul => format!("({l} * {r})"),
-                    BinOp::Div => format!("({l} / {r})"),
+                    BinOp::Div => {
+                        if s.ty.unwrap_maybe().is_int() {
+                            format!("({l} DIV {r})")
+                        } else {
+                            format!("({l} / {r})")
+                        }
+                    }
                     BinOp::Mod => format!("({l} % {r})"),
                     BinOp::Eq => format!("({l} = {r})"),
                     BinOp::Ne => format!("({l} <> {r})"),
@@ -1107,8 +1425,31 @@ impl<'a> Emitter<'a> {
             }
             ScalarIrKind::Cast { expr, target } => {
                 let e = self.emit_scalar(expr, rows)?;
+                match target.as_str() {
+                    "bool" => {
+                        return Ok(match expr.ty.unwrap_maybe() {
+                            Type::Scalar(sc) if matches!(sc.as_str(), "text" | "blob") => format!(
+                                "(CASE CAST(TRIM(({e})) AS BINARY) WHEN CAST('true' AS BINARY) THEN TRUE WHEN CAST('1' AS BINARY) THEN TRUE WHEN CAST('false' AS BINARY) THEN FALSE WHEN CAST('0' AS BINARY) THEN FALSE END)"
+                            ),
+                            Type::Scalar(sc)
+                                if matches!(sc.as_str(), "bool" | "int" | "float8" | "numeric") =>
+                            {
+                                format!("(({e}) <> 0)")
+                            }
+                            _ => format!("(CAST(({e}) AS SIGNED) <> 0)"),
+                        });
+                    }
+                    "json" if self.flavor == MysqlFlavor::Mariadb => {
+                        return Ok(if expr.ty.unwrap_maybe().is_bool() {
+                            format!("(CASE (({e}) <> 0) WHEN 1 THEN 'true' WHEN 0 THEN 'false' END)")
+                        } else {
+                            format!("CAST(({e}) AS CHAR)")
+                        });
+                    }
+                    _ => {}
+                }
                 let sql_ty = match target.as_str() {
-                    "bool" | "int" => "SIGNED",
+                    "int" => "SIGNED",
                     "float8" => "DOUBLE",
                     "numeric" => "DECIMAL(38, 10)",
                     "text" => "CHAR",
@@ -1177,7 +1518,7 @@ impl<'a> Emitter<'a> {
                     }
                 };
                 if let Some(over) = &self.window_over {
-                    Ok(format!("{call} OVER ({over})"))
+                    Ok(format!("{call} OVER ({})", over.full))
                 } else {
                     Ok(call)
                 }
@@ -1190,19 +1531,255 @@ impl<'a> Emitter<'a> {
                     )));
                 };
                 let prev = self.window_over.take();
-                let parts_res = args
-                    .iter()
-                    .map(|a| self.emit_scalar(a, rows))
-                    .collect::<Result<Vec<_>, _>>();
+                let res = if self.flavor == MysqlFlavor::Mariadb
+                    && matches!(kind, WindowFnKind::Lag | WindowFnKind::Lead)
+                    && args.len() == 3
+                {
+                    (|| -> Result<String, DialectError> {
+                        let off1 = self.emit_scalar(&args[1], rows)?;
+                        let def = self.emit_scalar(&args[2], rows)?;
+                        let val = self.emit_scalar(&args[0], rows)?;
+                        let off2 = self.emit_scalar(&args[1], rows)?;
+                        if matches!(kind, WindowFnKind::Lag) {
+                            Ok(format!(
+                                "(CASE WHEN ROW_NUMBER() OVER ({}) <= ({off1}) THEN ({def}) ELSE LAG({val}, {off2}) OVER ({}) END)",
+                                over.without_frame, over.without_frame
+                            ))
+                        } else {
+                            Ok(format!(
+                                "(CASE WHEN (COUNT(*) OVER ({}) - ROW_NUMBER() OVER ({})) < ({off1}) THEN ({def}) ELSE LEAD({val}, {off2}) OVER ({}) END)",
+                                over.partition_only, over.without_frame, over.without_frame
+                            ))
+                        }
+                    })()
+                } else {
+                    args.iter()
+                        .map(|a| self.emit_scalar(a, rows))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|parts| {
+                            format!(
+                                "{}({}) OVER ({})",
+                                kind.sql_name(),
+                                parts.join(", "),
+                                over.full
+                            )
+                        })
+                };
                 self.window_over = prev;
-                let parts = parts_res?;
-                Ok(format!("{}({}) OVER ({over})", kind.sql_name(), parts.join(", ")))
+                res
             }
             other => Err(DialectError(format!(
                 "unsupported ScalarIr node in scalar SQL context: {other:?}"
             ))),
         }
     }
+}
+
+/// Emits `SET` assignments with simultaneous semantics on MySQL/MariaDB, which normally evaluate
+/// assignments left-to-right. When a column assigned at index `i` is read from `target_row` in any
+/// later assignment, its pre-update value is captured into a session user variable before writing
+/// and substituted into later reads. Assignments without read-after-write dependencies are emitted
+/// verbatim.
+fn emit_assignments(
+    emitter: &mut Emitter<'_>,
+    table: &str,
+    row_type: &rpcql_core::RecordType,
+    target_row: RowId,
+    assignments: &[(String, ScalarIr)],
+    rows: &HashMap<RowId, String>,
+    qualify_lhs: bool,
+) -> Result<Vec<String>, DialectError> {
+    let table_sql = quote_ident(table);
+    let mut needs_save = vec![false; assignments.len()];
+    let mut seen_saved = HashSet::new();
+    for i in 0..assignments.len() {
+        let col = &assignments[i].0;
+        let col_lower = col.to_ascii_lowercase();
+        if seen_saved.contains(&col_lower) {
+            continue;
+        }
+        if assignments[i + 1..]
+            .iter()
+            .any(|(_, rhs)| col_read_in_scalar(rhs, target_row, col))
+        {
+            needs_save[i] = true;
+            seen_saved.insert(col_lower);
+        }
+    }
+
+    let prev_saved = emitter.saved_row_cols.replace((target_row, HashMap::new()));
+    let mut save_idx = 0usize;
+    let mut set_parts = Vec::with_capacity(assignments.len());
+    let mut res = Ok(());
+    for (i, (col, expr)) in assignments.iter().enumerate() {
+        let rhs = match emitter.emit_scalar(expr, rows) {
+            Ok(s) => s,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        };
+        let rhs_sql = if needs_save[i] {
+            let var_name = format!("@_rpcql_{save_idx}");
+            save_idx += 1;
+            let col_ref = format!("{table_sql}.{}", quote_ident(col));
+            let is_json = row_type.fields.iter().any(|(k, t)| {
+                k.eq_ignore_ascii_case(col)
+                    && matches!(t.unwrap_maybe(), Type::Scalar(sc) if sc.as_str() == "json")
+            });
+            let read_expr = if emitter.flavor == MysqlFlavor::Mysql && is_json {
+                format!("CAST({var_name} AS JSON)")
+            } else {
+                var_name.clone()
+            };
+            if let Some((_, map)) = emitter.saved_row_cols.as_mut() {
+                map.insert(col.to_ascii_lowercase(), read_expr);
+            }
+            // Use `LENGTH(...)` against 2^32 (above LONGBLOB/LONGTEXT max length) so the
+            // assignment always runs regardless of `NOT NULL` metadata, and `rhs` is only
+            // emitted once (preserving `?` placeholder counts).
+            format!(
+                "IF(COALESCE(LENGTH({var_name} := {col_ref}), 0) = 4294967296, NULL, {rhs})"
+            )
+        } else {
+            rhs
+        };
+        let lhs = if qualify_lhs {
+            format!("{table_sql}.{}", quote_ident(col))
+        } else {
+            quote_ident(col)
+        };
+        set_parts.push(format!("{lhs} = {rhs_sql}"));
+    }
+    emitter.saved_row_cols = prev_saved;
+    res?;
+    Ok(set_parts)
+}
+
+fn col_read_in_scalar(s: &ScalarIr, target_row: RowId, col: &str) -> bool {
+    match &s.kind {
+        ScalarIrKind::Col { row, field } => {
+            *row == target_row && field.eq_ignore_ascii_case(col)
+        }
+        ScalarIrKind::Unary { expr, .. }
+        | ScalarIrKind::IsUnknown(expr)
+        | ScalarIrKind::Cast { expr, .. }
+        | ScalarIrKind::InCapture { expr, .. }
+        | ScalarIrKind::InParam { expr, .. } => col_read_in_scalar(expr, target_row, col),
+        ScalarIrKind::Binary { left, right, .. } => {
+            col_read_in_scalar(left, target_row, col)
+                || col_read_in_scalar(right, target_row, col)
+        }
+        ScalarIrKind::InList { expr, items } => {
+            col_read_in_scalar(expr, target_row, col)
+                || items.iter().any(|it| col_read_in_scalar(it, target_row, col))
+        }
+        ScalarIrKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            col_read_in_scalar(cond, target_row, col)
+                || col_read_in_scalar(then_expr, target_row, col)
+                || col_read_in_scalar(else_expr, target_row, col)
+        }
+        ScalarIrKind::HostCall { args, .. }
+        | ScalarIrKind::CallbackCall { args, .. }
+        | ScalarIrKind::WindowCall { args, .. } => {
+            args.iter().any(|a| col_read_in_scalar(a, target_row, col))
+        }
+        ScalarIrKind::Agg { arg, .. } => arg
+            .as_deref()
+            .is_some_and(|a| col_read_in_scalar(a, target_row, col)),
+        ScalarIrKind::RecordLit(items) => items
+            .iter()
+            .any(|(_, e)| col_read_in_scalar(e, target_row, col)),
+        ScalarIrKind::RecordUpdate { base, assigns, .. } => {
+            col_read_in_scalar(base, target_row, col)
+                || assigns
+                    .iter()
+                    .any(|(_, e)| col_read_in_scalar(e, target_row, col))
+        }
+        ScalarIrKind::Literal(_)
+        | ScalarIrKind::Row(_)
+        | ScalarIrKind::Capture(_)
+        | ScalarIrKind::Param(_) => false,
+    }
+}
+
+fn subst_row_cols(
+    s: &ScalarIr,
+    target_row: RowId,
+    env: &BTreeMap<String, ScalarIr>,
+) -> Option<ScalarIr> {
+    let kind = match &s.kind {
+        ScalarIrKind::Col { row, field } => {
+            if *row != target_row {
+                return None;
+            }
+            return env.get(field).cloned();
+        }
+        ScalarIrKind::Literal(l) => ScalarIrKind::Literal(l.clone()),
+        ScalarIrKind::Capture(c) => ScalarIrKind::Capture(*c),
+        ScalarIrKind::Param(p) => ScalarIrKind::Param(*p),
+        ScalarIrKind::Unary { op, expr } => ScalarIrKind::Unary {
+            op: *op,
+            expr: Box::new(subst_row_cols(expr, target_row, env)?),
+        },
+        ScalarIrKind::Binary { op, left, right } => ScalarIrKind::Binary {
+            op: *op,
+            left: Box::new(subst_row_cols(left, target_row, env)?),
+            right: Box::new(subst_row_cols(right, target_row, env)?),
+        },
+        ScalarIrKind::InList { expr, items } => ScalarIrKind::InList {
+            expr: Box::new(subst_row_cols(expr, target_row, env)?),
+            items: items
+                .iter()
+                .map(|it| subst_row_cols(it, target_row, env))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        ScalarIrKind::InCapture { expr, capture } => ScalarIrKind::InCapture {
+            expr: Box::new(subst_row_cols(expr, target_row, env)?),
+            capture: *capture,
+        },
+        ScalarIrKind::InParam { expr, param } => ScalarIrKind::InParam {
+            expr: Box::new(subst_row_cols(expr, target_row, env)?),
+            param: *param,
+        },
+        ScalarIrKind::IsUnknown(expr) => {
+            ScalarIrKind::IsUnknown(Box::new(subst_row_cols(expr, target_row, env)?))
+        }
+        ScalarIrKind::Cast { expr, target } => ScalarIrKind::Cast {
+            expr: Box::new(subst_row_cols(expr, target_row, env)?),
+            target: target.clone(),
+        },
+        ScalarIrKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => ScalarIrKind::If {
+            cond: Box::new(subst_row_cols(cond, target_row, env)?),
+            then_expr: Box::new(subst_row_cols(then_expr, target_row, env)?),
+            else_expr: Box::new(subst_row_cols(else_expr, target_row, env)?),
+        },
+        ScalarIrKind::HostCall { name, args } => ScalarIrKind::HostCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_row_cols(a, target_row, env))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        ScalarIrKind::Row(_)
+        | ScalarIrKind::Agg { .. }
+        | ScalarIrKind::WindowCall { .. }
+        | ScalarIrKind::CallbackCall { .. }
+        | ScalarIrKind::RecordLit(_)
+        | ScalarIrKind::RecordUpdate { .. } => return None,
+    };
+    Some(ScalarIr {
+        kind,
+        ty: s.ty.clone(),
+    })
 }
 
 fn record_columns(ty: &Type) -> Vec<String> {

@@ -29,11 +29,14 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
 
                 if let Some(like_name) = &ct.like {
                     let src_name = normalize_object_name(like_name);
-                    if let Some(src) = catalog.get(&src_name) {
-                        tbl_schema.columns.extend(src.columns.clone());
-                        tbl_schema.defaults.extend(src.defaults.clone());
-                        tbl_schema.generated.extend(src.generated.clone());
-                    }
+                    let Some(src) = catalog.get(&src_name) else {
+                        return Err(DialectError(format!(
+                            "CREATE TABLE `{table_name}` LIKE references unknown table `{src_name}`"
+                        )));
+                    };
+                    tbl_schema.columns.extend(src.columns.clone());
+                    tbl_schema.defaults.extend(src.defaults.clone());
+                    tbl_schema.generated.extend(src.generated.clone());
                 }
 
                 for col in &ct.columns {
@@ -181,6 +184,42 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
                                 tbl.generated.insert(new_c);
                             }
                         }
+                        sqlparser::ast::AlterTableOperation::ModifyColumn {
+                            col_name,
+                            data_type,
+                            options,
+                            ..
+                        } => {
+                            let cname = normalize_ident(&col_name);
+                            let col_def = sqlparser::ast::ColumnDef {
+                                name: col_name,
+                                data_type,
+                                collation: None,
+                                options: options
+                                    .into_iter()
+                                    .map(|option| sqlparser::ast::ColumnOptionDef {
+                                        name: None,
+                                        option,
+                                    })
+                                    .collect(),
+                            };
+                            let parsed = parse_column_def(&col_def);
+                            let tbl = catalog.tables.get_mut(&table_name).unwrap();
+                            if !tbl.columns.contains_key(&cname) {
+                                return Err(DialectError(format!(
+                                    "ALTER TABLE `{table_name}` MODIFY COLUMN: unknown column `{cname}`"
+                                )));
+                            }
+                            tbl.defaults.remove(&cname);
+                            tbl.generated.remove(&cname);
+                            tbl.columns.insert(cname.clone(), parsed.ty);
+                            if parsed.has_default {
+                                tbl.defaults.insert(cname.clone());
+                            }
+                            if parsed.is_generated {
+                                tbl.generated.insert(cname);
+                            }
+                        }
                         sqlparser::ast::AlterTableOperation::AlterColumn { column_name, op } => {
                             let cname = normalize_ident(&column_name);
                             let tbl = catalog.tables.get_mut(&table_name).unwrap();
@@ -248,6 +287,8 @@ pub fn load_schema_ddl(ddl: &str) -> Result<Catalog, DialectError> {
             | sqlparser::ast::Statement::CreateDatabase { .. }
             | sqlparser::ast::Statement::CreateSchema { .. }
             | sqlparser::ast::Statement::SetVariable { .. }
+            | sqlparser::ast::Statement::SetNames { .. }
+            | sqlparser::ast::Statement::SetNamesDefault {}
             | sqlparser::ast::Statement::StartTransaction { .. }
             | sqlparser::ast::Statement::Commit { .. }
             | sqlparser::ast::Statement::Use(_)
@@ -328,7 +369,8 @@ fn normalize_object_name(name: &sqlparser::ast::ObjectName) -> String {
 fn map_mysql_data_type(dt: &sqlparser::ast::DataType) -> Type {
     match dt {
         sqlparser::ast::DataType::Boolean | sqlparser::ast::DataType::Bool => Type::bool(),
-        sqlparser::ast::DataType::TinyInt(Some(1)) => Type::bool(),
+        sqlparser::ast::DataType::TinyInt(Some(1))
+        | sqlparser::ast::DataType::UnsignedTinyInt(Some(1)) => Type::bool(),
         sqlparser::ast::DataType::TinyInt(_)
         | sqlparser::ast::DataType::SmallInt(_)
         | sqlparser::ast::DataType::MediumInt(_)
@@ -339,6 +381,10 @@ fn map_mysql_data_type(dt: &sqlparser::ast::DataType) -> Type {
         | sqlparser::ast::DataType::Int4(_)
         | sqlparser::ast::DataType::Int8(_)
         | sqlparser::ast::DataType::UnsignedInt(_)
+        | sqlparser::ast::DataType::UnsignedInteger(_)
+        | sqlparser::ast::DataType::UnsignedInt2(_)
+        | sqlparser::ast::DataType::UnsignedInt4(_)
+        | sqlparser::ast::DataType::UnsignedInt8(_)
         | sqlparser::ast::DataType::UnsignedBigInt(_)
         | sqlparser::ast::DataType::UnsignedSmallInt(_)
         | sqlparser::ast::DataType::UnsignedTinyInt(_)
@@ -360,6 +406,7 @@ fn map_mysql_data_type(dt: &sqlparser::ast::DataType) -> Type {
         | sqlparser::ast::DataType::LongText
         | sqlparser::ast::DataType::String(_)
         | sqlparser::ast::DataType::Varchar(_)
+        | sqlparser::ast::DataType::Nvarchar(_)
         | sqlparser::ast::DataType::CharVarying(_)
         | sqlparser::ast::DataType::CharacterVarying(_)
         | sqlparser::ast::DataType::Char(_)
@@ -379,6 +426,10 @@ fn map_mysql_data_type(dt: &sqlparser::ast::DataType) -> Type {
         sqlparser::ast::DataType::Date => Type::scalar("date"),
         sqlparser::ast::DataType::Time(_, _) => Type::scalar("time"),
         sqlparser::ast::DataType::JSON | sqlparser::ast::DataType::JSONB => Type::scalar("json"),
-        other => crate::schema::map_mysql_type_name(&other.to_string(), &other.to_string()),
+        other => {
+            let raw = other.to_string();
+            let base = raw.split('(').next().unwrap_or(&raw);
+            crate::schema::map_mysql_type_name(base, &raw)
+        }
     }
 }

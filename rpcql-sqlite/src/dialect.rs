@@ -146,7 +146,28 @@ pub(crate) fn introspect_connection(conn: &rusqlite::Connection) -> Result<Catal
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| DialectError(e.to_string()))?;
 
+    let mut without_rowid = BTreeSet::new();
+    {
+        let mut tl_stmt = conn
+            .prepare("PRAGMA main.table_list")
+            .map_err(|e| DialectError(e.to_string()))?;
+        let tl_rows = tl_stmt
+            .query_map([], |row| {
+                let name: String = row.get(1)?;
+                let wr: i64 = row.get(4)?;
+                Ok((name, wr))
+            })
+            .map_err(|e| DialectError(e.to_string()))?;
+        for row in tl_rows {
+            let (name, wr) = row.map_err(|e| DialectError(e.to_string()))?;
+            if wr != 0 {
+                without_rowid.insert(name);
+            }
+        }
+    }
+
     for table_name in table_names {
+        let is_without_rowid = without_rowid.contains(&table_name);
         let pragma = format!("PRAGMA table_xinfo({})", sql::quote_ident(&table_name));
         let mut p_stmt = conn
             .prepare(&pragma)
@@ -187,8 +208,10 @@ pub(crate) fn introspect_connection(conn: &rusqlite::Connection) -> Result<Catal
             } else {
                 Type::maybe(base_ty)
             };
-            let is_rowid_pk =
-                pk == 1 && pk_count == 1 && col_type.trim().eq_ignore_ascii_case("INTEGER");
+            let is_rowid_pk = !is_without_rowid
+                && pk == 1
+                && pk_count == 1
+                && col_type.trim().eq_ignore_ascii_case("INTEGER");
             let has_default = is_rowid_pk
                 || matches!(dflt, Some(v) if !matches!(v, rusqlite::types::Value::Null));
             if has_default || hidden == 2 || hidden == 3 {

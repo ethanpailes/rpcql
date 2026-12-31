@@ -899,7 +899,6 @@ fn pg_ext_exec_uses_spi_connect_mut_for_volatile_and_spi_connect_for_stable() {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-pg-ext/src/lib.rs:1131,1353 pass 4 args to crate::exec_inner (expects 5 with volatile: bool), breaking cargo check --features pg_test with E0061"]
 fn bug_pg_ext_pg_test_exec_inner_calls_match_arity() {
     let ext_src = read_repo_file("rpcql-pg-ext/src/lib.rs");
     let def_idx = ext_src
@@ -930,7 +929,6 @@ fn bug_pg_ext_pg_test_exec_inner_calls_match_arity() {
 }
 
 #[test]
-#[ignore = "BUG: emit_sql_wrappers emits SQL for non-postgres dialects and mismatched format_version that rpcql-pg-ext::load_module_uncached rejects at runtime"]
 fn bug_emit_sql_wrappers_rejects_non_postgres_dialect_and_bad_format_version() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY);";
     let src = "import schema::t;\nquery q() { t.map(\\r -> { id: r.id }) }\n";
@@ -952,7 +950,6 @@ fn bug_emit_sql_wrappers_rejects_non_postgres_dialect_and_bad_format_version() {
 }
 
 #[test]
-#[ignore = "BUG: emit_sql_wrappers allows query/modify names colliding with reserved rpcql-pg-ext entrypoints (_exec, check_schema, etc.) in schema rpcql"]
 fn bug_emit_sql_wrappers_rejects_reserved_pg_ext_names_in_rpcql_schema() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY);";
     for reserved in [
@@ -976,7 +973,6 @@ fn bug_emit_sql_wrappers_rejects_reserved_pg_ext_names_in_rpcql_schema() {
 }
 
 #[test]
-#[ignore = "BUG: emit_sql_wrappers extracts Maybe<jsonb> with bare (_row->'k'), converting SQL NULL (from row_to_json) into non-NULL JSONB 'null' instead of SQL NULL"]
 fn bug_codegen_maybe_jsonb_column_preserves_sql_null() {
     let ddl = "CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, meta JSONB);";
     let src = r#"
@@ -994,7 +990,6 @@ modify ins_doc(meta: Maybe<jsonb>) { docs.insert({ meta: meta }).returning(\d ->
 }
 
 #[test]
-#[ignore = "BUG: decode_value rejects JSON null for non-nullable json/jsonb even though emit_sql_wrappers encodes 'null'::jsonb as JSON null via jsonb_build_array(to_jsonb(x))"]
 fn bug_decode_value_accepts_json_null_for_json_and_jsonb() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY);";
     let src = "import schema::t;\nquery q(a: json, b: jsonb) { t.map(\\r -> { id: r.id }) }\n";

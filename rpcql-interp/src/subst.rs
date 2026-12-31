@@ -128,7 +128,7 @@ pub fn subst_scalar(
         }
         ScalarIrKind::Col { row, field } => {
             if let Some(repl) = subst.get(row) {
-                return project_field(repl, field, budget);
+                return project_field(repl, field, &s.ty, budget);
             }
             ScalarIrKind::Col {
                 row: *row,
@@ -229,10 +229,34 @@ pub fn subst_scalar(
     })
 }
 
+/// Converts a record-valued `ScalarIrKind::If` expression into a flat `RecordLit`
+/// of per-field `If` expressions so pruning and SQL lowering can consume it.
+pub fn normalize_record_scalar(
+    s: &ScalarIr,
+    budget: &mut AstBudget,
+) -> Result<ScalarIr, RuntimeError> {
+    if !matches!(s.kind, ScalarIrKind::If { .. }) {
+        return Ok(s.clone());
+    }
+    let rpcql_core::Type::Record(rec) = &s.ty else {
+        return Ok(s.clone());
+    };
+    let mut items = Vec::with_capacity(rec.fields.len());
+    for (field, fty) in &rec.fields {
+        let projected = project_field(s, field, fty, budget)?;
+        items.push((field.clone(), projected));
+    }
+    Ok(ScalarIr {
+        kind: ScalarIrKind::RecordLit(items),
+        ty: s.ty.clone(),
+    })
+}
+
 /// Projects `.field` out of a substituted record `ScalarIr`.
 fn project_field(
     base: &ScalarIr,
     field: &str,
+    fallback_ty: &rpcql_core::Type,
     budget: &mut AstBudget,
 ) -> Result<ScalarIr, RuntimeError> {
     match &base.kind {
@@ -243,8 +267,9 @@ fn project_field(
                     .fields
                     .get(field)
                     .cloned()
-                    .unwrap_or(rpcql_core::Type::Unit),
-                _ => rpcql_core::Type::Unit,
+                    .filter(|t| !matches!(t, rpcql_core::Type::TypeParam { .. }))
+                    .unwrap_or_else(|| fallback_ty.clone()),
+                _ => fallback_ty.clone(),
             };
             Ok(ScalarIr {
                 kind: ScalarIrKind::Col {
@@ -274,14 +299,44 @@ fn project_field(
                 return Ok(v.clone());
             }
             if let Some((from, _)) = renames.iter().find(|(_, to)| to == field) {
-                return project_field(inner, from, budget);
+                return project_field(inner, from, fallback_ty, budget);
             }
             if removes.iter().any(|r| r == field) {
                 return Err(RuntimeError::InternalTypeError(format!(
                     "field `{field}` was removed in substituted record update"
                 )));
             }
-            project_field(inner, field, budget)
+            if renames.iter().any(|(from, _)| from == field) {
+                return Err(RuntimeError::InternalTypeError(format!(
+                    "field `{field}` was renamed away in substituted record update"
+                )));
+            }
+            project_field(inner, field, fallback_ty, budget)
+        }
+        ScalarIrKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            budget.charge(1)?;
+            budget.count_scalar(cond)?;
+            let then_p = project_field(then_expr, field, fallback_ty, budget)?;
+            let else_p = project_field(else_expr, field, fallback_ty, budget)?;
+            let ty = if matches!(then_p.ty, rpcql_core::Type::Maybe(_))
+                || matches!(else_p.ty, rpcql_core::Type::Maybe(_))
+            {
+                rpcql_core::Type::maybe(then_p.ty.clone())
+            } else {
+                then_p.ty.clone()
+            };
+            Ok(ScalarIr {
+                kind: ScalarIrKind::If {
+                    cond: cond.clone(),
+                    then_expr: Box::new(then_p),
+                    else_expr: Box::new(else_p),
+                },
+                ty,
+            })
         }
         _ => Err(RuntimeError::InternalTypeError(format!(
             "cannot project field `{field}` from non-record expression"

@@ -108,7 +108,7 @@ impl LineIndex {
         let target = col_utf16 as usize;
         let mut seen = 0usize;
         for (rel_byte, ch) in line_text.char_indices() {
-            if seen >= target || ch == '\n' {
+            if seen >= target || ch == '\n' || ch == '\r' {
                 return line_start + rel_byte;
             }
             seen += ch.len_utf16();

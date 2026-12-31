@@ -757,7 +757,6 @@ fn ffi_concurrent_reads_on_shared_module_handle() {
 }
 
 #[test]
-#[ignore = "BUG: rpcql_mysql_plan_query_value_json silently encodes non-finite float8 (inf/NaN) as JSON null in template (runtime.rs:967), unlike plan_query_json which returns rc=1"]
 fn bug_ffi_plan_query_value_rejects_non_finite_float_in_template() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY);";
     let src = "query inf_val() { 1e308 * 2.0 }\n";
@@ -780,7 +779,6 @@ fn bug_ffi_plan_query_value_rejects_non_finite_float_in_template() {
 }
 
 #[test]
-#[ignore = "BUG: python/rpcqlmysql qmark_to_pyformat skips the char after backslash inside single quotes without doubling '%', leaving '\\%' unescaped"]
 fn bug_python_qmark_to_pyformat_escapes_percent_after_backslash() {
     let py_dir = repo_root().join("python/rpcqlmysql");
     let output = std::process::Command::new("python3")
@@ -804,7 +802,6 @@ fn bug_python_qmark_to_pyformat_escapes_percent_after_backslash() {
 }
 
 #[test]
-#[ignore = "BUG: rpcql_mysql_plan_query_json accepts JSON bool/object/array for numeric args (runtime.rs:677) and stringifies them instead of returning rc=1"]
 fn bug_ffi_numeric_arg_rejects_bool_object_array() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, price DECIMAL(10, 2) NOT NULL);";
     let src = "import schema::t;\nquery q(p: numeric) { t.filter(\\r -> r.price == p).map(\\r -> { id: r.id }) }\n";
@@ -830,7 +827,6 @@ fn bug_ffi_numeric_arg_rejects_bool_object_array() {
 }
 
 #[test]
-#[ignore = "BUG: rpcql_mysql_plan_query_json accepts {\"All\": 123} payload for a unit enum variant (runtime.rs:820) instead of returning rc=1"]
 fn bug_ffi_enum_unit_variant_rejects_payload() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY);";
     let src = r#"

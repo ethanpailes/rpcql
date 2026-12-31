@@ -1,6 +1,6 @@
 use super::{
     emit_jsdoc, format_params_sig, format_ts_type, row_interface_name, to_camel_case,
-    ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
+    ts_method_name, ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -95,7 +95,7 @@ pub(super) fn emit_client(
                 out.push('\n');
                 emit_jsdoc(out, m.doc.as_deref(), "  ");
                 let sig = format_params_sig(&m.params, ctx)?;
-                let method = ts_prop_name(&to_camel_case(&m.name));
+                let method = ts_method_name(&m.name);
                 let _ = writeln!(out, "  {method}({sig}): number {{");
                 let args_expr = format_args_expr(&m.params, needs_json_helper);
                 let _ = writeln!(
@@ -142,7 +142,7 @@ fn emit_value_method(
     out.push('\n');
     emit_jsdoc(out, doc, "  ");
     let sig = format_params_sig(params, ctx)?;
-    let method = ts_prop_name(&to_camel_case(name));
+    let method = ts_method_name(name);
     let ret_ty = format_ts_type(return_type, ctx)?;
     let _ = writeln!(out, "  {method}({sig}): {ret_ty} {{");
     let args_expr = format_args_expr(params, needs_json_helper);
@@ -183,7 +183,7 @@ fn emit_rows_method(
     out.push('\n');
     emit_jsdoc(out, doc, "  ");
     let sig = format_params_sig(params, ctx)?;
-    let method = ts_prop_name(&to_camel_case(name));
+    let method = ts_method_name(name);
     let row_name = row_interface_name(name);
     let _ = writeln!(out, "  {method}({sig}): {row_name}[] {{");
     let args_expr = format_args_expr(params, needs_json_helper);

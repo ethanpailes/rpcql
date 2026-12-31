@@ -16,9 +16,9 @@ use rpcql_compiler::ast::{
     self, Block, Expr, ExprKind, Item, Pattern, PatternKind, QueryCallback, RelOpCall, Stmt,
 };
 use rpcql_compiler::infer::InfType;
-use rpcql_compiler::semantics::{Symbol, SymbolKind};
+use rpcql_compiler::semantics::{SemanticIndex, Symbol, SymbolKind};
 use rpcql_compiler::token::{Token, TokenKind};
-use rpcql_core::{LineIndex, Span, find_ddl_symbol_span};
+use rpcql_core::{Capabilities, LineIndex, Span, StructId, find_ddl_symbol_span};
 use std::collections::{BTreeSet, HashMap};
 
 const TT_KEYWORD: u32 = 0;
@@ -162,6 +162,7 @@ fn collect_suite_keyword_spans(tokens: &[Token]) -> BTreeSet<(usize, usize)> {
     let mut state = State::Outside;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut param_brace_depth = 0usize;
     let mut i = 0usize;
 
     while i < toks.len() {
@@ -254,6 +255,7 @@ fn collect_suite_keyword_spans(tokens: &[Token]) -> BTreeSet<(usize, usize)> {
                 TokenKind::Ident(_) => state = State::TestAfterName,
                 TokenKind::LParen => {
                     paren_depth = 1;
+                    param_brace_depth = 0;
                     state = State::TestParams;
                 }
                 TokenKind::LBrace => {
@@ -269,6 +271,7 @@ fn collect_suite_keyword_spans(tokens: &[Token]) -> BTreeSet<(usize, usize)> {
             State::TestAfterName => match &tok.kind {
                 TokenKind::LParen => {
                     paren_depth = 1;
+                    param_brace_depth = 0;
                     state = State::TestParams;
                 }
                 TokenKind::Ident(name) if name == "using" => {
@@ -290,8 +293,56 @@ fn collect_suite_keyword_spans(tokens: &[Token]) -> BTreeSet<(usize, usize)> {
                 TokenKind::RParen => {
                     paren_depth -= 1;
                     if paren_depth == 0 {
+                        param_brace_depth = 0;
                         state = State::TestAfterParams;
                     }
+                }
+                TokenKind::LBrace => {
+                    let prev_starts_type = i
+                        .checked_sub(1)
+                        .and_then(|prev| toks.get(prev))
+                        .is_some_and(|t| {
+                            matches!(
+                                t.kind,
+                                TokenKind::Colon
+                                    | TokenKind::Lt
+                                    | TokenKind::Comma
+                                    | TokenKind::LParen
+                                    | TokenKind::Rel
+                                    | TokenKind::Mod
+                                    | TokenKind::Star
+                                    | TokenKind::Arrow
+                                    | TokenKind::LBracket
+                            )
+                        });
+                    if param_brace_depth > 0 || prev_starts_type {
+                        param_brace_depth += 1;
+                    } else {
+                        paren_depth = 0;
+                        brace_depth += 1;
+                        state = State::InsideTestBody;
+                    }
+                }
+                TokenKind::RBrace => {
+                    if param_brace_depth > 0 {
+                        param_brace_depth -= 1;
+                    } else {
+                        paren_depth = 0;
+                        brace_depth = 0;
+                        state = State::Outside;
+                    }
+                }
+                TokenKind::Semi if param_brace_depth > 0 => {
+                    brace_depth += param_brace_depth;
+                    param_brace_depth = 0;
+                    paren_depth = 0;
+                    state = State::InsideTestBody;
+                }
+                TokenKind::Suite => {
+                    paren_depth = 0;
+                    param_brace_depth = 0;
+                    brace_depth = 0;
+                    state = State::SuiteHeader;
                 }
                 _ => {}
             },
@@ -423,7 +474,7 @@ fn classify_token(
             if contextual_kw_spans.contains(&(span.start, span.end)) {
                 return Some((TT_KEYWORD, 0));
             }
-            if name == "Maybe" || name == "List" {
+            if matches!(name.as_str(), "Maybe" | "List" | "First" | "One") {
                 return Some((TT_TYPE, 0));
             }
             let is_def = def_spans.contains(&(span.start, span.end));
@@ -540,10 +591,8 @@ pub fn hover(doc: &Document, pos: Position) -> Option<Hover> {
 fn format_symbol_hover_header(doc: &Document, sym: &Symbol, ty: Option<&InfType>) -> String {
     match sym.kind {
         SymbolKind::Function | SymbolKind::Query | SymbolKind::Modify => {
-            if let Some(def_span) = sym.def_span {
-                if let Some(sig) = doc.analysis.semantics.signatures.get(&def_span) {
-                    return sig.clone();
-                }
+            if let Some(sig) = lookup_callable_signature(doc, sym) {
+                return sig;
             }
             let kw = match sym.kind {
                 SymbolKind::Function => "fn",
@@ -609,7 +658,8 @@ fn format_symbol_hover_header(doc: &Document, sym: &Symbol, ty: Option<&InfType>
                 format!("{owner}.{}: {t}", sym.name)
             }
             (Some(owner), _) => format!("{owner}.{}", sym.name),
-            _ => sym.name.clone(),
+            (None, Some(t)) if !matches!(t, InfType::Error) => format!("{}: {t}", sym.name),
+            (None, _) => sym.name.clone(),
         },
         SymbolKind::Column => match ty {
             Some(t) if !matches!(t, InfType::Error) => format!("column {}: {t}", sym.name),
@@ -624,14 +674,12 @@ fn format_symbol_hover_header(doc: &Document, sym: &Symbol, ty: Option<&InfType>
 }
 
 pub fn goto_definition(doc: &Document, pos: Position) -> Option<GotoDefinitionResponse> {
+    let offset = pos_to_offset(&doc.line_index, &doc.text, pos);
     let (_, sym) = lookup_symbol_at_pos(doc, pos)?;
     if let Some(def_span) = sym.def_span {
-        let sym_mod = sym.module.as_deref().unwrap_or(&[]);
-        if sym_mod != doc.module_path.as_slice() {
-            if let Some(root) = &doc.module_root
-                && !sym_mod.is_empty()
-                && let Some(target_path) = rpcql_compiler::FsModuleLoader::new(root).resolve_path(sym_mod)
-                && let Ok(target_text) = std::fs::read_to_string(&target_path)
+        if !doc.is_defining_module(sym) {
+            let sym_mod = sym.module.as_deref().unwrap_or(&[]);
+            if let Some((target_path, target_text)) = doc.read_module_source(sym_mod)
                 && let Some(target_uri) = path_to_uri(&target_path)
             {
                 let target_idx = LineIndex::new(&target_text);
@@ -660,9 +708,16 @@ pub fn goto_definition(doc: &Document, pos: Position) -> Option<GotoDefinitionRe
         }
         SymbolKind::Column => {
             let table_name = sym.owner.clone().or_else(|| {
-                let imported = imported_table_names(doc);
-                let mut matches: Vec<&String> = imported
-                    .iter()
+                let mut candidates: BTreeSet<String> = imported_table_names_at(doc, Some(offset))
+                    .into_iter()
+                    .collect();
+                for rsym in doc.analysis.semantics.resolutions.values() {
+                    if rsym.kind == SymbolKind::Table {
+                        candidates.insert(rsym.name.clone());
+                    }
+                }
+                let mut matches: Vec<String> = candidates
+                    .into_iter()
                     .filter(|t| {
                         doc.catalog
                             .get(t.as_str())
@@ -670,7 +725,7 @@ pub fn goto_definition(doc: &Document, pos: Position) -> Option<GotoDefinitionRe
                     })
                     .collect();
                 if matches.len() == 1 {
-                    matches.pop().cloned()
+                    matches.pop()
                 } else {
                     None
                 }
@@ -685,22 +740,187 @@ pub fn goto_definition(doc: &Document, pos: Position) -> Option<GotoDefinitionRe
     }
 }
 
-fn imported_table_names(doc: &Document) -> Vec<String> {
+fn imported_table_names_at(doc: &Document, offset: Option<usize>) -> Vec<String> {
     let mut wildcard = false;
-    let mut explicit = Vec::new();
+    let mut explicit = BTreeSet::new();
     for item in &doc.analysis.program.items {
-        if let Item::Import(imp) = item {
-            match imp {
-                ast::ImportDecl::Table { name, .. } => explicit.push(name.node.clone()),
-                ast::ImportDecl::SchemaWildcard { .. } => wildcard = true,
-                ast::ImportDecl::ModuleOrSymbol { .. } => {}
+        match item {
+            Item::Import(ast::ImportDecl::Table { name, .. }) => {
+                explicit.insert(name.node.clone());
             }
+            Item::Import(ast::ImportDecl::SchemaWildcard { .. }) => wildcard = true,
+            Item::Fn(fd) => collect_imports_block(&fd.body, offset, &mut wildcard, &mut explicit),
+            Item::Query(qd) => collect_imports_block(&qd.body, offset, &mut wildcard, &mut explicit),
+            Item::Modify(md) => collect_imports_block(&md.body, offset, &mut wildcard, &mut explicit),
+            Item::Suite(sd) => {
+                for si in &sd.items {
+                    if let ast::SuiteItem::Test(t) = si {
+                        collect_imports_block(&t.body, offset, &mut wildcard, &mut explicit);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if wildcard {
         doc.catalog.tables.keys().cloned().collect()
     } else {
-        explicit
+        explicit.into_iter().collect()
+    }
+}
+
+fn collect_imports_block(
+    block: &Block,
+    offset: Option<usize>,
+    wildcard: &mut bool,
+    explicit: &mut BTreeSet<String>,
+) {
+    if let Some(off) = offset
+        && !(block.span.start <= off && off <= block.span.end)
+    {
+        return;
+    }
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Import(ast::ImportDecl::Table { name, span }) => {
+                if offset.is_none_or(|off| span.start <= off) {
+                    explicit.insert(name.node.clone());
+                }
+            }
+            Stmt::Import(ast::ImportDecl::SchemaWildcard { span }) => {
+                if offset.is_none_or(|off| span.start <= off) {
+                    *wildcard = true;
+                }
+            }
+            Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
+                collect_imports_expr(value, offset, wildcard, explicit);
+            }
+            Stmt::LetElse {
+                value, else_block, ..
+            } => {
+                collect_imports_expr(value, offset, wildcard, explicit);
+                collect_imports_block(else_block, offset, wildcard, explicit);
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                collect_imports_expr(v, offset, wildcard, explicit);
+            }
+            Stmt::Expr { expr, .. } => collect_imports_expr(expr, offset, wildcard, explicit),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_imports_expr(tail, offset, wildcard, explicit);
+    }
+}
+
+fn collect_imports_expr(
+    expr: &Expr,
+    offset: Option<usize>,
+    wildcard: &mut bool,
+    explicit: &mut BTreeSet<String>,
+) {
+    if let Some(off) = offset
+        && !(expr.span.start <= off && off <= expr.span.end)
+    {
+        return;
+    }
+    match &expr.kind {
+        ExprKind::Block(b) => collect_imports_block(b, offset, wildcard, explicit),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            collect_imports_expr(cond, offset, wildcard, explicit);
+            collect_imports_block(then_block, offset, wildcard, explicit);
+            if let Some(eb) = else_expr {
+                collect_imports_expr(eb, offset, wildcard, explicit);
+            }
+        }
+        ExprKind::IfLet {
+            value,
+            then_block,
+            else_expr,
+            ..
+        } => {
+            collect_imports_expr(value, offset, wildcard, explicit);
+            collect_imports_block(then_block, offset, wildcard, explicit);
+            if let Some(eb) = else_expr {
+                collect_imports_expr(eb, offset, wildcard, explicit);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_imports_expr(scrutinee, offset, wildcard, explicit);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_imports_expr(g, offset, wildcard, explicit);
+                }
+                collect_imports_expr(&arm.body, offset, wildcard, explicit);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            collect_imports_expr(cond, offset, wildcard, explicit);
+            collect_imports_block(body, offset, wildcard, explicit);
+        }
+        ExprKind::For { iter, body, .. } => {
+            collect_imports_expr(iter, offset, wildcard, explicit);
+            collect_imports_block(body, offset, wildcard, explicit);
+        }
+        ExprKind::ScriptLambda { body, .. } => {
+            collect_imports_expr(body, offset, wildcard, explicit);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_imports_expr(callee, offset, wildcard, explicit);
+            for a in args {
+                collect_imports_expr(a, offset, wildcard, explicit);
+            }
+        }
+        ExprKind::RelOp { base, op } => {
+            collect_imports_expr(base, offset, wildcard, explicit);
+            match op {
+                RelOpCall::Named { args, .. } => {
+                    for a in args {
+                        collect_imports_expr(a, offset, wildcard, explicit);
+                    }
+                }
+                RelOpCall::Insert {
+                    source: ast::InsertSource::Expr(e),
+                    ..
+                } => collect_imports_expr(e, offset, wildcard, explicit),
+                RelOpCall::OnConflict {
+                    updater: Some(u), ..
+                } => collect_imports_expr(u, offset, wildcard, explicit),
+                _ => {}
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                if let Some(val) = &f.value {
+                    collect_imports_expr(val, offset, wildcard, explicit);
+                }
+            }
+        }
+        ExprKind::RecordLit(fields) => {
+            for (_, val) in fields {
+                collect_imports_expr(val, offset, wildcard, explicit);
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for it in items {
+                collect_imports_expr(it, offset, wildcard, explicit);
+            }
+        }
+        ExprKind::Ascribe { expr: e, .. }
+        | ExprKind::FieldAccess { base: e, .. }
+        | ExprKind::TupleAccess { base: e, .. }
+        | ExprKind::Unary { expr: e, .. }
+        | ExprKind::AddrOf(e)
+        | ExprKind::Deref(e) => collect_imports_expr(e, offset, wildcard, explicit),
+        ExprKind::Binary { left, right, .. } => {
+            collect_imports_expr(left, offset, wildcard, explicit);
+            collect_imports_expr(right, offset, wildcard, explicit);
+        }
+        _ => {}
     }
 }
 
@@ -763,6 +983,23 @@ pub fn references(
             collect_shorthands_program(&candidate.analysis.program, &mut shorthands);
         }
         let mut spans = spans_for_symbol(candidate, sym, &shorthands);
+        // Exclude `as <alias>` binding spans so an aliased import is counted once at its
+        // imported symbol path rather than twice (goto-def and hover still resolve the alias).
+        let alias_spans: BTreeSet<(usize, usize)> = candidate
+            .analysis
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Import(ast::ImportDecl::ModuleOrSymbol {
+                    alias: Some(a), ..
+                }) => Some((a.span.start, a.span.end)),
+                _ => None,
+            })
+            .collect();
+        if !alias_spans.is_empty() {
+            spans.retain(|s| !alias_spans.contains(&(s.start, s.end)));
+        }
         if !include_declaration
             && candidate.is_defining_module(sym)
             && let Some(def_span) = sym.def_span
@@ -781,13 +1018,17 @@ pub fn references(
 
 pub fn document_highlight(doc: &Document, pos: Position) -> Option<Vec<DocumentHighlight>> {
     let (_, sym) = lookup_symbol_at_pos(doc, pos)?;
-    let spans = doc.analysis.semantics.references_to(sym);
+    let mut shorthands = Vec::new();
+    if sym.kind == SymbolKind::StructField {
+        collect_shorthands_program(&doc.analysis.program, &mut shorthands);
+    }
+    let spans = spans_for_symbol(doc, sym, &shorthands);
     Some(
         spans
             .into_iter()
             .map(|span| DocumentHighlight {
                 range: span_to_range(&doc.line_index, &doc.text, span),
-                kind: Some(if sym.def_span == Some(span) {
+                kind: Some(if sym.def_span == Some(span) && doc.is_defining_module(sym) {
                     DocumentHighlightKind::WRITE
                 } else {
                     DocumentHighlightKind::READ
@@ -910,9 +1151,51 @@ struct ShorthandSite {
 fn collect_shorthands_program(program: &ast::Program, out: &mut Vec<ShorthandSite>) {
     for item in &program.items {
         match item {
-            Item::Fn(fd) => collect_shorthands_block(&fd.body, out),
-            Item::Query(qd) => collect_shorthands_block(&qd.body, out),
-            Item::Modify(md) => collect_shorthands_block(&md.body, out),
+            Item::Fn(fd) => {
+                for p in &fd.params {
+                    collect_shorthands_pattern(&p.pattern, out);
+                }
+                collect_shorthands_block(&fd.body, out);
+            }
+            Item::Query(qd) => {
+                for p in &qd.params {
+                    collect_shorthands_pattern(&p.pattern, out);
+                }
+                collect_shorthands_block(&qd.body, out);
+            }
+            Item::Modify(md) => {
+                for p in &md.params {
+                    collect_shorthands_pattern(&p.pattern, out);
+                }
+                collect_shorthands_block(&md.body, out);
+            }
+            Item::Suite(sd) => {
+                for si in &sd.items {
+                    match si {
+                        ast::SuiteItem::Db(db) => {
+                            for tbl in &db.tables {
+                                for row in &tbl.rows {
+                                    for (_, e) in &row.node {
+                                        collect_shorthands_expr(e, out);
+                                    }
+                                }
+                            }
+                        }
+                        ast::SuiteItem::Test(t) => {
+                            for p in &t.params {
+                                collect_shorthands_pattern(&p.pattern, out);
+                            }
+                            collect_shorthands_block(&t.body, out);
+                            if let Some(cases) = &t.cases {
+                                for case in &cases.node {
+                                    collect_shorthands_expr(&case.value, out);
+                                }
+                            }
+                        }
+                        ast::SuiteItem::ImportDb { .. } => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -937,6 +1220,13 @@ fn collect_shorthands_block(block: &Block, out: &mut Vec<ShorthandSite>) {
             }
             Stmt::Assign { value, .. } => collect_shorthands_expr(value, out),
             Stmt::Return { value: Some(v), .. } => collect_shorthands_expr(v, out),
+            Stmt::Seed(seed) => {
+                for row in &seed.rows {
+                    for (_, e) in &row.node {
+                        collect_shorthands_expr(e, out);
+                    }
+                }
+            }
             Stmt::Expr { expr, .. } => collect_shorthands_expr(expr, out),
             _ => {}
         }
@@ -963,6 +1253,11 @@ fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<ShorthandSite>) {
                 }
             }
         }
+        ExprKind::RecordLit(fields) => {
+            for (_, val) in fields {
+                collect_shorthands_expr(val, out);
+            }
+        }
         ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
             for it in items {
                 collect_shorthands_expr(it, out);
@@ -971,7 +1266,9 @@ fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<ShorthandSite>) {
         ExprKind::Ascribe { expr: e, .. }
         | ExprKind::FieldAccess { base: e, .. }
         | ExprKind::TupleAccess { base: e, .. }
-        | ExprKind::Unary { expr: e, .. } => collect_shorthands_expr(e, out),
+        | ExprKind::Unary { expr: e, .. }
+        | ExprKind::AddrOf(e)
+        | ExprKind::Deref(e) => collect_shorthands_expr(e, out),
         ExprKind::Binary { left, right, .. } => {
             collect_shorthands_expr(left, out);
             collect_shorthands_expr(right, out);
@@ -984,10 +1281,20 @@ fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<ShorthandSite>) {
         }
         ExprKind::RelOp { base, op } => {
             collect_shorthands_expr(base, out);
-            if let RelOpCall::Named { args, .. } = op {
-                for a in args {
-                    collect_shorthands_expr(a, out);
+            match op {
+                RelOpCall::Named { args, .. } => {
+                    for a in args {
+                        collect_shorthands_expr(a, out);
+                    }
                 }
+                RelOpCall::Insert {
+                    source: ast::InsertSource::Expr(e),
+                    ..
+                } => collect_shorthands_expr(e, out),
+                RelOpCall::OnConflict {
+                    updater: Some(u), ..
+                } => collect_shorthands_expr(u, out),
+                _ => {}
             }
         }
         ExprKind::Block(b) => collect_shorthands_block(b, out),
@@ -1038,7 +1345,12 @@ fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<ShorthandSite>) {
             collect_shorthands_expr(iter, out);
             collect_shorthands_block(body, out);
         }
-        ExprKind::ScriptLambda { body, .. } => collect_shorthands_expr(body, out),
+        ExprKind::ScriptLambda { params, body, .. } => {
+            for p in params {
+                collect_shorthands_pattern(&p.pattern, out);
+            }
+            collect_shorthands_expr(body, out);
+        }
         _ => {}
     }
 }
@@ -1265,43 +1577,42 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
     // Dot completion from recovered incomplete `foo.`.
     if let Some(dc) = doc.analysis.semantics.dot_completion_at(offset) {
         let mut items = Vec::new();
-        let receiver = match &dc.receiver_type {
-            InfType::Materialized(inner) => inner.as_ref(),
-            other => other,
+        let (receiver, is_materialized) = match &dc.receiver_type {
+            InfType::Materialized(inner) => (inner.as_ref(), true),
+            other => (other, false),
         };
+        let caps = doc.dialect.as_dialect().capabilities();
         match receiver {
-            InfType::Struct { name, .. } => {
-                if let Some(sd) = doc.analysis.program.items.iter().find_map(|it| match it {
-                    Item::Struct(s) if s.name.node == *name => Some(s),
-                    _ => None,
-                }) {
-                    for f in &sd.fields {
-                        items.push(CompletionItem {
-                            label: f.name.node.clone(),
-                            kind: Some(CompletionItemKind::FIELD),
-                            detail: doc
-                                .analysis
-                                .semantics
-                                .expr_types
-                                .get(&f.name.span)
-                                .map(|t| t.to_string()),
-                            ..CompletionItem::default()
-                        });
-                    }
+            InfType::Struct { id, name, args } => {
+                for (label, detail) in find_struct_fields(doc, *id, name, args, is_materialized) {
+                    items.push(CompletionItem {
+                        label,
+                        kind: Some(CompletionItemKind::FIELD),
+                        detail,
+                        ..CompletionItem::default()
+                    });
                 }
             }
             InfType::Record(fields) => {
                 for (fname, fty) in fields {
+                    let detail = if is_materialized {
+                        materialize_inf_type(fty.clone()).to_string()
+                    } else {
+                        fty.to_string()
+                    };
                     items.push(CompletionItem {
                         label: fname.clone(),
                         kind: Some(CompletionItemKind::FIELD),
-                        detail: Some(fty.to_string()),
+                        detail: Some(detail),
                         ..CompletionItem::default()
                     });
                 }
             }
             InfType::Rel(_) => {
                 for (name, sig, _) in REL_OPS {
+                    if !op_supported_by_dialect(name, caps) {
+                        continue;
+                    }
                     items.push(CompletionItem {
                         label: (*name).to_string(),
                         kind: Some(CompletionItemKind::METHOD),
@@ -1310,8 +1621,25 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
                     });
                 }
             }
+            InfType::First(_) | InfType::One(_) => {
+                if caps.row_locking {
+                    for (name, sig, _) in REL_OPS {
+                        if matches!(*name, "lock_for_update" | "lock_for_share") {
+                            items.push(CompletionItem {
+                                label: (*name).to_string(),
+                                kind: Some(CompletionItemKind::METHOD),
+                                detail: Some((*sig).to_string()),
+                                ..CompletionItem::default()
+                            });
+                        }
+                    }
+                }
+            }
             InfType::Mod(_) => {
                 for (name, sig, _) in MOD_OPS {
+                    if !op_supported_by_dialect(name, caps) {
+                        continue;
+                    }
                     items.push(CompletionItem {
                         label: (*name).to_string(),
                         kind: Some(CompletionItemKind::METHOD),
@@ -1325,23 +1653,23 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
         return Some(CompletionResponse::Array(items));
     }
 
-    // `::` completion (`import schema::` or `Enum::`).
+    // `::` completion (`import schema::` or `[mod::]Enum::`).
     let prefix = &doc.text[..doc.text.floor_char_boundary(offset.min(doc.text.len()))];
-    if let Some(before_colons) = prefix.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').strip_suffix("::") {
-        let qualifier: String = before_colons
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let mut items = Vec::new();
-        if qualifier == "schema" {
-            let in_import = before_colons
-                .trim_end_matches("schema")
+    if let Some(before_colons) = prefix
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        .strip_suffix("::")
+    {
+        let (segments, before_path) = trailing_path_segments(before_colons);
+        if segments.as_slice() == ["schema"] {
+            let mut items = Vec::new();
+            let in_import = before_path
                 .trim_end()
-                .ends_with("import");
+                .strip_suffix("import")
+                .is_some_and(|head| {
+                    head.chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                });
             if in_import {
                 items.push(CompletionItem {
                     label: "*".to_string(),
@@ -1360,19 +1688,25 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
             }
             return Some(CompletionResponse::Array(items));
         }
-        if let Some(ed) = doc.analysis.program.items.iter().find_map(|it| match it {
-            Item::Enum(e) if e.name.node == qualifier => Some(e),
-            _ => None,
-        }) {
-            for v in &ed.variants {
-                items.push(CompletionItem {
-                    label: v.name.node.clone(),
-                    kind: Some(CompletionItemKind::ENUM_MEMBER),
-                    detail: Some(format!("{}::{}", ed.name.node, v.name.node)),
-                    ..CompletionItem::default()
-                });
+        if segments.len() == 1 {
+            let qualifier = segments[0];
+            if let Some(items) = enum_variant_completions(&doc.analysis.program, qualifier) {
+                return Some(CompletionResponse::Array(items));
             }
-            return Some(CompletionResponse::Array(items));
+            if let Some((mod_path, orig_name)) = resolve_imported_symbol(doc, qualifier)
+                && let Some(ext) = doc.analyze_external_module(&mod_path)
+                && let Some(items) = enum_variant_completions(&ext.program, &orig_name)
+            {
+                return Some(CompletionResponse::Array(items));
+            }
+        } else if segments.len() >= 2 {
+            let mod_prefix = &segments[..segments.len() - 1];
+            let enum_name = segments[segments.len() - 1];
+            let mod_path = resolve_module_prefix(doc, mod_prefix);
+            if let Some(ext) = doc.analyze_external_module(&mod_path) {
+                let items = enum_variant_completions(&ext.program, enum_name).unwrap_or_default();
+                return Some(CompletionResponse::Array(items));
+            }
         }
     }
 
@@ -1412,7 +1746,51 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
             ..CompletionItem::default()
         });
     }
-    for tname in imported_table_names(doc) {
+    for item in &doc.analysis.program.items {
+        let Item::Import(ast::ImportDecl::ModuleOrSymbol { path, alias, .. }) = item else {
+            continue;
+        };
+        let label = alias
+            .as_ref()
+            .map_or(&path.last().node, |a| &a.node)
+            .clone();
+        let Some(sym) = doc
+            .analysis
+            .semantics
+            .resolutions
+            .get(&path.last().span)
+            .or_else(|| doc.analysis.semantics.resolutions.get(&path.span()))
+        else {
+            continue;
+        };
+        if !seen.insert(label.clone()) {
+            continue;
+        }
+        let kind = match sym.kind {
+            SymbolKind::Function | SymbolKind::Query | SymbolKind::Modify => {
+                CompletionItemKind::FUNCTION
+            }
+            SymbolKind::Struct => CompletionItemKind::STRUCT,
+            SymbolKind::Enum => CompletionItemKind::ENUM,
+            SymbolKind::TypeAlias => CompletionItemKind::TYPE_PARAMETER,
+            SymbolKind::Module => CompletionItemKind::MODULE,
+            _ => CompletionItemKind::TEXT,
+        };
+        let detail = match sym.kind {
+            SymbolKind::Function | SymbolKind::Query | SymbolKind::Modify => {
+                lookup_callable_signature(doc, sym)
+            }
+            SymbolKind::Module => Some(format!("module {}", sym.name)),
+            _ => Some(format!("imported from {}", path.display())),
+        };
+        items.push(CompletionItem {
+            label,
+            kind: Some(kind),
+            detail,
+            ..CompletionItem::default()
+        });
+    }
+    for tname in imported_table_names_at(doc, Some(offset)) {
         if seen.insert(tname.clone()) {
             items.push(CompletionItem {
                 label: tname,
@@ -1466,53 +1844,337 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
     Some(CompletionResponse::Array(items))
 }
 
-pub fn signature_help(doc: &Document, pos: Position) -> Option<SignatureHelp> {
-    let offset = pos_to_offset(&doc.line_index, &doc.text, pos);
-    let prefix = &doc.text[..doc.text.floor_char_boundary(offset.min(doc.text.len()))];
-    let bytes = prefix.as_bytes();
-    let mut depth = 0i32;
-    let mut commas = 0u32;
-    let mut open_idx = None;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        match bytes[i] {
-            b')' | b']' | b'}' => depth += 1,
-            b'[' | b'{' => depth -= 1,
-            b'(' => {
-                if depth == 0 {
-                    open_idx = Some(i);
-                    break;
+fn lookup_callable_signature(doc: &Document, sym: &Symbol) -> Option<String> {
+    let def_span = sym.def_span?;
+    if doc.is_defining_module(sym) {
+        doc.analysis.semantics.signatures.get(&def_span).cloned()
+    } else {
+        let mod_path = sym.module.as_deref()?;
+        let ext = doc.analyze_external_module(mod_path)?;
+        ext.semantics.signatures.get(&def_span).cloned()
+    }
+}
+
+fn op_supported_by_dialect(name: &str, caps: Capabilities) -> bool {
+    match name {
+        "lock_for_update" | "lock_for_share" => caps.row_locking,
+        "outer_join" => caps.full_outer_join,
+        "returning" => caps.returning,
+        _ => true,
+    }
+}
+
+fn materialize_inf_type(ty: InfType) -> InfType {
+    match ty {
+        InfType::Rel(inner) => InfType::list(materialize_inf_type(*inner)),
+        InfType::First(inner) => InfType::maybe(materialize_inf_type(*inner)),
+        InfType::One(inner) => materialize_inf_type(*inner),
+        InfType::Mod(inner) => match *inner {
+            InfType::Rel(row) => InfType::list(materialize_inf_type(*row)),
+            other => materialize_inf_type(other),
+        },
+        InfType::Maybe(inner) => InfType::maybe(materialize_inf_type(*inner)),
+        InfType::List(inner) => InfType::list(materialize_inf_type(*inner)),
+        InfType::Tuple(items) => {
+            InfType::Tuple(items.into_iter().map(materialize_inf_type).collect())
+        }
+        InfType::Record(fields) => InfType::Record(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k, materialize_inf_type(v)))
+                .collect(),
+        ),
+        InfType::Materialized(inner) => InfType::materialized(*inner),
+        other => other,
+    }
+}
+
+fn fields_from_struct(
+    sd: &ast::StructDecl,
+    semantics: &SemanticIndex,
+    args: &[InfType],
+    is_materialized: bool,
+) -> Vec<(String, Option<String>)> {
+    sd.fields
+        .iter()
+        .map(|f| {
+            let detail = semantics.expr_types.get(&f.name.span).map(|ty| {
+                let mut resolved = if args.is_empty() {
+                    ty.clone()
+                } else {
+                    ty.substitute_params(args)
+                };
+                if is_materialized {
+                    resolved = materialize_inf_type(resolved);
                 }
-                depth -= 1;
+                resolved.to_string()
+            });
+            (f.name.node.clone(), detail)
+        })
+        .collect()
+}
+
+fn find_struct_fields(
+    doc: &Document,
+    id: StructId,
+    name: &str,
+    args: &[InfType],
+    is_materialized: bool,
+) -> Vec<(String, Option<String>)> {
+    let local = doc.analysis.program.items.iter().find_map(|it| match it {
+        Item::Struct(s) if s.name.node == name => Some(s),
+        _ => None,
+    });
+    let mut direct_mods: Vec<Vec<String>> = Vec::new();
+    let mut seen_mods: BTreeSet<Vec<String>> = BTreeSet::new();
+    for sym in doc.analysis.semantics.resolutions.values() {
+        if sym.kind == SymbolKind::Struct
+            && sym.name == name
+            && !doc.is_defining_module(sym)
+            && let Some(m) = &sym.module
+            && !m.is_empty()
+            && seen_mods.insert(m.clone())
+        {
+            direct_mods.push(m.clone());
+        }
+    }
+    for item in &doc.analysis.program.items {
+        if let Item::Import(ast::ImportDecl::ModuleOrSymbol { path, .. }) = item
+            && path.segments.len() >= 2
+            && path.last().node == name
+        {
+            let parent: Vec<String> = path.segments[..path.segments.len() - 1]
+                .iter()
+                .map(|s| s.node.clone())
+                .collect();
+            if parent != doc.module_path && seen_mods.insert(parent.clone()) {
+                direct_mods.push(parent);
             }
-            b',' if depth == 0 => commas += 1,
+        }
+    }
+    if let Some(sd) = local {
+        if direct_mods.is_empty() {
+            return fields_from_struct(sd, &doc.analysis.semantics, args, is_materialized);
+        }
+        if let Some(owner_mod) = doc.resolve_struct_module_by_id(id) {
+            if owner_mod == doc.module_path {
+                return fields_from_struct(sd, &doc.analysis.semantics, args, is_materialized);
+            }
+            if let Some(ext) = doc.analyze_external_module(&owner_mod)
+                && let Some(esd) = ext.program.items.iter().find_map(|it| match it {
+                    Item::Struct(s) if s.name.node == name => Some(s),
+                    _ => None,
+                })
+            {
+                return fields_from_struct(esd, &ext.semantics, args, is_materialized);
+            }
+        }
+        return fields_from_struct(sd, &doc.analysis.semantics, args, is_materialized);
+    }
+    for m in &direct_mods {
+        if let Some(ext) = doc.analyze_external_module(m)
+            && let Some(esd) = ext.program.items.iter().find_map(|it| match it {
+                Item::Struct(s) if s.name.node == name => Some(s),
+                _ => None,
+            })
+        {
+            return fields_from_struct(esd, &ext.semantics, args, is_materialized);
+        }
+    }
+    let mut other_mods: Vec<Vec<String>> = Vec::new();
+    for sym in doc.analysis.semantics.resolutions.values() {
+        if !doc.is_defining_module(sym)
+            && let Some(m) = &sym.module
+            && !m.is_empty()
+            && seen_mods.insert(m.clone())
+        {
+            other_mods.push(m.clone());
+        }
+    }
+    for m in &other_mods {
+        if let Some(ext) = doc.analyze_external_module(m)
+            && let Some(esd) = ext.program.items.iter().find_map(|it| match it {
+                Item::Struct(s) if s.name.node == name => Some(s),
+                _ => None,
+            })
+        {
+            return fields_from_struct(esd, &ext.semantics, args, is_materialized);
+        }
+    }
+    Vec::new()
+}
+
+fn trailing_ident_start(text: &str) -> usize {
+    text.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|p| p + text[p..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0)
+}
+
+fn trailing_path_segments(text: &str) -> (Vec<&str>, &str) {
+    let mut segments = Vec::new();
+    let mut rest = text;
+    loop {
+        let start = trailing_ident_start(rest);
+        let seg = &rest[start..];
+        if seg.is_empty() {
+            break;
+        }
+        segments.push(seg);
+        if let Some(prev) = rest[..start].strip_suffix("::") {
+            rest = prev;
+        } else {
+            rest = &rest[..start];
+            break;
+        }
+    }
+    segments.reverse();
+    (segments, rest)
+}
+
+fn resolve_module_alias(doc: &Document, name: &str) -> Option<Vec<String>> {
+    for item in &doc.analysis.program.items {
+        if let Item::Import(ast::ImportDecl::ModuleOrSymbol { path, alias, .. }) = item {
+            let local_name = alias.as_ref().map_or(&path.last().node, |a| &a.node);
+            if local_name == name {
+                let segs: Vec<String> = path.segments.iter().map(|s| s.node.clone()).collect();
+                if doc.read_module_source(&segs).is_some() {
+                    return Some(segs);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_module_prefix(doc: &Document, prefix: &[&str]) -> Vec<String> {
+    if prefix.len() == 1
+        && let Some(aliased) = resolve_module_alias(doc, prefix[0])
+    {
+        return aliased;
+    }
+    prefix.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn resolve_imported_symbol(doc: &Document, local: &str) -> Option<(Vec<String>, String)> {
+    for item in &doc.analysis.program.items {
+        if let Item::Import(ast::ImportDecl::ModuleOrSymbol { path, alias, .. }) = item
+            && path.segments.len() >= 2
+        {
+            let local_name = alias.as_ref().map_or(&path.last().node, |a| &a.node);
+            if local_name == local {
+                let parent: Vec<String> = path.segments[..path.segments.len() - 1]
+                    .iter()
+                    .map(|s| s.node.clone())
+                    .collect();
+                return Some((parent, path.last().node.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn enum_variant_completions(program: &ast::Program, name: &str) -> Option<Vec<CompletionItem>> {
+    let ed = program.items.iter().find_map(|it| match it {
+        Item::Enum(e) if e.name.node == name => Some(e),
+        _ => None,
+    })?;
+    Some(
+        ed.variants
+            .iter()
+            .map(|v| CompletionItem {
+                label: v.name.node.clone(),
+                kind: Some(CompletionItemKind::ENUM_MEMBER),
+                detail: Some(format!("{}::{}", ed.name.node, v.name.node)),
+                ..CompletionItem::default()
+            })
+            .collect(),
+    )
+}
+
+fn find_callable_in_semantics(
+    semantics: &SemanticIndex,
+    name: &str,
+) -> Option<(String, Option<String>)> {
+    semantics
+        .definitions
+        .iter()
+        .find(|(_, s)| {
+            s.name == name
+                && matches!(s.kind, SymbolKind::Function | SymbolKind::Query | SymbolKind::Modify)
+        })
+        .and_then(|(span, s)| {
+            semantics
+                .signatures
+                .get(span)
+                .map(|sig| (sig.clone(), s.doc.clone()))
+        })
+}
+
+pub fn signature_help(doc: &Document, pos: Position) -> Option<SignatureHelp> {
+    let offset = doc
+        .text
+        .floor_char_boundary(pos_to_offset(&doc.line_index, &doc.text, pos).min(doc.text.len()));
+    let mut stack: Vec<(char, usize, u32)> = Vec::new();
+    for tok in &doc.analysis.tokens {
+        if tok.span.start >= offset {
+            break;
+        }
+        match tok.kind {
+            TokenKind::LParen => stack.push(('(', tok.span.start, 0)),
+            TokenKind::LBracket => stack.push(('[', tok.span.start, 0)),
+            TokenKind::LBrace => stack.push(('{', tok.span.start, 0)),
+            TokenKind::RParen => pop_matching(&mut stack, '('),
+            TokenKind::RBracket => pop_matching(&mut stack, '['),
+            TokenKind::RBrace => pop_matching(&mut stack, '{'),
+            TokenKind::Comma => {
+                if let Some((_, _, commas)) = stack.last_mut() {
+                    *commas += 1;
+                }
+            }
             _ => {}
         }
     }
-    let open = open_idx?;
+    let &('(', open, commas) = stack.last()? else {
+        return None;
+    };
+    let prefix = &doc.text[..offset];
     let before = prefix[..open].trim_end();
-    let callee_start = before
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map(|p| p + 1)
-        .unwrap_or(0);
+    let callee_start = trailing_ident_start(before);
     let callee = &before[callee_start..];
     if callee.is_empty() {
         return None;
     }
-    let is_method = before[..callee_start].trim_end().ends_with('.');
+    let head = before[..callee_start].trim_end();
+    let is_method = head.ends_with('.');
+    let is_qualified = head.ends_with("::");
 
     let (label, documentation) = if is_method {
         let (sig, d) = rel_op_info(callee)?;
         (sig.to_string(), Some(d.to_string()))
-    } else if let Some((sig, d)) = builtin_info(callee) {
+    } else if !is_qualified && let Some((sig, d)) = builtin_info(callee) {
         (sig.to_string(), Some(d.to_string()))
-    } else if let Some(sig) = doc.dialect.as_dialect().scalar_fn_sig(callee) {
+    } else if !is_qualified && let Some(sig) = doc.dialect.as_dialect().scalar_fn_sig(callee) {
         let params: Vec<String> = sig.params.iter().map(|t| t.to_string()).collect();
         (
             format!("fn {callee}({}) -> {}", params.join(", "), sig.ret),
             None,
         )
+    } else if let Some((_, sym)) = doc.analysis.semantics.symbol_at(callee_start)
+        && matches!(
+            sym.kind,
+            SymbolKind::Function | SymbolKind::Query | SymbolKind::Modify
+        )
+        && let Some(sig) = lookup_callable_signature(doc, sym)
+    {
+        (sig, sym.doc.clone())
+    } else if let Some(before_colons) = head.strip_suffix("::") {
+        let (segments, _) = trailing_path_segments(before_colons);
+        if segments.is_empty() {
+            return None;
+        }
+        let mod_path = resolve_module_prefix(doc, &segments);
+        let ext = doc.analyze_external_module(&mod_path)?;
+        find_callable_in_semantics(&ext.semantics, callee)?
     } else {
         doc.analysis
             .semantics
@@ -1520,6 +2182,7 @@ pub fn signature_help(doc: &Document, pos: Position) -> Option<SignatureHelp> {
             .iter()
             .find(|(_, s)| {
                 s.name == callee
+                    && doc.is_defining_module(s)
                     && matches!(s.kind, SymbolKind::Function | SymbolKind::Query | SymbolKind::Modify)
             })
             .and_then(|(span, s)| {
@@ -1528,6 +2191,11 @@ pub fn signature_help(doc: &Document, pos: Position) -> Option<SignatureHelp> {
                     .signatures
                     .get(span)
                     .map(|sig| (sig.clone(), s.doc.clone()))
+            })
+            .or_else(|| {
+                let (mod_path, orig_name) = resolve_imported_symbol(doc, callee)?;
+                let ext = doc.analyze_external_module(&mod_path)?;
+                find_callable_in_semantics(&ext.semantics, &orig_name)
             })?
     };
 
@@ -1551,13 +2219,20 @@ pub fn signature_help(doc: &Document, pos: Position) -> Option<SignatureHelp> {
     })
 }
 
+fn pop_matching(stack: &mut Vec<(char, usize, u32)>, open: char) {
+    if let Some(pos) = stack.iter().rposition(|(d, _, _)| *d == open) {
+        stack.truncate(pos);
+    }
+}
+
 fn extract_paren_params(sig: &str) -> Vec<String> {
     let Some(start) = sig.find('(') else {
         return Vec::new();
     };
     let rest = &sig[start + 1..];
-    let mut depth = 0i32;
+    let mut depth = 0usize;
     let mut end = rest.len();
+    let mut prev = None;
     for (i, ch) in rest.char_indices() {
         match ch {
             '(' | '[' | '{' | '<' => depth += 1,
@@ -1565,9 +2240,11 @@ fn extract_paren_params(sig: &str) -> Vec<String> {
                 end = i;
                 break;
             }
-            ')' | ']' | '}' | '>' => depth -= 1,
+            '>' if matches!(prev, Some('-' | '=')) => {}
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        prev = Some(ch);
     }
     let inner = rest[..end].trim();
     if inner.is_empty() {
@@ -1576,16 +2253,19 @@ fn extract_paren_params(sig: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur_start = 0;
     depth = 0;
+    prev = None;
     for (i, ch) in inner.char_indices() {
         match ch {
             '(' | '[' | '{' | '<' => depth += 1,
-            ')' | ']' | '}' | '>' => depth -= 1,
+            '>' if matches!(prev, Some('-' | '=')) => {}
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
                 out.push(inner[cur_start..i].trim().to_string());
                 cur_start = i + 1;
             }
             _ => {}
         }
+        prev = Some(ch);
     }
     out.push(inner[cur_start..].trim().to_string());
     out
@@ -1648,6 +2328,13 @@ pub fn inlay_hints(doc: &Document, range: Range) -> Vec<InlayHint> {
                     push_return_hint(doc, md.name.span, md.body.span, range, &mut out);
                 }
                 collect_hints_block(doc, &md.body, range, &mut out);
+            }
+            Item::Suite(sd) => {
+                for si in &sd.items {
+                    if let ast::SuiteItem::Test(t) = si {
+                        collect_hints_block(doc, &t.body, range, &mut out);
+                    }
+                }
             }
             _ => {}
         }
@@ -1742,9 +2429,7 @@ fn collect_hints_block(doc: &Document, block: &Block, visible: Range, out: &mut 
                 value,
                 ..
             } => {
-                if let PatternKind::Binding(ident) = &pattern.kind {
-                    push_binding_hint(doc, ident.span, &ident.node, visible, out);
-                }
+                collect_hints_pattern(doc, pattern, visible, out);
                 collect_hints_expr(doc, value, visible, out);
             }
             Stmt::LetElse {
@@ -1754,9 +2439,7 @@ fn collect_hints_block(doc: &Document, block: &Block, visible: Range, out: &mut 
                 else_block,
                 ..
             } => {
-                if let PatternKind::Binding(ident) = &pattern.kind {
-                    push_binding_hint(doc, ident.span, &ident.node, visible, out);
-                }
+                collect_hints_pattern(doc, pattern, visible, out);
                 collect_hints_expr(doc, value, visible, out);
                 collect_hints_block(doc, else_block, visible, out);
             }
@@ -1788,9 +2471,21 @@ fn collect_hints_cb(doc: &Document, cb: &QueryCallback, visible: Range, out: &mu
 fn collect_hints_pattern(doc: &Document, pat: &Pattern, visible: Range, out: &mut Vec<InlayHint>) {
     match &pat.kind {
         PatternKind::Binding(ident) => push_binding_hint(doc, ident.span, &ident.node, visible, out),
-        PatternKind::Tuple(elems) => {
+        PatternKind::Tuple(elems) | PatternKind::TupleVariant { elems, .. } => {
             for e in elems {
                 collect_hints_pattern(doc, e, visible, out);
+            }
+        }
+        PatternKind::StructOrVariant { fields, .. } => {
+            for f in fields {
+                if let Some(sub) = &f.pattern {
+                    collect_hints_pattern(doc, sub, visible, out);
+                }
+            }
+        }
+        PatternKind::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_hints_pattern(doc, first, visible, out);
             }
         }
         _ => {}
@@ -1802,9 +2497,18 @@ fn collect_hints_expr(doc: &Document, expr: &Expr, visible: Range, out: &mut Vec
         ExprKind::RelOp { base, op } => {
             collect_hints_expr(doc, base, visible, out);
             match op {
-                RelOpCall::GroupBy { proj, .. } | RelOpCall::Aggregate { proj, .. } => {
+                RelOpCall::GroupBy { proj, .. }
+                | RelOpCall::Aggregate { proj, .. }
+                | RelOpCall::Window { proj, .. } => {
                     collect_hints_cb(doc, proj, visible, out);
                 }
+                RelOpCall::Insert {
+                    source: ast::InsertSource::Expr(e),
+                    ..
+                } => collect_hints_expr(doc, e, visible, out),
+                RelOpCall::OnConflict {
+                    updater: Some(u), ..
+                } => collect_hints_expr(doc, u, visible, out),
                 RelOpCall::Named { args, .. } => {
                     for a in args {
                         collect_hints_expr(doc, a, visible, out);
@@ -1815,6 +2519,33 @@ fn collect_hints_expr(doc: &Document, expr: &Expr, visible: Range, out: &mut Vec
         }
         ExprKind::QueryCallback(cb) => collect_hints_cb(doc, cb, visible, out),
         ExprKind::ScriptLambda { body, .. } => collect_hints_expr(doc, body, visible, out),
+        ExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                if let Some(val) = &f.value {
+                    collect_hints_expr(doc, val, visible, out);
+                }
+            }
+        }
+        ExprKind::RecordLit(fields) => {
+            for (_, val) in fields {
+                collect_hints_expr(doc, val, visible, out);
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for it in items {
+                collect_hints_expr(doc, it, visible, out);
+            }
+        }
+        ExprKind::Ascribe { expr: e, .. }
+        | ExprKind::FieldAccess { base: e, .. }
+        | ExprKind::TupleAccess { base: e, .. }
+        | ExprKind::Unary { expr: e, .. }
+        | ExprKind::AddrOf(e)
+        | ExprKind::Deref(e) => collect_hints_expr(doc, e, visible, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_hints_expr(doc, left, visible, out);
+            collect_hints_expr(doc, right, visible, out);
+        }
         ExprKind::Call { callee, args } => {
             collect_hints_expr(doc, callee, visible, out);
             for a in args {
@@ -1834,11 +2565,12 @@ fn collect_hints_expr(doc: &Document, expr: &Expr, visible: Range, out: &mut Vec
             }
         }
         ExprKind::IfLet {
+            pattern,
             value,
             then_block,
             else_expr,
-            ..
         } => {
+            collect_hints_pattern(doc, pattern, visible, out);
             collect_hints_expr(doc, value, visible, out);
             collect_hints_block(doc, then_block, visible, out);
             if let Some(eb) = else_expr {
@@ -1848,6 +2580,9 @@ fn collect_hints_expr(doc: &Document, expr: &Expr, visible: Range, out: &mut Vec
         ExprKind::Match { scrutinee, arms } => {
             collect_hints_expr(doc, scrutinee, visible, out);
             for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_hints_expr(doc, g, visible, out);
+                }
                 collect_hints_expr(doc, &arm.body, visible, out);
             }
         }
@@ -1855,7 +2590,12 @@ fn collect_hints_expr(doc: &Document, expr: &Expr, visible: Range, out: &mut Vec
             collect_hints_expr(doc, cond, visible, out);
             collect_hints_block(doc, body, visible, out);
         }
-        ExprKind::For { iter, body, .. } => {
+        ExprKind::For {
+            pattern,
+            iter,
+            body,
+        } => {
+            collect_hints_pattern(doc, pattern, visible, out);
             collect_hints_expr(doc, iter, visible, out);
             collect_hints_block(doc, body, visible, out);
         }

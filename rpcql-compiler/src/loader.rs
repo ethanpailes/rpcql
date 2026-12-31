@@ -166,6 +166,7 @@ pub fn load_graph_with_extras(
         modules: BTreeMap::new(),
         state: HashMap::new(),
         stack: Vec::new(),
+        root_edge_span: None,
         topo_order: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -213,6 +214,7 @@ struct GraphBuilder<'a> {
     /// 1 = visiting, 2 = done
     state: HashMap<ModulePath, u8>,
     stack: Vec<ModulePath>,
+    root_edge_span: Option<Span>,
     topo_order: Vec<ModulePath>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -247,13 +249,18 @@ impl<'a> GraphBuilder<'a> {
                         .map(|p| format_mod_path(p))
                         .collect();
                     cycle.push(format_mod_path(&dep));
+                    let msg = format!("circular module import detected: {}", cycle.join(" -> "));
                     self.diagnostics.push(
-                        Diagnostic::error(
-                            span,
-                            format!("circular module import detected: {}", cycle.join(" -> ")),
-                        )
-                        .with_module(current.clone()),
+                        Diagnostic::error(span, msg.clone()).with_module(current.clone()),
                     );
+                    if current != &self.root_path
+                        && dep == self.root_path
+                        && let Some(rspan) = self.root_edge_span
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(rspan, msg).with_module(self.root_path.clone()),
+                        );
+                    }
                     continue;
                 }
                 _ => {}
@@ -289,7 +296,15 @@ impl<'a> GraphBuilder<'a> {
                 }
             }
 
+            let prev_root_edge = if current == &self.root_path {
+                self.root_edge_span.replace(span)
+            } else {
+                None
+            };
             self.visit(&dep);
+            if current == &self.root_path {
+                self.root_edge_span = prev_root_edge;
+            }
         }
 
         self.stack.pop();
@@ -377,11 +392,18 @@ impl<'a> GraphBuilder<'a> {
                 continue;
             }
             let first = path.segments[0].node.as_str();
-            if first == "schema" || local_types.contains(first) || imported_bindings.contains(first) {
+            if first == "schema" || local_types.contains(first) {
                 continue;
             }
+            let min_k = if imported_bindings.contains(first) {
+                // `first` already names an imported module/alias/symbol, so only
+                // check deeper submodule prefixes (e.g. `a::b::f` after `import a;`).
+                2
+            } else {
+                1
+            };
             let segs: Vec<String> = path.segments.iter().map(|s| s.node.clone()).collect();
-            for k in (1..segs.len()).rev() {
+            for k in (min_k..segs.len()).rev() {
                 if self.exists(&segs[..k]) {
                     push_dep(segs[..k].to_vec(), path.span());
                     break;

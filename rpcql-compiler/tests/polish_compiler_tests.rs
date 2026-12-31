@@ -288,13 +288,11 @@ fn lexer_numeric_literal_forms() {
 }
 
 #[test]
-#[ignore = "BUG: SYNTAX 2.4 requires a digit right after `e`; `1e_5` should be rejected but lexes as 1e5"]
 fn lexer_rejects_underscore_leading_exponent() {
     assert!(lexer::lex("1e_5").is_err());
 }
 
 #[test]
-#[ignore = "BUG: `1e999` should be rejected or round-trip, but lexes to infinity and pretty-prints as the identifier `inf`"]
 fn lexer_overflowing_float_literal_does_not_corrupt_formatting() {
     let src = "fn f() { 1e999 }";
     if lexer::lex(src).is_ok() {
@@ -320,7 +318,6 @@ fn lexer_string_escapes_and_multibyte() {
 }
 
 #[test]
-#[ignore = "BUG: SYNTAX 2.4 allows only HEX+ inside `\\u{...}`; `\\u{+41}` should be rejected but decodes to `A`"]
 fn lexer_rejects_signed_unicode_escape() {
     assert!(lexer::lex(r#""\u{+41}""#).is_err());
 }
@@ -757,7 +754,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 2.3 allows inline `a::b::f()`; after `import a;` it fails with `unknown path` because the first segment is treated only as module `a`"]
 fn inline_submodule_path_works_when_parent_is_also_imported() {
     ok_mods(
         "import a;\nquery q() { a::parent() + a::b::child() }",
@@ -775,7 +771,6 @@ fn top_level_function_may_not_collide_with_imported_table() {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 3.3 says aliases are interchangeable with their expansion, but struct literals/patterns and enum variants through an alias are unknown"]
 fn aliases_to_structs_and_enums_work_in_literals_and_patterns() {
     ok(r#"
 struct Point { x: int }
@@ -976,19 +971,16 @@ fn struct_and_enum_generic_arity_and_nominality() {
 }
 
 #[test]
-#[ignore = "BUG: wrong type-argument arity is only detected if the struct/enum was declared earlier; a forward reference `B<int, int>` to `struct B<T>` is accepted"]
 fn generic_arity_is_checked_for_forward_references() {
     rejected("struct A { b: B<int, int> }\nstruct B<T> { v: T }");
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 3.4 infers omitted return types, but calling `fn id<T>(x: T) { x }` in the same module yields an uninstantiated `T` and fails to typecheck"]
 fn generic_function_with_inferred_return_type_is_instantiated() {
     ok("fn id<T>(x: T) { x }\nfn g() -> int { id(1) }");
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 4.2 widens any `T` to `Maybe<T>`, but multi-argument calls compare argument tuples strictly and reject `f(1, 2)` for `f(a: Maybe<int>, b: int)`"]
 fn arguments_widen_to_maybe_in_multi_parameter_calls() {
     ok("fn f(a: Maybe<int>, b: int) -> int { (a ?? 0) + b }\nfn g() -> int { f(1, 2) }");
 }
@@ -1008,19 +1000,16 @@ fn g() -> Maybe<int> {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 4.2 widening is not applied inside tuple literals: `let t: (Maybe<int>, int) = (1, 2);` is a type mismatch"]
 fn tuple_literal_elements_widen_to_annotated_type() {
     ok("fn f() -> int { let t: (Maybe<int>, int) = (1, 2); t.1 }");
 }
 
 #[test]
-#[ignore = "BUG: arithmetic on not-yet-inferred lambda parameters is never re-checked, so `(fn(a, b) -> a + b)(true, false)` typechecks as `bool`"]
 fn arithmetic_constraints_on_inferred_params_are_checked() {
     rejected("fn f() { let add = fn(a, b) -> a + b; let _x = add(true, false); }");
 }
 
 #[test]
-#[ignore = "BUG: equality on a deferred callback field is never re-checked, so comparing non-equatable `json` columns through an unannotated callback is accepted"]
 fn equatable_constraint_is_checked_for_deferred_callback_fields() {
     fails(
         r"query q() { schema::users.filter(\u -> u.meta == u.meta).map(\u -> { u.id }) }",
@@ -1032,7 +1021,6 @@ fn equatable_constraint_is_checked_for_deferred_callback_fields() {
 }
 
 #[test]
-#[ignore = "BUG: capturing an unannotated lambda parameter skips the capturable-type check, so a `List<int>` can be captured as a scalar value"]
 fn capturable_type_is_checked_for_inferred_lambda_params() {
     rejected(
         r#"
@@ -1046,45 +1034,38 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: ordering operators are only validated for scalars and pointers; `users < users` on relations typechecks as `bool`"]
 fn ordering_is_rejected_on_non_scalar_types() {
     rejected("fn f() -> bool { schema::users < schema::users }");
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 3.2 requires `rel R` to have a record row type, but `rel int` is accepted in type annotations"]
 fn rel_type_requires_a_record_row() {
     rejected("fn f(q: rel int) -> rel int { q.limit(1) }");
 }
 
 #[test]
-#[ignore = "BUG: `first()`/`one()` do not inspect fields, yet they reject a generic `rel R` receiver (`limit`, `distinct`, and `filter` accept it)"]
 fn generic_relation_helpers_may_use_first_and_one() {
     ok("fn trimmed<R>(q: rel R) -> rel R { q.limit(1).distinct() }");
     ok("fn head<R>(q: rel R) -> First<R> { q.first() }");
 }
 
 #[test]
-#[ignore = "BUG: type parameters unify by index across functions, so `pick<A, B>` may return `id(b)` as `A` when generic `id<T>` has an inferred return type; `pick(1, \"boom\")` then returns a string as `int`"]
 fn type_parameters_of_different_functions_do_not_unify() {
     rejected("fn pick<A, B>(a: A, b: B) -> A { id(b) }\nfn id<T>(x: T) { x }");
 }
 
 #[test]
-#[ignore = "BUG: plain `let` destructures a `Maybe` tuple, which fails at runtime on `unknown`; SEMANTICS 4.2 forbids implicit narrowing"]
 fn plain_let_rejects_destructuring_a_maybe_tuple() {
     rejected("fn f(p: Maybe<(int, int)>) -> int { let (a, b) = p; a + b }");
 }
 
 #[test]
-#[ignore = "BUG: `typeof` over an enum or struct declared later panics the compiler (`no entry found for key` in checker.rs), although SEMANTICS 2.1 makes top-level types visible throughout"]
 fn typeof_over_a_later_enum_does_not_panic() {
     ok("enum Color { Red }\nstruct S { c: typeof(Color::Red) }");
     ok("struct S { c: typeof(Color::Red) }\nenum Color { Red }");
 }
 
 #[test]
-#[ignore = "BUG: `typeof(b())` in a signature fails with an unknown identifier when `fn b` is declared later in the module (SEMANTICS 2.1 makes top-level fns visible throughout)"]
 fn typeof_sees_functions_declared_later() {
     ok("fn b() -> int { 1 }\nfn a(x: typeof(b())) -> int { x }");
     ok("fn a(x: typeof(b())) -> int { x }\nfn b() -> int { 1 }");
@@ -1098,7 +1079,6 @@ fn lambda_captures(e: &ExprIr) -> (&[LocalId], &ExprIr) {
 }
 
 #[test]
-#[ignore = "BUG: a variable used only by a nested lambda is missing from the enclosing lambda's capture list, so the inner closure cannot read it at runtime"]
 fn nested_lambda_captures_propagate_to_enclosing_lambda() {
     let out = ok("fn f(z: int) { fn(x: int) -> fn(y: int) -> y + z }");
     let func = &out.module.functions[0];
@@ -1366,7 +1346,6 @@ query q() -> rel { order_id: int, r: int, best: Maybe<int>, gap: int } {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 6.6b types `ntile(n: int)`, `nth_value(x, n: int)`, and `lag` offsets as int, but string arguments are accepted unchecked"]
 fn window_function_integer_arguments_are_typechecked() {
     rejected(r#"query q() { schema::orders.window(sort(:amount), \o -> { x: ntile("four") }) }"#);
     rejected(
@@ -1384,7 +1363,6 @@ fn window_negative_literal_offset_is_rejected() {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 6.5 defines `count(e)` over a column value `T`/`Maybe<T>`, but `count(o)` over the whole row typechecks and then fails in SQL lowering (`unsupported ScalarIr node`)"]
 fn count_rejects_a_whole_row_argument() {
     rejected(r"query q() { schema::orders.aggregate(\o -> { n: count(o) }) }");
 }
@@ -1489,7 +1467,6 @@ query q(min: int) -> rel { k: int, v: string } {
 }
 
 #[test]
-#[ignore = "BUG: duplicate names in one pattern are an error (SEMANTICS 5.2), but the callback pattern `\\(a, a) -> ...` is accepted and the second row wins"]
 fn duplicate_callback_parameter_names_are_rejected() {
     rejected(
         r"query q() { schema::kv.inner_join(schema::kv_archive, \(a, a) -> true, \(a, b) -> { a.k }) }",
@@ -1569,7 +1546,6 @@ modify sync(floor: int) {
 }
 
 #[test]
-#[ignore = "BUG: the updater must return the target row (SEMANTICS 7.2b), but returning the source row `s { v: \"x\" }` is accepted when both tables share a row type"]
 fn update_from_join_updater_must_update_the_target_row() {
     rejected(
         r#"modify m() { schema::kv.update_from_join(schema::kv_archive, \(t, s) -> t.k == s.k, \(t, s) -> s { v: "x" }) }"#,
@@ -1577,7 +1553,6 @@ fn update_from_join_updater_must_update_the_target_row() {
 }
 
 #[test]
-#[ignore = "BUG: the `on_conflict` updater must return `existing { ... }` (SEMANTICS 7.4), but `excluded { ... }` is accepted"]
 fn on_conflict_updater_must_update_the_existing_row() {
     rejected(
         r#"modify m() { schema::kv.insert({ k: 1, v: "a" }).on_conflict(:k, \(e, x) -> x { v: "b" }) }"#,
@@ -1647,7 +1622,6 @@ modify a(c: bool) {
 }
 
 #[test]
-#[ignore = "BUG: `.returning` is valid when every `match` arm targets the same table (SEMANTICS 7.5), but any `match` receiver is reported as not uniquely known (`if` works)"]
 fn returning_on_match_with_one_target_table() {
     ok(r#"
 modify a(n: int) {
@@ -1675,7 +1649,6 @@ modify a(c: bool) {
 }
 
 #[test]
-#[ignore = "BUG: `.delete()` on an unfiltered table must be a compile-time error (SEMANTICS 7.3), but the check is skipped when the table arrives through struct destructuring"]
 fn unfiltered_delete_via_destructured_struct_is_rejected() {
     rejected(
         r#"
@@ -1689,10 +1662,35 @@ modify wipe() {
 }
 
 #[test]
-#[ignore = "BUG: `.delete()` on an unfiltered table must be a compile-time error (SEMANTICS 7.3), but the check is skipped when the table is a script-lambda parameter"]
 fn unfiltered_delete_via_lambda_parameter_is_rejected() {
     rejected(
         r"modify wipe() { let del = fn(t: typeof(schema::kv)) -> t.delete(); del(schema::kv) }",
+    );
+}
+
+#[test]
+fn unfiltered_delete_and_update_indirect_variants_are_rejected() {
+    // Pointer write to an initially filtered relation.
+    rejected(
+        r"modify wipe() { var q = schema::kv.filter(\r -> r.k == 1); let p = &q; *p = schema::kv; q.delete() }",
+    );
+    // Iteration over a list containing an unfiltered table.
+    rejected(
+        r"modify wipe() { for t in [schema::kv] { return t.delete(); } schema::kv.filter(\r -> false).delete() }",
+    );
+    // Reassignment across loop iterations (requires fixpoint).
+    rejected(
+        r"modify wipe() { var q = schema::kv.filter(\r -> r.k == 1); var m = q.delete(); for _i in [1, 2] { m = q.delete(); q = schema::kv; } m }",
+    );
+    // Recursive helper receiving an unfiltered table on a recursive call.
+    rejected(
+        r"fn w(q: typeof(schema::kv), n: int) -> mod int { if n == 0 { q.delete() } else { w(schema::kv, n - 1) } }
+modify wipe() { w(schema::kv.filter(\r -> r.k == 1), 1) }",
+    );
+    // Enum payload unpacked in `match` with `update`.
+    rejected(
+        r#"enum Wrap { A(typeof(schema::kv)) }
+modify wipe() { match Wrap::A(schema::kv) { Wrap::A(q) => q.update(\r -> r { v: "z" }) } }"#,
     );
 }
 
@@ -1764,7 +1762,6 @@ query plain() { schema::kv.map(\r -> { r.k }) }
 }
 
 #[test]
-#[ignore = "BUG: locking must be terminal (SEMANTICS 6.11), but chaining after an `if let` whose branch is locked is accepted"]
 fn lock_is_terminal_through_if_let() {
     rejected(
         r"query q(n: Maybe<int>) {
@@ -1776,7 +1773,6 @@ fn lock_is_terminal_through_if_let() {
 }
 
 #[test]
-#[ignore = "BUG: locking must be terminal (SEMANTICS 6.11), but chaining after destructuring a locked relation out of a tuple is accepted"]
 fn lock_is_terminal_through_tuple_destructuring() {
     rejected(
         r"query q() {
@@ -1787,7 +1783,6 @@ fn lock_is_terminal_through_tuple_destructuring() {
 }
 
 #[test]
-#[ignore = "BUG: locking must be terminal (SEMANTICS 6.11), but an unlocked assignment in the `else` branch clears the locked state set in the `then` branch"]
 fn lock_is_terminal_through_branch_assignment() {
     rejected(
         r"query q(c: bool) {
@@ -1800,7 +1795,6 @@ fn lock_is_terminal_through_branch_assignment() {
 }
 
 #[test]
-#[ignore = "BUG: locking a `distinct` relation is rejected inline (SEMANTICS 6.11) but accepted once the relation is bound with `let`"]
 fn lock_on_distinct_is_rejected_through_let_binding() {
     rejected(
         r"query q() { let d = schema::kv.map(\r -> { r.k }).distinct(); d.lock_for_update() }",
@@ -1908,13 +1902,23 @@ query e(n: Maybe<int>) {
 }
 
 #[test]
-#[ignore = "BUG: an unprojected table scan must be rejected at a query return (SEMANTICS 2.4), but it is accepted after struct destructuring"]
 fn implicit_projection_is_rejected_through_struct_destructuring() {
     rejected(
         r#"
 struct Holder { t: typeof(schema::kv) }
 query q() { let Holder { t } = Holder { t: schema::kv }; t }
 "#,
+    );
+    // Pointer write, enum payload, and script-lambda parameter also cannot bypass explicit projection.
+    rejected(
+        r"query q() { var t = schema::kv.map(\r -> { r.k, r.v }); let p = &t; *p = schema::kv; t }",
+    );
+    rejected(
+        r"enum Wrap { A(typeof(schema::kv)) }
+query q() { match Wrap::A(schema::kv) { Wrap::A(t) => t } }",
+    );
+    rejected(
+        r"query q() { let id = fn(t: typeof(schema::kv)) -> t; id(schema::kv) }",
     );
 }
 
@@ -1927,7 +1931,6 @@ fn implicit_projection_is_rejected_through_for_loop_binding() {
 }
 
 #[test]
-#[ignore = "BUG: loop bodies are analyzed once, so an implicit relation that reaches the result on the second iteration (`a = b; b = kv;`) is accepted"]
 fn implicit_projection_is_rejected_when_carried_by_a_loop() {
     rejected(
         r#"
@@ -1943,7 +1946,6 @@ query q(n: int) {
 }
 
 #[test]
-#[ignore = "BUG: an explicit projection is reported as implicit when the sibling `else` branch returns early (diverges)"]
 fn explicit_projection_survives_a_diverging_else_branch() {
     ok(r"query q(c: bool) {
         let r = if c { schema::kv.map(\r -> { r.k }) } else { return schema::kv_archive.map(\r -> { r.k }); };
@@ -1952,13 +1954,11 @@ fn explicit_projection_survives_a_diverging_else_branch() {
 }
 
 #[test]
-#[ignore = "BUG: a relation built by a record literal is explicit (SEMANTICS 2.4), but it is reported as implicit when returned by a script lambda"]
 fn explicit_projection_survives_a_script_lambda_call() {
     ok(r"query q() { let f = fn(n: int) -> schema::kv.map(\r -> { r.k }).limit(n); f(3) }");
 }
 
 #[test]
-#[ignore = "BUG: explicit relations passed through a recursive helper are reported as implicit even though every return path is explicit (SEMANTICS 2.4)"]
 fn explicit_projection_survives_a_recursive_helper() {
     ok(r#"
 fn nest(q: rel { k: int }, n: int) -> rel { k: int } {
@@ -1969,7 +1969,6 @@ query q() { nest(schema::kv.map(\r -> { r.k }), 3) }
 }
 
 #[test]
-#[ignore = "BUG: `map(\\r -> proj(r))` inlines to a record literal, but is reported as an unprojected table scan (`map(proj)` works)"]
 fn explicit_projection_survives_a_captured_callback_call() {
     ok(r"query q() { let proj = \r -> { k: r.k }; schema::kv.map(\r -> proj(r)) }");
 }
@@ -2014,7 +2013,6 @@ modify n() { schema::price_feed.insert({ item_id: 1, new_price: 2, source: "s" }
 }
 
 #[test]
-#[ignore = "BUG: columns read by a captured two-parameter updater are missing from the referenced schema (`price_feed.new_price`), so live schema verification cannot catch its removal"]
 fn footprint_includes_columns_read_by_captured_pair_updater() {
     let out = ok(r#"
 modify sync() {
@@ -2033,7 +2031,6 @@ modify sync() {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 9.7 records only columns that are read, but calling a captured predicate as `p(u, o)` marks every column of both tables"]
 fn footprint_of_captured_pair_predicate_is_precise() {
     let out = ok(r#"
 query q() {
@@ -2187,7 +2184,6 @@ fn first(xs: List<Maybe<int>>) -> Maybe<int> { for x in xs { return x; } unknown
 }
 
 #[test]
-#[ignore = "BUG: matching payload variant `A(int)` with the unit pattern `E::A` should be a type error, but the exhaustiveness checker panics (index out of bounds in exhaust.rs)"]
 fn unit_pattern_on_payload_variant_reports_an_error_instead_of_panicking() {
     fails(
         "enum E { A(int) }\nfn f(e: E) -> int { match e { E::A => 1 } }",
@@ -2196,7 +2192,6 @@ fn unit_pattern_on_payload_variant_reports_an_error_instead_of_panicking() {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 5.2 allows a diverging `else` block to end in an all-branches-return `if` or an empty-enum `match`, but both fail with `cannot infer type`"]
 fn let_else_accepts_diverging_if_and_empty_enum_match() {
     ok(
         "fn f(m: Maybe<int>, c: bool) -> int { let n = m else { if c { return 0; } else { return 1; } }; n }",
@@ -2207,7 +2202,6 @@ fn let_else_accepts_diverging_if_and_empty_enum_match() {
 }
 
 #[test]
-#[ignore = "BUG: a refutable enum struct-variant pattern in a `for` loop (`for E::V { x } in xs`) is accepted; `let` and `fn` parameters reject it"]
 fn refutable_variant_pattern_is_rejected_in_for_loops() {
     fails(
         "enum E { V { x: int }, W }\nfn f(e: E) { let E::V { x } = e; }",
@@ -2219,7 +2213,6 @@ fn refutable_variant_pattern_is_rejected_in_for_loops() {
 }
 
 #[test]
-#[ignore = "BUG: a refutable enum struct-variant pattern in a script-lambda parameter (`fn(E::V { x }: E) -> x`) is accepted; `fn` declarations reject it"]
 fn refutable_variant_pattern_is_rejected_in_lambda_params() {
     rejected("enum E { V { x: int }, W }\nfn f() { let _g = fn(E::V { x }: E) -> x; }");
 }
@@ -2374,7 +2367,6 @@ fn suite_errors() {
 }
 
 #[test]
-#[ignore = "BUG: SEMANTICS 8 allows struct literals against an expected materialized type, but inside a tuple `(Page { rows: [...] }, 1)` the literal is checked against raw `rel` fields"]
 fn suite_materialized_struct_literal_inside_a_tuple() {
     suite_ok(
         r#"
@@ -2386,7 +2378,6 @@ suite s { test t() { assert_eq(pair(), (Page { rows: [{ k: 1 }] }, 1)); } }
 }
 
 #[test]
-#[ignore = "BUG: suites resolve local type aliases against the last-checked module's alias table; with an extra test file present, an alias in the entry suite panics (index out of bounds)"]
 fn suite_type_aliases_survive_additional_test_files() {
     let entry =
         "type Num = int;\nsuite s { test t(n: Num) { assert(n > 0); } params { \"one\": 1 } }";
@@ -2396,7 +2387,6 @@ fn suite_type_aliases_survive_additional_test_files() {
 }
 
 #[test]
-#[ignore = "BUG: a module-level `import schema::kv;` is visible throughout the module (SEMANTICS 2.1/2.2), but `kv` is an unknown identifier inside a suite test"]
 fn suite_tests_see_module_level_table_imports() {
     suite_ok(
         "import schema::kv;\nsuite s { test t() { let q: typeof(kv) = kv; let _l = q.limit(1); } }",

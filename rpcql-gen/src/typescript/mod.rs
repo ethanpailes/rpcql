@@ -32,6 +32,24 @@ impl LanguageBackend for TypeScriptBackend {
         }
     }
 
+    fn validate_driver(&self, dialect: &str, driver: &str) -> Result<(), String> {
+        match (dialect, driver) {
+            ("postgres", "pg")
+            | ("sqlite", "rpcql-sqlite")
+            | ("mysql" | "mariadb", "mysql2") => Ok(()),
+            ("postgres", _) => Err(format!(
+                "unsupported TypeScript PostgreSQL driver `{driver}` (expected `pg`)"
+            )),
+            ("sqlite", _) => Err(format!(
+                "unsupported TypeScript SQLite driver `{driver}` (expected `rpcql-sqlite`)"
+            )),
+            ("mysql" | "mariadb", _) => Err(format!(
+                "unsupported TypeScript MySQL driver `{driver}` (expected `mysql2`)"
+            )),
+            (other, _) => self.default_driver(other).map(|_| ()),
+        }
+    }
+
     fn generate(&self, ctx: &GenContext<'_>) -> Result<String, String> {
         generate_module(ctx, None, None, false)
     }
@@ -481,7 +499,9 @@ pub(super) fn format_ts_type(ty: &InterfaceType, ctx: &GenContext<'_>) -> Result
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.ts_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.ts_sqlite_scalar(name)?.to_string()),
-            "mysql" | "mariadb" => Ok(ctx.config.ts_mysql_scalar(name).to_string()),
+            "mysql" | "mariadb" => {
+                Ok(ctx.config.ts_mysql_scalar(&ctx.interface.dialect, name).to_string())
+            }
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Maybe { inner } => Ok(format!("{} | null", format_ts_type(inner, ctx)?)),
@@ -568,7 +588,7 @@ impl ValueDecoder {
                 let mapped = match ctx.interface.dialect.as_str() {
                     "postgres" => ctx.config.ts_pg_scalar(name),
                     "sqlite" => ctx.config.ts_sqlite_scalar(name)?,
-                    "mysql" | "mariadb" => ctx.config.ts_mysql_scalar(name),
+                    "mysql" | "mariadb" => ctx.config.ts_mysql_scalar(&ctx.interface.dialect, name),
                     other => return Err(format!("unsupported dialect `{other}`")),
                 };
                 match (ctx.interface.dialect.as_str(), name.as_str(), mapped) {
@@ -973,6 +993,15 @@ pub(super) fn to_camel_case(s: &str) -> String {
     let mut out: String = first.to_lowercase().collect();
     out.push_str(chars.as_str());
     out
+}
+
+pub(super) fn ts_method_name(name: &str) -> String {
+    let prop = ts_prop_name(&to_camel_case(name));
+    if prop == "constructor" {
+        "constructor_".to_string()
+    } else {
+        prop
+    }
 }
 
 pub(super) fn ts_ident(name: &str) -> String {

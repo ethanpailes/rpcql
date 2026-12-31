@@ -297,7 +297,7 @@ fn decode_row_field(idx: usize, ty: &InterfaceType, ctx: &GenContext<'_>) -> Str
     let InterfaceType::Scalar { name } = ty.unwrap_maybe() else {
         return access;
     };
-    let mapped = ctx.config.python_mysql_scalar(name);
+    let mapped = ctx.config.python_mysql_scalar(&ctx.interface.dialect, name);
     match (name.as_str(), mapped, nullable) {
         ("bool", "bool", false) => format!("bool({access})"),
         ("bool", "bool", true) => format!("bool({access}) if {access} is not None else None"),

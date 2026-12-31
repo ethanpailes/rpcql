@@ -967,7 +967,6 @@ modify add_many(rows: List<NewItem>) { items.insert(rows) }
 }
 
 #[test]
-#[ignore = "BUG: explain::lower_entry hardcodes `no-op (no columns assigned)` for every `Ok(None)` from `lower_mod_to_sql`, so empty bulk insert `items.insert([])` prints `no columns assigned` instead of reporting zero rows to insert"]
 fn explain_empty_bulk_insert_reason_mentions_empty_rows() {
     let dir = TempDir::new("explain_bulk_reason");
     let ddl = dir.write("schema.sql", simple_items_ddl("sqlite"));
@@ -1717,7 +1716,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: collect_project_rpcql_files compares `path != entry` without normalizing, so invoking `rpcqlc test queries.rpcql` from its own dir loads `./queries.rpcql` a second time as `queries::*` and runs every suite test twice (expected 1 passed, actual 2 passed)"]
 fn test_bare_filename_entry_does_not_duplicate_suites() {
     let dir = TempDir::new("test_bare_entry");
     dir.write("schema.sql", simple_items_ddl("sqlite"));
@@ -1737,7 +1735,6 @@ fn test_bare_filename_entry_does_not_duplicate_suites() {
 }
 
 #[test]
-#[ignore = "BUG: run_test formats compile diagnostics with `d.format(&source)` instead of reusing `format_diagnostics(&diags, &loader, &source)` like compile/explain, so errors in standalone `*_test.rpcql` or imported modules omit file path and line:col"]
 fn test_error_in_sibling_module_includes_file_path_and_line() {
     let dir = TempDir::new("test_sibling_diag");
     let ddl = dir.write("schema.sql", simple_items_ddl("sqlite"));

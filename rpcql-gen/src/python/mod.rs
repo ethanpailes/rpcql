@@ -103,6 +103,24 @@ impl LanguageBackend for PythonBackend {
         }
     }
 
+    fn validate_driver(&self, dialect: &str, driver: &str) -> Result<(), String> {
+        match (dialect, driver) {
+            ("postgres", "psycopg" | "psycopg-async")
+            | ("sqlite", "rpcql-sqlite")
+            | ("mysql" | "mariadb", "dbapi") => Ok(()),
+            ("postgres", _) => Err(format!(
+                "unsupported Python PostgreSQL driver `{driver}` (expected `psycopg` or `psycopg-async`)"
+            )),
+            ("sqlite", _) => Err(format!(
+                "unsupported Python SQLite driver `{driver}` (expected `rpcql-sqlite`)"
+            )),
+            ("mysql" | "mariadb", _) => Err(format!(
+                "unsupported Python MySQL driver `{driver}` (expected `dbapi`)"
+            )),
+            (other, _) => self.default_driver(other).map(|_| ()),
+        }
+    }
+
     fn generate(&self, ctx: &GenContext<'_>) -> Result<String, String> {
         generate_module(ctx, ctx.current_module.is_empty(), true, false)
     }
@@ -127,10 +145,13 @@ impl LanguageBackend for PythonBackend {
             let is_pkg_init = path.is_empty() || has_kids;
             let rel_path = if path.is_empty() {
                 PathBuf::from("__init__.py")
-            } else if has_kids {
-                PathBuf::from(format!("{}/__init__.py", path.join("/")))
             } else {
-                PathBuf::from(format!("{}.py", path.join("/")))
+                let escaped = path.iter().map(|s| py_ident(s)).collect::<Vec<_>>().join("/");
+                if has_kids {
+                    PathBuf::from(format!("{escaped}/__init__.py"))
+                } else {
+                    PathBuf::from(format!("{escaped}.py"))
+                }
             };
 
             if is_empty_slice(slice) {
@@ -139,12 +160,13 @@ impl LanguageBackend for PythonBackend {
                 let empty_children = BTreeSet::new();
                 let children = part.children.get(path).unwrap_or(&empty_children);
                 for child in children {
-                    let _ = writeln!(content, "from . import {child}");
+                    let _ = writeln!(content, "from . import {}", py_ident(child));
                 }
                 if !children.is_empty() {
                     content.push('\n');
                 }
-                let all_items: Vec<String> = children.iter().map(|c| format!("{c:?}")).collect();
+                let all_items: Vec<String> =
+                    children.iter().map(|c| format!("{:?}", py_ident(c))).collect();
                 let _ = writeln!(content, "__all__ = [{}]", all_items.join(", "));
                 files.insert(rel_path, content);
                 continue;
@@ -189,7 +211,7 @@ impl LanguageBackend for PythonBackend {
                     content.push('\n');
                 }
                 for child in children {
-                    let _ = writeln!(content, "from . import {child}");
+                    let _ = writeln!(content, "from . import {}", py_ident(child));
                 }
             }
             files.insert(rel_path, content);
@@ -238,10 +260,15 @@ fn generate_module(
 
     for target in collect_foreign_modules(ctx.interface, ctx.current_module) {
         if let Some((last, parent)) = target.split_last() {
-            let parent_dotted = parent.join(".");
+            let parent_dotted = parent
+                .iter()
+                .map(|s| py_ident(s))
+                .collect::<Vec<_>>()
+                .join(".");
+            let last_ident = py_ident(last);
             let alias = foreign_mod_alias(&target);
             imports.add_relative(format!(
-                "from {dots}{parent_dotted} import {last} as {alias}"
+                "from {dots}{parent_dotted} import {last_ident} as {alias}"
             ));
         }
     }
@@ -319,10 +346,15 @@ fn generate_module(
 
     for target in std::mem::take(&mut imports.foreign_modules) {
         if let Some((last, parent)) = target.split_last() {
-            let parent_dotted = parent.join(".");
+            let parent_dotted = parent
+                .iter()
+                .map(|s| py_ident(s))
+                .collect::<Vec<_>>()
+                .join(".");
+            let last_ident = py_ident(last);
             let alias = foreign_mod_alias(&target);
             imports.add_relative(format!(
-                "from {dots}{parent_dotted} import {last} as {alias}"
+                "from {dots}{parent_dotted} import {last_ident} as {alias}"
             ));
         }
     }
@@ -415,8 +447,8 @@ fn emit_struct(
 
     out.push_str("@dataclass(frozen=True)\n");
     let _ = writeln!(out, "class {name}{generic_base}:");
-    emit_docstring(out, st.doc.as_deref(), "    ");
-    if st.doc.is_some() && !st.fields.is_empty() {
+    let has_doc = emit_docstring(out, st.doc.as_deref(), "    ");
+    if has_doc && !st.fields.is_empty() {
         out.push('\n');
     }
 
@@ -428,14 +460,14 @@ fn emit_struct(
     }
 
     if st.output_only {
-        if st.fields.is_empty() && st.doc.is_none() {
+        if st.fields.is_empty() && !has_doc {
             out.push_str("    pass\n");
         }
         out.push_str("\n\n");
         return Ok(());
     }
 
-    if !st.fields.is_empty() || st.doc.is_some() {
+    if !st.fields.is_empty() || has_doc {
         out.push('\n');
     }
     out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
@@ -470,11 +502,11 @@ fn emit_enum(
     if is_all_unit {
         imports.add_from("enum", "Enum");
         let _ = writeln!(out, "class {name}(str, Enum):");
-        emit_docstring(out, en.doc.as_deref(), "    ");
-        if en.doc.is_some() && !en.variants.is_empty() {
+        let has_doc = emit_docstring(out, en.doc.as_deref(), "    ");
+        if has_doc && !en.variants.is_empty() {
             out.push('\n');
         }
-        if en.variants.is_empty() && en.doc.is_none() {
+        if en.variants.is_empty() && !has_doc {
             out.push_str("    pass\n");
         }
         for v in &en.variants {
@@ -557,16 +589,16 @@ fn emit_enum(
 
         out.push_str("@dataclass(frozen=True)\n");
         let _ = writeln!(out, "class {vclass}{generic_base}:");
-        emit_docstring(out, v.doc.as_deref(), "    ");
+        let has_doc = emit_docstring(out, v.doc.as_deref(), "    ");
         match &v.kind {
             InterfaceVariantKind::Unit => {
                 if en.output_only {
-                    if v.doc.is_none() {
+                    if !has_doc {
                         out.push_str("    pass\n");
                     }
                     out.push_str("\n\n");
                 } else {
-                    if v.doc.is_some() {
+                    if has_doc {
                         out.push('\n');
                     }
                     out.push_str("    def _to_rpcql_json(self) -> str:\n");
@@ -577,7 +609,7 @@ fn emit_enum(
                 if !en.output_only {
                     imports.add_from("typing", "Any");
                 }
-                if v.doc.is_some() {
+                if has_doc {
                     out.push('\n');
                 }
                 let ty_str = format_py_type(&fields[0], ctx, imports)?;
@@ -597,7 +629,7 @@ fn emit_enum(
                 if !en.output_only {
                     imports.add_from("typing", "Any");
                 }
-                if v.doc.is_some() && !fields.is_empty() {
+                if has_doc && !fields.is_empty() {
                     out.push('\n');
                 }
                 for (i, fty) in fields.iter().enumerate() {
@@ -605,12 +637,12 @@ fn emit_enum(
                     let _ = writeln!(out, "    field{i}: {ty_str}");
                 }
                 if en.output_only {
-                    if fields.is_empty() && v.doc.is_none() {
+                    if fields.is_empty() && !has_doc {
                         out.push_str("    pass\n");
                     }
                     out.push_str("\n\n");
                 } else {
-                    if !fields.is_empty() || v.doc.is_some() {
+                    if !fields.is_empty() || has_doc {
                         out.push('\n');
                     }
                     let items: Vec<String> = (0..fields.len())
@@ -629,7 +661,7 @@ fn emit_enum(
                 if !en.output_only {
                     imports.add_from("typing", "Any");
                 }
-                if v.doc.is_some() && !fields.is_empty() {
+                if has_doc && !fields.is_empty() {
                     out.push('\n');
                 }
                 for f in fields {
@@ -639,12 +671,12 @@ fn emit_enum(
                     emit_docstring(out, f.doc.as_deref(), "    ");
                 }
                 if en.output_only {
-                    if fields.is_empty() && v.doc.is_none() {
+                    if fields.is_empty() && !has_doc {
                         out.push_str("    pass\n");
                     }
                     out.push_str("\n\n");
                 } else {
-                    if !fields.is_empty() || v.doc.is_some() {
+                    if !fields.is_empty() || has_doc {
                         out.push('\n');
                     }
                     out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
@@ -713,13 +745,13 @@ pub(super) fn row_class_name(name: &str) -> String {
     format!("{}Row", to_pascal_case(name))
 }
 
-pub(super) fn emit_docstring(out: &mut String, doc: Option<&str>, indent: &str) {
+pub(super) fn emit_docstring(out: &mut String, doc: Option<&str>, indent: &str) -> bool {
     let Some(raw) = doc else {
-        return;
+        return false;
     };
     let trimmed = raw.trim_end();
     if trimmed.is_empty() {
-        return;
+        return false;
     }
     let escaped = trimmed.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
     if !escaped.contains('\n') && !escaped.ends_with('"') {
@@ -735,6 +767,7 @@ pub(super) fn emit_docstring(out: &mut String, doc: Option<&str>, indent: &str) 
         }
         let _ = writeln!(out, "{indent}\"\"\"");
     }
+    true
 }
 
 pub(super) fn format_params_sig(
@@ -762,7 +795,10 @@ pub(super) fn format_py_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.python_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.python_sqlite_scalar(name)?.to_string(),
-                "mysql" | "mariadb" => ctx.config.python_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx
+                    .config
+                    .python_mysql_scalar(&ctx.interface.dialect, name)
+                    .to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             Ok(split_import_type(&raw, imports))
@@ -836,7 +872,7 @@ fn python_scalar_type<'a>(name: &'a str, ctx: &'a GenContext<'_>) -> Result<&'a 
     match ctx.interface.dialect.as_str() {
         "postgres" => Ok(ctx.config.python_pg_scalar(name)),
         "sqlite" => ctx.config.python_sqlite_scalar(name),
-        "mysql" | "mariadb" => Ok(ctx.config.python_mysql_scalar(name)),
+        "mysql" | "mariadb" => Ok(ctx.config.python_mysql_scalar(&ctx.interface.dialect, name)),
         other => Err(format!("unsupported dialect `{other}`")),
     }
 }

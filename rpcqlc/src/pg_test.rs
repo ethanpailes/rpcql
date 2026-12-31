@@ -6,7 +6,7 @@ use rpcql_core::{
 use rpcql_interp::{
     EnumPayload, EnumTemplatePayload, Interpreter, ResultTemplate, TestDbHost, Value,
 };
-use rpcql_pg::{PgDialect, PgRuntime, PgScalar, decode_value, pg_sql_type};
+use rpcql_pg::{PgDialect, PgRuntime, PgScalar, pg_sql_type};
 use rpcql_sqlite::{TestCaseOutcome, TestSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -186,21 +186,117 @@ fn quote_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn decode_pg_json_row(
-    module: &CompiledModule,
+fn is_pg_bytea(ty: &Type) -> bool {
+    let inner = match ty {
+        Type::Maybe(i) => i.as_ref(),
+        other => other,
+    };
+    matches!(inner, Type::Scalar(sc) if sc.as_str() == "bytea")
+}
+
+fn pg_select_list(alias: &str, row_fields: &BTreeMap<String, Type>) -> String {
+    if row_fields.is_empty() {
+        return "1".to_string();
+    }
+    row_fields
+        .iter()
+        .map(|(col, ty)| {
+            let q = format!("{alias}.{}", quote_pg_ident(col));
+            if is_pg_bytea(ty) {
+                q
+            } else {
+                format!("{q}::text")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn decode_pg_row(
+    row: &postgres::Row,
     row_fields: &BTreeMap<String, Type>,
-    json_text: &str,
 ) -> Result<Value<PgScalar>, String> {
-    let jv: serde_json::Value = serde_json::from_str(json_text)
-        .map_err(|e| format!("failed to parse PostgreSQL row_to_json output: {e}"))?;
-    let obj = jv
-        .as_object()
-        .ok_or_else(|| format!("expected JSON object from row_to_json, got {jv}"))?;
     let mut map = BTreeMap::new();
-    for (col, ty) in row_fields {
-        let cell = obj.get(col).unwrap_or(&serde_json::Value::Null);
-        let decoded = decode_value(module, ty, cell)?;
-        map.insert(col.clone(), decoded);
+    for (idx, (col, ty)) in row_fields.iter().enumerate() {
+        let (nullable, inner) = match ty {
+            Type::Maybe(i) => (true, i.as_ref()),
+            other => (false, other),
+        };
+        let Type::Scalar(sc) = inner else {
+            return Err(format!(
+                "unexpected non-scalar column type `{inner}` for column `{col}` in PostgreSQL row"
+            ));
+        };
+        let val = if sc.as_str() == "bytea" {
+            let raw: Option<Vec<u8>> = row
+                .try_get(idx)
+                .map_err(|e| format!("failed to read bytea column `{col}`: {e}"))?;
+            match raw {
+                None if nullable => Value::Unknown,
+                None => {
+                    return Err(format!(
+                        "unexpected SQL NULL for non-nullable column `{col}` of type `{ty}`"
+                    ));
+                }
+                Some(b) => Value::Scalar(PgScalar::Bytea(b)),
+            }
+        } else {
+            let raw: Option<String> = row
+                .try_get(idx)
+                .map_err(|e| format!("failed to read column `{col}`: {e}"))?;
+            match raw {
+                None if nullable => Value::Unknown,
+                None => {
+                    return Err(format!(
+                        "unexpected SQL NULL for non-nullable column `{col}` of type `{ty}`"
+                    ));
+                }
+                Some(s) => {
+                    let scalar = match sc.as_str() {
+                        "bool" => match s.as_str() {
+                            "t" | "true" => PgScalar::Bool(true),
+                            "f" | "false" => PgScalar::Bool(false),
+                            _ => {
+                                return Err(format!(
+                                    "expected bool for column `{col}`, got `{s}`"
+                                ));
+                            }
+                        },
+                        "int" => PgScalar::Int(s.parse::<i64>().map_err(|e| {
+                            format!("expected int for column `{col}`, got `{s}`: {e}")
+                        })?),
+                        "float8" => {
+                            let f = match s.as_str() {
+                                "NaN" | "nan" => f64::NAN,
+                                "Infinity" | "infinity" => f64::INFINITY,
+                                "-Infinity" | "-infinity" => f64::NEG_INFINITY,
+                                _ => s.parse::<f64>().map_err(|e| {
+                                    format!("expected float8 for column `{col}`, got `{s}`: {e}")
+                                })?,
+                            };
+                            PgScalar::Float8(f)
+                        }
+                        "numeric" => PgScalar::Numeric(s),
+                        "text" => PgScalar::Text(s),
+                        "uuid" => PgScalar::Uuid(s),
+                        "timestamp" => PgScalar::Timestamp(s),
+                        "timestamptz" => PgScalar::Timestamptz(s),
+                        "date" => PgScalar::Date(s),
+                        "time" => PgScalar::Time(s),
+                        "interval" => PgScalar::Interval(s),
+                        "json" => PgScalar::Json(s),
+                        "jsonb" => PgScalar::Jsonb(s),
+                        "inet" => PgScalar::Inet(s),
+                        other => PgScalar::Opaque {
+                            ty: other.to_string(),
+                            value: s,
+                        },
+                    };
+                    Value::Scalar(scalar)
+                }
+            }
+        };
+        map.insert(col.clone(), val);
     }
     Ok(Value::Record(map))
 }
@@ -376,15 +472,15 @@ impl TestDbHost<PgScalar> for PgTestHost<'_> {
                 .map_err(|e| e.to_string())?;
             let params = bind_pg_params(&eval_out.params, &param_bindings)?;
             let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(PgParam::as_to_sql).collect();
-            let wrapped = format!("SELECT row_to_json(_q)::text FROM ({sql}) AS _q");
+            let select = pg_select_list("_q", &slot.row_type.fields);
+            let wrapped = format!("SELECT {select} FROM ({sql}) AS _q");
             let pg_rows = with_stmt_savepoint(self.client, |c| {
                 c.query(&wrapped, &refs)
                     .map_err(|e| format!("PostgreSQL error in query `{query_name}`: {e}"))
             })?;
             let mut decoded_rows = Vec::with_capacity(pg_rows.len());
-            for row in pg_rows {
-                let text: String = row.get(0);
-                decoded_rows.push(decode_pg_json_row(module, &slot.row_type.fields, &text)?);
+            for row in &pg_rows {
+                decoded_rows.push(decode_pg_row(row, &slot.row_type.fields)?);
             }
             let mat = match slot.cardinality {
                 RowCardinality::Many => Value::List(decoded_rows),
@@ -449,15 +545,15 @@ impl TestDbHost<PgScalar> for PgTestHost<'_> {
         let params = bind_pg_params(&eval_out.params, &param_bindings)?;
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(PgParam::as_to_sql).collect();
         if let Some(fields) = row_type {
-            let wrapped = format!("WITH _m AS ({sql}) SELECT row_to_json(_m)::text FROM _m");
+            let select = pg_select_list("_m", fields);
+            let wrapped = format!("WITH _m AS ({sql}) SELECT {select} FROM _m");
             let pg_rows = with_stmt_savepoint(self.client, |c| {
                 c.query(&wrapped, &refs)
                     .map_err(|e| format!("PostgreSQL error in modify `{mod_name}`: {e}"))
             })?;
             let mut out = Vec::with_capacity(pg_rows.len());
-            for row in pg_rows {
-                let text: String = row.get(0);
-                out.push(decode_pg_json_row(module, fields, &text)?);
+            for row in &pg_rows {
+                out.push(decode_pg_row(row, fields)?);
             }
             Ok(Value::List(out))
         } else {
@@ -529,11 +625,22 @@ pub fn run_test_plan(
             format!("{}::{}", suite.module.join("::"), suite.name)
         };
         for test in &suite.tests {
-            let cases: Vec<(Option<String>, Vec<Value<PgScalar>>)> = if test.cases.is_empty() {
-                vec![(None, Vec::new())]
+            if test.cases.is_empty() {
+                let full_name = format!("{suite_prefix}::{}", test.name);
+                if let Some(f) = filter
+                    && !full_name.contains(f)
+                {
+                    continue;
+                }
+                planned_cases.push((planned_cases.len(), test.db, test, full_name, Vec::new()));
             } else {
-                let mut out = Vec::with_capacity(test.cases.len());
                 for c in &test.cases {
+                    let full_name = format!("{suite_prefix}::{} [{}]", test.name, c.label);
+                    if let Some(f) = filter
+                        && !full_name.contains(f)
+                    {
+                        continue;
+                    }
                     let mut vals = Vec::with_capacity(c.args.len());
                     for a in &c.args {
                         let v = interp.eval_expr_standalone(a).map_err(|e| {
@@ -544,21 +651,8 @@ pub fn run_test_plan(
                         })?;
                         vals.push(v);
                     }
-                    out.push((Some(c.label.clone()), vals));
+                    planned_cases.push((planned_cases.len(), test.db, test, full_name, vals));
                 }
-                out
-            };
-            for (label, args) in cases {
-                let full_name = match label {
-                    Some(l) => format!("{suite_prefix}::{} [{l}]", test.name),
-                    None => format!("{suite_prefix}::{}", test.name),
-                };
-                if let Some(f) = filter
-                    && !full_name.contains(f)
-                {
-                    continue;
-                }
-                planned_cases.push((planned_cases.len(), test.db, test, full_name, args));
             }
         }
     }

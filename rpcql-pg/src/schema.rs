@@ -38,6 +38,18 @@ pub struct PgColumnInfo {
 /// Maps a lowercase PostgreSQL type name (`pg_type.typname` or custom DDL type) to an `rpcql` `Type`.
 /// Shared between the offline DDL interpreter and live catalog introspection so both stay aligned.
 pub(crate) fn map_pg_type_name(name: &str, is_enum: bool) -> Type {
+    if is_enum {
+        return Type::scalar("text");
+    }
+    if let Some(elem) = name.strip_prefix('_').filter(|e| !e.is_empty()) {
+        if let Type::Scalar(s) = map_pg_base_type_name(elem) {
+            return Type::scalar(format!("{}[]", s.as_str()));
+        }
+    }
+    map_pg_base_type_name(name)
+}
+
+fn map_pg_base_type_name(name: &str) -> Type {
     match name {
         "bool" | "boolean" => Type::bool(),
         "int2" | "int4" | "int8" | "smallint" | "integer" | "int" | "bigint" => Type::int(),
@@ -54,7 +66,6 @@ pub(crate) fn map_pg_type_name(name: &str, is_enum: bool) -> Type {
         "json" => Type::scalar("json"),
         "jsonb" => Type::scalar("jsonb"),
         "inet" => Type::scalar("inet"),
-        _ if is_enum => Type::scalar("text"),
         other => Type::scalar(other),
     }
 }

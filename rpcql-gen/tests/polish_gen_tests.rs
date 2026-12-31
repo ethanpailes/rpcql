@@ -336,7 +336,6 @@ fn rust_escapes_standard_keywords_with_raw_ident() {
 }
 
 #[test]
-#[ignore = "BUG: Rust rust_ident emits illegal raw identifiers r#self, r#Self, r#crate, r#super"]
 fn rust_forbids_illegal_raw_identifiers() {
     let dir = TempDir::new("rs_bad_raw");
     let iface = json!({
@@ -423,7 +422,6 @@ fn go_escapes_keywords_and_shadowed_locals_and_package_names() {
 }
 
 #[test]
-#[ignore = "BUG: Go go_param_ident does not escape predeclared identifier `error`, shadowing return type `error`"]
 fn go_escapes_param_named_error() {
     let dir = TempDir::new("go_err_param");
     let iface = json!({
@@ -493,7 +491,6 @@ fn python_escapes_keywords_and_parses_cleanly() {
 }
 
 #[test]
-#[ignore = "BUG: Python multi-module emits unescaped `from . import class` for keyword submodule names"]
 fn python_multi_module_escapes_keyword_submodules() {
     let dir = TempDir::new("py_mod_kw");
     let out_dir = dir.0.join("out");
@@ -595,7 +592,6 @@ fn kotlin_multi_module_escapes_keyword_parent_segment() {
 }
 
 #[test]
-#[ignore = "BUG: Java java_module_coords does not escape keyword parent module segments (unlike Kotlin), rejecting `[\"class\", \"items\"]`"]
 fn java_multi_module_escapes_keyword_parent_segment() {
     let dir = TempDir::new("java_mod_kw");
     let out_dir = dir.0.join("out");
@@ -621,7 +617,6 @@ fn java_multi_module_escapes_keyword_parent_segment() {
 }
 
 #[test]
-#[ignore = "BUG: TypeScript emits `async constructor(...)` when a query is named `constructor` (invalid syntax)"]
 fn typescript_escapes_query_named_constructor() {
     let dir = TempDir::new("ts_ctor");
     let iface = json!({
@@ -711,7 +706,6 @@ fn completely_empty_module_succeeds_across_all_languages_and_dialects() {
 }
 
 #[test]
-#[ignore = "BUG: Python emits empty class body without `pass` when an empty enum has whitespace-only doc comment"]
 fn python_empty_enum_with_whitespace_doc_parses() {
     let dir = TempDir::new("py_ws_doc");
     let iface = json!({
@@ -728,7 +722,6 @@ fn python_empty_enum_with_whitespace_doc_parses() {
 }
 
 #[test]
-#[ignore = "BUG: --driver is not validated when the module has zero queries and zero modifications"]
 fn invalid_driver_rejected_even_on_empty_module() {
     let iface = json!({
         "format_version": 0,
@@ -848,7 +841,6 @@ fn synthesized_row_struct_avoids_collision_with_user_struct() {
 }
 
 #[test]
-#[ignore = "BUG: normalize_interface does not recursively rewrite nested Record/Rel inside Rel.row"]
 fn nested_record_inside_rel_row_is_normalized() {
     let dir = TempDir::new("rel_in_rel");
     let iface = json!({
@@ -883,7 +875,6 @@ fn nested_record_inside_rel_row_is_normalized() {
 }
 
 #[test]
-#[ignore = "BUG: normalize_interface drops type_params on synthesized row structs for Rel fields inside generic structs"]
 fn generic_struct_with_rel_field_preserves_type_params_on_synthesized_row() {
     let dir = TempDir::new("gen_rel");
     let iface = json!({
@@ -977,7 +968,6 @@ fn mutually_recursive_and_list_and_maybe_enums_and_structs() {
 }
 
 #[test]
-#[ignore = "BUG: Rust TypeGraph::needs_box does not box recursive enum inside a tuple variant field (infinite size)"]
 fn rust_recursive_enum_inside_tuple_is_boxed() {
     let dir = TempDir::new("rs_rec_tup");
     let iface = json!({
@@ -1014,7 +1004,6 @@ fn rust_recursive_enum_inside_tuple_is_boxed() {
 }
 
 #[test]
-#[ignore = "BUG: Rust TypeGraph::collect_direct_refs ignores generic type arguments, leaving `Wrap(Wrapper<Expr>)` unboxed"]
 fn rust_recursive_enum_through_generic_struct_is_boxed() {
     let dir = TempDir::new("rs_rec_gen");
     let iface = json!({
@@ -1056,7 +1045,6 @@ fn rust_recursive_enum_through_generic_struct_is_boxed() {
 }
 
 #[test]
-#[ignore = "BUG: Rust TypeGraph::needs_box only unwraps one Maybe layer, leaving `Option<Option<Expr>>` unboxed"]
 fn rust_recursive_enum_inside_double_maybe_is_boxed() {
     let dir = TempDir::new("rs_rec_mm");
     let iface = json!({
@@ -1226,7 +1214,6 @@ fn unknown_sqlite_scalar_is_rejected_and_config_errors_surface() {
 }
 
 #[test]
-#[ignore = "BUG: Config stores `[<lang>.mariadb.types]` in unused `extra` map and ignores it when generating for dialect `mariadb`"]
 fn mariadb_scalar_type_override_in_config_is_applied() {
     let dir = TempDir::new("mariadb_cfg");
     let cfg_path = dir.write(
@@ -1247,7 +1234,6 @@ fn mariadb_scalar_type_override_in_config_is_applied() {
 }
 
 #[test]
-#[ignore = "BUG: Go split_import_type splits `*time.Time` on `.` without stripping `*`, emitting `import \"*time\"`"]
 fn go_custom_scalar_pointer_type_does_not_corrupt_import() {
     let dir = TempDir::new("go_ptr_cfg");
     let cfg_path = dir.write(
@@ -1337,7 +1323,6 @@ fn doc_comment_escaping_quotes_star_slash_newlines_backslashes() {
 }
 
 #[test]
-#[ignore = "BUG: Java emit_javadoc does not escape `\\u`, producing illegal unicode escape errors in javac"]
 fn java_javadoc_escapes_backslash_u() {
     let dir = TempDir::new("java_doc_u");
     let iface = json!({
@@ -1360,7 +1345,6 @@ fn java_javadoc_escapes_backslash_u() {
 }
 
 #[test]
-#[ignore = "BUG: Kotlin emit_kdoc does not escape `/*`, causing unterminated nested block comments"]
 fn kotlin_kdoc_escapes_nested_open_comment() {
     let dir = TempDir::new("kt_doc_open");
     let iface = json!({
@@ -1636,7 +1620,6 @@ fn pg_versioned_rejects_short_content_hash() {
 }
 
 #[test]
-#[ignore = "BUG: --pg-versioned slices &content_hash[..12] by byte index and panics on multi-byte UTF-8"]
 fn pg_versioned_does_not_panic_on_multibyte_content_hash() {
     let dir = TempDir::new("pg_utf8_hash");
     // 1 ASCII byte + 6 two-byte chars = 13 bytes; byte 12 splits the final character.

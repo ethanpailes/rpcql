@@ -1387,7 +1387,6 @@ fn error_recovered_partial_asts_never_panic_across_all_handlers() {
 // ============================================================================
 
 #[test]
-#[ignore = "BUG: analysis::analyze_module emits diagnostics with module=None and check_graph_and_analyze does not tag them with graph.root, so diagnostics_for silently drops unprojected-query and unfiltered-delete diagnostics in non-entry modules"]
 fn bug_non_root_module_analysis_diagnostics_dropped() {
     let (proj, _) = setup_sqlite_project(
         "bug_non_root_analysis",
@@ -1418,7 +1417,6 @@ modify wipe() {
 }
 
 #[test]
-#[ignore = "BUG: loader tags circular-import diagnostics on the visited back-edge module (b when opening a, a when opening b), so diagnostics_for filters the error out and neither file in a 2-file cycle reports any diagnostic"]
 fn bug_circular_import_diagnostic_dropped_in_both_files() {
     let (proj, _) = setup_sqlite_project("bug_cycle_both", "");
     let a_src = "import b;\nfn fa() -> int { 1 }\n";
@@ -1439,7 +1437,6 @@ fn bug_circular_import_diagnostic_dropped_in_both_files() {
 }
 
 #[test]
-#[ignore = "BUG: check_graph_and_analyze returns early before analysis::analyze_module when checker.errors is non-empty from any imported module, so an unrelated type error in an imported file silences unprojected-query diagnostics in the importer"]
 fn bug_entry_file_analysis_skipped_when_imported_module_has_error() {
     let (proj, _) = setup_sqlite_project(
         "bug_analysis_skipped",
@@ -1467,7 +1464,6 @@ query unproj() {
 }
 
 #[test]
-#[ignore = "BUG: compute_module_path sets the entry file's module_path to [] (module=None) while importers of `queries::Sym` record module=Some([\"queries\"]), breaking cross-file references and rename between the entry file and any file importing it"]
 fn bug_entry_file_symbols_mismatch_when_imported_by_name() {
     let (proj, _) = setup_sqlite_project("bug_entry_mod_path", "");
     let entry_src = "struct EntryItem { id: int }\nfn make_item() -> EntryItem { EntryItem { id: 1 } }\n";
@@ -1490,7 +1486,6 @@ fn bug_entry_file_symbols_mismatch_when_imported_by_name() {
 }
 
 #[test]
-#[ignore = "BUG: FnSigInfo omits the canonical function name so aliased call sites `inc(1)` record Symbol.name=\"inc\" instead of \"bump\", causing cross-file references on `bump` to miss `inc(1)`"]
 fn bug_aliased_function_import_misses_call_in_references() {
     let (proj, _) = setup_sqlite_project("bug_fn_alias_refs", "");
     let common_src = "fn bump(x: int) -> int { x + 1 }\n";
@@ -1513,7 +1508,6 @@ fn bug_aliased_function_import_misses_call_in_references() {
 }
 
 #[test]
-#[ignore = "BUG: prepare_rename and rename accept renaming through an aliased function call `inc(1)` (because Symbol.name is \"inc\" instead of \"bump\") and mutate the call site alone without updating `import common::bump as inc` or `fn bump`"]
 fn bug_aliased_function_import_rename_desyncs_call_site() {
     let (proj, _) = setup_sqlite_project("bug_fn_alias_ren", "");
     let common_src = "fn bump(x: int) -> int { x + 1 }\n";
@@ -1534,7 +1528,6 @@ fn bug_aliased_function_import_rename_desyncs_call_site() {
 }
 
 #[test]
-#[ignore = "BUG: apply_import records resolutions for module-import alias spans (`import a as b`) but skips alias.span on symbol imports (`import a::Foo as F`), so goto_definition and hover on the alias in the import line return None"]
 fn bug_import_symbol_alias_span_has_no_goto_def_or_hover() {
     let (proj, _) = setup_sqlite_project("bug_sym_alias_span", "");
     let common_src = "struct Foo { x: int }\nfn bar() -> int { 1 }\n";
@@ -1555,7 +1548,6 @@ fn bug_import_symbol_alias_span_has_no_goto_def_or_hover() {
 }
 
 #[test]
-#[ignore = "BUG: collect_shorthands skips fn parameter patterns (corrupting `Row { name }` into `Row { label }` on rename) and skips ExprKind::AddrOf / RelOpCall::Insert expr args (omitting `&Row { name }` and `insert([Row { name }])` from references and rename entirely)"]
 fn bug_rename_does_not_expand_shorthand_in_params_insert_or_addrof() {
     let (proj, _) = setup_sqlite_project(
         "bug_shorthand_rename",
@@ -1596,7 +1588,6 @@ modify bulk(name: text) {
 }
 
 #[test]
-#[ignore = "BUG: document_highlight calls semantics.references_to directly instead of spans_for_symbol, omitting struct-literal shorthand `Filter { min_id }` when highlighting `Filter.min_id`"]
 fn bug_document_highlight_misses_struct_shorthand_field() {
     let (proj, _) = setup_sqlite_project("bug_hl_shorthand", "");
     let src = "\
@@ -1624,7 +1615,6 @@ fn make(min_id: int) -> int {
 }
 
 #[test]
-#[ignore = "BUG: WorldState::on_watched_files_changed only checks rpcql.toml and *.sql, ignoring external edits to closed imported .rpcql files and leaving open importers with stale diagnostics"]
 fn bug_watched_file_change_ignores_closed_rpcql_module() {
     let (proj, _) = setup_sqlite_project("bug_watch_rpcql", "");
     let lib_path = proj.write("rpcql/lib.rpcql", "fn num() -> int { 1 }\n");
@@ -1646,7 +1636,6 @@ fn bug_watched_file_change_ignores_closed_rpcql_module() {
 }
 
 #[test]
-#[ignore = "BUG: load_project_entry unconditionally calls load_catalog_from_ddl_files instead of load_catalog_from_json_file for .json schemas, failing with a SQL parse error on a valid schema.json accepted by rpcql CLI"]
 fn bug_schema_json_not_supported_in_lsp() {
     let proj = TempProject::new("bug_schema_json");
     proj.write(
@@ -1682,7 +1671,6 @@ fn bug_schema_json_not_supported_in_lsp() {
 }
 
 #[test]
-#[ignore = "BUG: general completion only scans semantics.definitions and omits imported symbols and aliases (which live only in resolutions), so explicitly imported functions and structs are missing from general completions"]
 fn bug_general_completion_omits_imported_symbols_and_aliases() {
     let (proj, _) = setup_sqlite_project("bug_gen_comp_imports", "");
     proj.write("rpcql/common.rpcql", "struct Filter { id: int }\nfn helper() -> int { 1 }\n");
@@ -1700,7 +1688,6 @@ fn bug_general_completion_omits_imported_symbols_and_aliases() {
 }
 
 #[test]
-#[ignore = "BUG: :: completion strips the leading module qualifier (e.g. `other::` in `other::SortDir::`) and matches the bare name against the current file's items, returning the local shadow enum's variants instead of the qualified module's"]
 fn bug_double_colon_completion_on_qualified_enum_uses_local_shadow() {
     let (proj, _) = setup_sqlite_project("bug_enum_shadow", "");
     proj.write("rpcql/other.rpcql", "enum SortDir { RemoteOnly }\n");
@@ -1725,7 +1712,6 @@ fn f() {
 }
 
 #[test]
-#[ignore = "BUG: dot completion ignores Dialect::capabilities() (contrary to ARCHITECTURE.md §3.1), offering lock_for_update/lock_for_share on SQLite and outer_join/returning on MySQL even though the compiler rejects them"]
 fn bug_dot_completion_ignores_dialect_capabilities() {
     let (sq_proj, _) = setup_sqlite_project(
         "bug_cap_comp_sq",
@@ -1765,7 +1751,6 @@ fn bug_dot_completion_ignores_dialect_capabilities() {
 }
 
 #[test]
-#[ignore = "BUG: REL_OPS omits `cross_join` and BUILTINS omits `append`/`concat` (all supported by rpcql-compiler and SEMANTICS.md), so completion omits them and signature_help returns None"]
 fn bug_rel_ops_and_builtins_missing_cross_join_append_concat() {
     let (proj, _) = setup_sqlite_project(
         "bug_missing_ops",
@@ -1793,7 +1778,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: imported_table_names only scans top-level program.items and ignores block-level `import schema::table;`, so goto_definition on a column returns None and general completion omits the block-imported table"]
 fn bug_block_level_table_import_invisible_to_goto_def_and_completion() {
     let (proj, schema_uri) = setup_sqlite_project(
         "bug_block_import",
@@ -1819,7 +1803,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: Lexer::lex_string bumps `\\n` before recording Span::new(start, self.pos), so an unterminated string literal on a CRLF line produces a diagnostic ending on the next line (line+1, 0) instead of before `\\r\\n`"]
 fn bug_unterminated_string_crlf_diagnostic_span_crosses_newline() {
     let (proj, _) = setup_sqlite_project("bug_unterm_str_crlf", "");
     let src = "fn f() {\r\n    let s = \"abc🎉\r\n}\r\n";
@@ -1839,7 +1822,6 @@ fn bug_unterminated_string_crlf_diagnostic_span_crosses_newline() {
 }
 
 #[test]
-#[ignore = "BUG: features::inlay_hints matches only Fn/Query/Modify and skips Item::Suite, so even with a populated SemanticIndex (including InfType::Materialized), bindings inside `suite` `test` blocks receive zero inlay hints"]
 fn bug_inlay_hints_skips_suite_items() {
     let (proj, _) = setup_sqlite_project(
         "bug_hints_suite",
@@ -1879,7 +1861,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: dot completion unwraps InfType::Materialized(Struct) for field labels but reads detail from semantics.expr_types[f.name.span], reporting raw `rel`/`First` field types instead of materialized `List`/`Maybe` types"]
 fn bug_dot_completion_materialized_struct_shows_unmaterialized_field_types() {
     let (proj, _) = setup_sqlite_project("bug_mat_detail", "");
     let src = "\
@@ -1924,7 +1905,6 @@ fn f() {
 }
 
 #[test]
-#[ignore = "BUG: collect_hints_block only emits hints for PatternKind::Binding (not tuple `let (a, b)`), and collect_hints_expr omits `for`/`if let` pattern bindings and `RelOpCall::Insert(Expr)` callback params"]
 fn bug_inlay_hints_tuple_let_for_if_let_and_insert_rel() {
     let (proj, _) = setup_sqlite_project(
         "bug_hints_more",
@@ -1962,7 +1942,6 @@ modify m() {
 }
 
 #[test]
-#[ignore = "BUG: collect_suite_keyword_spans stays in State::TestParams until paren_depth==0 without recovering on `{`/`}`, so an unclosed `(` in one `test` header suppresses contextual keyword highlighting for all subsequent tests and suites"]
 fn bug_collect_suite_keywords_unclosed_test_params_suppresses_rest() {
     let (proj, _) = setup_sqlite_project(
         "bug_suite_kw_unclosed",
@@ -1995,7 +1974,6 @@ suite next_suite {
 }
 
 #[test]
-#[ignore = "BUG: check_all_suites never records definitions/resolutions for `db` fixtures, `using db`, or `try_check_test_call` (and has self.semantics=None), so goto_definition on `using base_db` and cross-file references from `suite` tests are missing"]
 fn bug_suite_using_db_goto_def_and_test_call_references() {
     let (proj, _) = setup_sqlite_project(
         "bug_suite_refs",
@@ -2026,7 +2004,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: find_ddl_symbol_span only scans CREATE TABLE statements and ignores ALTER TABLE ... ADD COLUMN, so goto_definition returns None for columns added via ALTER TABLE even though they are present in the catalog"]
 fn bug_alter_table_added_column_goto_def() {
     let (proj, schema_uri) = setup_sqlite_project(
         "bug_alter_col_goto",
@@ -2047,7 +2024,6 @@ fn bug_alter_table_added_column_goto_def() {
 }
 
 #[test]
-#[ignore = "BUG: resolve_struct_field for InfType::Record (used by script-phase and materialized record values) records neither a Symbol nor expr_type on field.span, leaving field access `r.id` without semantic token or field symbol hover"]
 fn bug_hover_on_script_record_field_access_missing() {
     let (proj, _) = setup_sqlite_project(
         "bug_script_rec_field",

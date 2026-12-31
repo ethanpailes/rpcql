@@ -21,6 +21,7 @@ pub struct TypeScriptConfig {
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    pub mariadb: DialectTypesConfig,
     #[allow(dead_code)]
     #[serde(flatten)]
     pub extra: BTreeMap<String, DialectTypesConfig>,
@@ -34,6 +35,7 @@ pub struct KotlinConfig {
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    pub mariadb: DialectTypesConfig,
     #[allow(dead_code)]
     #[serde(flatten)]
     pub extra: BTreeMap<String, DialectTypesConfig>,
@@ -47,6 +49,7 @@ pub struct JavaConfig {
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    pub mariadb: DialectTypesConfig,
     #[allow(dead_code)]
     #[serde(flatten)]
     pub extra: BTreeMap<String, DialectTypesConfig>,
@@ -59,6 +62,7 @@ pub struct PythonConfig {
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    pub mariadb: DialectTypesConfig,
     #[allow(dead_code)]
     #[serde(flatten)]
     pub extra: BTreeMap<String, DialectTypesConfig>,
@@ -72,6 +76,7 @@ pub struct GoConfig {
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    pub mariadb: DialectTypesConfig,
     #[allow(dead_code)]
     #[serde(flatten)]
     pub extra: BTreeMap<String, DialectTypesConfig>,
@@ -91,6 +96,7 @@ pub struct RustConfig {
     pub postgres: RustDialectConfig,
     pub sqlite: RustDialectConfig,
     pub mysql: RustDialectConfig,
+    pub mariadb: RustDialectConfig,
     #[allow(dead_code)]
     #[serde(flatten)]
     pub extra: BTreeMap<String, RustDialectConfig>,
@@ -360,10 +366,15 @@ impl Config {
         }
     }
 
-    /// Resolves a MySQL `rpcql` scalar type to its configured TypeScript type name.
-    pub fn ts_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
-        if let Some(custom) = self.typescript.mysql.types.get(name) {
-            return custom.as_str();
+    /// Resolves a MySQL/MariaDB `rpcql` scalar type to its configured TypeScript type name.
+    pub fn ts_mysql_scalar(&self, dialect: &str, name: &str) -> &str {
+        if let Some(custom) = lookup_mysql_override(
+            dialect,
+            name,
+            &self.typescript.mysql.types,
+            &self.typescript.mariadb.types,
+        ) {
+            return custom;
         }
         match name {
             "bool" => "boolean",
@@ -374,10 +385,15 @@ impl Config {
         }
     }
 
-    /// Resolves a MySQL `rpcql` scalar type to its configured Rust type path.
-    pub fn rust_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
-        if let Some(custom) = self.rust.mysql.types.get(name) {
-            return custom.as_str();
+    /// Resolves a MySQL/MariaDB `rpcql` scalar type to its configured Rust type path.
+    pub fn rust_mysql_scalar(&self, dialect: &str, name: &str) -> &str {
+        if let Some(custom) = lookup_mysql_override(
+            dialect,
+            name,
+            &self.rust.mysql.types,
+            &self.rust.mariadb.types,
+        ) {
+            return custom;
         }
         match name {
             "bool" => "bool",
@@ -390,10 +406,15 @@ impl Config {
         }
     }
 
-    /// Resolves a MySQL `rpcql` scalar type to its configured Go type path.
-    pub fn go_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
-        if let Some(custom) = self.go.mysql.types.get(name) {
-            return custom.as_str();
+    /// Resolves a MySQL/MariaDB `rpcql` scalar type to its configured Go type path.
+    pub fn go_mysql_scalar(&self, dialect: &str, name: &str) -> &str {
+        if let Some(custom) = lookup_mysql_override(
+            dialect,
+            name,
+            &self.go.mysql.types,
+            &self.go.mariadb.types,
+        ) {
+            return custom;
         }
         match name {
             "bool" => "bool",
@@ -406,10 +427,15 @@ impl Config {
         }
     }
 
-    /// Resolves a MySQL `rpcql` scalar type to its configured Python type path.
-    pub fn python_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
-        if let Some(custom) = self.python.mysql.types.get(name) {
-            return custom.as_str();
+    /// Resolves a MySQL/MariaDB `rpcql` scalar type to its configured Python type path.
+    pub fn python_mysql_scalar(&self, dialect: &str, name: &str) -> &str {
+        if let Some(custom) = lookup_mysql_override(
+            dialect,
+            name,
+            &self.python.mysql.types,
+            &self.python.mariadb.types,
+        ) {
+            return custom;
         }
         match name {
             "bool" => "bool",
@@ -421,10 +447,15 @@ impl Config {
         }
     }
 
-    /// Resolves a MySQL `rpcql` scalar type to its configured Java type name.
-    pub fn java_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
-        if let Some(custom) = self.java.mysql.types.get(name) {
-            return custom.as_str();
+    /// Resolves a MySQL/MariaDB `rpcql` scalar type to its configured Java type name.
+    pub fn java_mysql_scalar(&self, dialect: &str, name: &str) -> &str {
+        if let Some(custom) = lookup_mysql_override(
+            dialect,
+            name,
+            &self.java.mysql.types,
+            &self.java.mariadb.types,
+        ) {
+            return custom;
         }
         match name {
             "bool" => "boolean",
@@ -437,10 +468,15 @@ impl Config {
         }
     }
 
-    /// Resolves a MySQL `rpcql` scalar type to its configured Kotlin type name.
-    pub fn kotlin_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
-        if let Some(custom) = self.kotlin.mysql.types.get(name) {
-            return custom.as_str();
+    /// Resolves a MySQL/MariaDB `rpcql` scalar type to its configured Kotlin type name.
+    pub fn kotlin_mysql_scalar(&self, dialect: &str, name: &str) -> &str {
+        if let Some(custom) = lookup_mysql_override(
+            dialect,
+            name,
+            &self.kotlin.mysql.types,
+            &self.kotlin.mariadb.types,
+        ) {
+            return custom;
         }
         match name {
             "bool" => "Boolean",
@@ -452,4 +488,18 @@ impl Config {
             }
         }
     }
+}
+
+fn lookup_mysql_override<'a>(
+    dialect: &str,
+    name: &str,
+    mysql: &'a BTreeMap<String, String>,
+    mariadb: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    if dialect == "mariadb"
+        && let Some(custom) = mariadb.get(name)
+    {
+        return Some(custom.as_str());
+    }
+    mysql.get(name).map(String::as_str)
 }

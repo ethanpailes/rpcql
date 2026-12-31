@@ -663,7 +663,6 @@ fn lt_f(a: float64, b: float64) -> bool { a < b }
 }
 
 #[test]
-#[ignore = "BUG: MockRuntime::eval_binop returns Ok(Float(NaN)) for float `% 0.0` instead of Err(DivisionByZero) (rpcql-interp/src/mock.rs:95)"]
 fn float_mod_by_zero_returns_division_by_zero() {
     let m = compile_mod(
         r#"
@@ -938,7 +937,6 @@ fn test_closures() -> (int, int, int, int) {
 }
 
 #[test]
-#[ignore = "BUG: call_closure inherits caller's escaped-local set instead of defining fn's, failing with InternalTypeError on `&y` (rpcql-interp/src/eval.rs:610)"]
 fn closure_with_escaped_local_called_across_function_boundary() {
     let m = compile_mod(
         r#"
@@ -962,7 +960,6 @@ fn call_it() -> int {
 }
 
 #[test]
-#[ignore = "BUG: call_closure inherits caller's escaped-local set, spuriously allocating an arena cell and failing with ArenaBudgetExceeded(1) (rpcql-interp/src/eval.rs:610)"]
 fn closure_without_pointers_does_not_inherit_callers_escaped_set() {
     let m = compile_mod(
         r#"
@@ -1639,7 +1636,6 @@ query bundle(include_head: bool, kind: int) -> Bundle {
 }
 
 #[test]
-#[ignore = "BUG: eval_query ignores Budgets::max_queries == 0 and returns Ok instead of Err(QueryBudgetExceeded(0)), unlike eval_query_value (rpcql-interp/src/eval.rs:167)"]
 fn eval_query_enforces_max_queries_zero() {
     let m = compile_mod(
         r#"
@@ -2412,7 +2408,6 @@ query scan_map() { users.filter(\u -> u.active).map(\u -> { id: u.id }) }
 }
 
 #[test]
-#[ignore = "BUG: eval_insert(InsertSourceIr::List) never charges ast_budget, returning Ok for 10x2 Param nodes under max_ast_nodes=5 (rpcql-interp/src/eval.rs:1707)"]
 fn budgets_bulk_insert_charges_ast_node_budget() {
     let m = compile_mod(
         r#"
@@ -2445,7 +2440,6 @@ modify bulk(rows: List<NewTag>) { tags.insert(rows) }
 }
 
 #[test]
-#[ignore = "BUG: Budgets::default().max_call_depth (128) overflows default 2MB thread stack in debug mode instead of returning CallDepthExceeded(128)"]
 fn default_call_depth_budget_hits_error_before_stack_overflow() {
     if std::env::var_os("RPCQL_INTERP_STACK_PROBE").is_some() {
         let m = compile_mod("fn inf(n: int) -> int { inf(n + 1) }");
@@ -2643,7 +2637,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: subst::project_field rejects ScalarIrKind::If with InternalTypeError instead of projecting into both branches (rpcql-interp/src/subst.rs:233)"]
 fn callback_project_field_from_if_record() {
     let src = r#"
 import schema::users;
@@ -2740,7 +2733,6 @@ fn subst_inline_callback_arity_and_record_update_edge_cases() {
 }
 
 #[test]
-#[ignore = "BUG: subst::project_field falls through on renamed-away field `a` after `a => c` instead of returning InternalTypeError (rpcql-interp/src/subst.rs:266)"]
 fn subst_project_field_rejects_renamed_away_field() {
     use rpcql_core::RecordType;
     use rpcql_interp::subst::{subst_scalar, AstBudget};
@@ -2781,7 +2773,6 @@ fn subst_project_field_rejects_renamed_away_field() {
 }
 
 #[test]
-#[ignore = "BUG: MockRuntime::cmp_scalar returns HostError on Opaque timestamp even though MockDialect::is_orderable(\"timestamp\") is true (rpcql-interp/src/mock.rs:104)"]
 fn mock_runtime_timestamp_ordering() {
     let m = compile_mod(
         r#"
@@ -2894,7 +2885,6 @@ modify ptr_filter_delete() {
 }
 
 #[test]
-#[ignore = "BUG: call_closure wraps captured locals in Slot::Val instead of Slot::Cell when escaped, failing on `&x` with InternalTypeError (rpcql-interp/src/eval.rs:611)"]
 fn closure_taking_address_of_captured_var() {
     let m = compile_mod(
         r#"

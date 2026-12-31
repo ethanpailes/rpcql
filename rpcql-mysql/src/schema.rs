@@ -43,9 +43,8 @@ pub(crate) fn map_mysql_type_name(data_type: &str, column_type: &str) -> Type {
         }
         "float" | "double" | "double precision" | "real" => Type::scalar("float8"),
         "decimal" | "numeric" | "dec" | "fixed" => Type::scalar("numeric"),
-        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" => {
-            Type::scalar("text")
-        }
+        "char" | "varchar" | "nchar" | "nvarchar" | "tinytext" | "text" | "mediumtext"
+        | "longtext" | "enum" | "set" => Type::scalar("text"),
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
             Type::scalar("blob")
         }

@@ -1128,7 +1128,7 @@ INSERT INTO orders (order_id, user_id, amount) VALUES
         assert_ne!(hash_v1, hash_v2);
         let wrappers_v2 = emit_sql_wrappers("once_mod", &module_v2).unwrap();
         pgrx::Spi::run(&wrappers_v2).unwrap();
-        let err = crate::exec_inner("once_mod", &hash_v2, "by_ids", serde_json::json!([[1]]))
+        let err = crate::exec_inner("once_mod", &hash_v2, "by_ids", serde_json::json!([[1]]), false)
             .unwrap_err();
         assert!(err.contains("missing column `users.age`"), "got: {err}");
     }
@@ -1350,7 +1350,8 @@ query right_j() {
 
         // GUC budget caps script execution.
         pgrx::Spi::run("SET LOCAL rpcql.max_steps = 5;").unwrap();
-        let err = crate::exec_inner("app", &h2, "spin", serde_json::json!([1000])).unwrap_err();
+        let err =
+            crate::exec_inner("app", &h2, "spin", serde_json::json!([1000]), false).unwrap_err();
         assert!(err.contains("step budget"), "got: {err}");
     }
 

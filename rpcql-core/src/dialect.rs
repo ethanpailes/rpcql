@@ -122,7 +122,7 @@ pub trait Dialect {
 
     /// Returns true if `from` may be explicitly cast to `to` via `cast(expr, to)`.
     fn can_cast(&self, from: &ScalarType, to: &ScalarType) -> bool {
-        from == to || (self.is_scalar(from.as_str()) && self.is_scalar(to.as_str()))
+        self.is_scalar(from.as_str()) && self.is_scalar(to.as_str())
     }
 
     /// Return type of `avg(e)` when `e` has numeric scalar type `ty` (before `Maybe` wrapping).

@@ -5,7 +5,7 @@ use rpcql::config::{
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,7 +38,7 @@ struct Cli {
     #[arg(long = "rpcql-gen", global = true)]
     rpcql_gen: Option<PathBuf>,
 
-    /// Path to an external backend executable speaking the rpcql JSONL protocol (overrides `backend` in `rpcql.toml`).
+    /// Path to an external backend executable speaking the rpcql JSONL protocol (overrides `backend` in `rpcql.toml`, or written to `rpcql.toml` by `init`).
     #[arg(long, global = true)]
     backend: Option<PathBuf>,
 
@@ -103,10 +103,6 @@ struct InitArgs {
     #[arg(long, default_value = "postgres")]
     dialect: String,
 
-    /// Optional path to an external backend executable written to `rpcql.toml`.
-    #[arg(long)]
-    backend: Option<String>,
-
     /// Target programming language for code generation.
     #[arg(long, value_enum, default_value_t = Lang::Rust)]
     lang: Lang,
@@ -130,7 +126,7 @@ struct GenArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        SubcommandKind::Init(args) => run_init(args),
+        SubcommandKind::Init(args) => run_init(args, cli.backend.as_deref()),
         SubcommandKind::Gen(args) => run_gen(
             args,
             cli.config.as_deref(),
@@ -160,11 +156,17 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_init(args: InitArgs) -> Result<(), String> {
+fn run_init(args: InitArgs, backend: Option<&Path>) -> Result<(), String> {
     let config_path = args.dir.join(CONFIG_FILE_NAME);
     if config_path.exists() {
         return Err(format!("`{}` already exists", config_path.display()));
     }
+    let backend_str = backend
+        .map(|p| {
+            p.to_str()
+                .ok_or_else(|| format!("backend path `{}` is not valid UTF-8", p.display()))
+        })
+        .transpose()?;
 
     let rpcql_dir = args.dir.join("rpcql");
     fs::create_dir_all(&rpcql_dir)
@@ -181,7 +183,7 @@ fn run_init(args: InitArgs) -> Result<(), String> {
 
     let template = render_init_template(
         &args.dialect,
-        args.backend.as_deref(),
+        backend_str,
         args.lang,
         &args.schema,
         args.driver.as_deref(),
@@ -260,6 +262,12 @@ fn run_test(
     let project = load_project(explicit_config)?;
     let schema_path = resolve_schema(&project)?;
     let entry_path = resolve_entry_file(&project)?;
+    if is_json_schema(&schema_path) {
+        return Err(format!(
+            "`rpcql test` requires a SQL DDL schema file, not `{}` (set `schema` in `{CONFIG_FILE_NAME}` to a `.sql` file)",
+            display_rel(&project.root, &schema_path)
+        ));
+    }
     let rpcqlc = resolve_tool("rpcqlc", rpcqlc_override);
 
     let mut cmd = Command::new(&rpcqlc);
@@ -437,6 +445,11 @@ fn run_gen(
     let mut expected_code = BTreeSet::new();
     collect_rel_files(&stage_code, &stage_code, &mut expected_code)?;
 
+    check_no_collisions(&project.root, &code_out, &expected_code, is_generated_code_file)?;
+    if let Some(sql_dir) = &sql_out {
+        check_no_collisions(&project.root, sql_dir, &expected_sql, is_generated_sql_file)?;
+    }
+
     let mut report = SyncReport::default();
     sync_dir(
         &project.root,
@@ -508,6 +521,24 @@ struct SyncReport {
     missing: Vec<PathBuf>,
     out_of_date: Vec<PathBuf>,
     stale: Vec<PathBuf>,
+}
+
+fn check_no_collisions(
+    root: &Path,
+    dest_dir: &Path,
+    expected: &BTreeSet<String>,
+    is_generated: fn(&Path) -> bool,
+) -> Result<(), String> {
+    for rel_name in expected {
+        let dest_path = dest_dir.join(rel_name);
+        if dest_path.exists() && !is_generated(&dest_path) {
+            return Err(format!(
+                "refusing to overwrite non-generated file `{}` (missing generated header)",
+                display_rel(root, &dest_path)
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -634,12 +665,33 @@ fn prune_empty_parents(mut cur: Option<&Path>, stop_at: &Path) {
     }
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
 fn detect_go_import_path(dest_dir: &Path) -> Option<String> {
-    let abs = if dest_dir.is_absolute() {
+    let raw_abs = if dest_dir.is_absolute() {
         dest_dir.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(dest_dir)
     };
+    let abs = normalize_path(&raw_abs);
     for ancestor in abs.ancestors() {
         let go_mod = ancestor.join("go.mod");
         if go_mod.is_file() {
@@ -711,12 +763,15 @@ fn resolve_entry_file(project: &LoadedProject) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn push_schema_flag(cmd: &mut Command, schema_path: &Path) {
-    let is_json = schema_path
+fn is_json_schema(schema_path: &Path) -> bool {
+    schema_path
         .extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if is_json {
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+fn push_schema_flag(cmd: &mut Command, schema_path: &Path) {
+    if is_json_schema(schema_path) {
         cmd.arg("--schema-json").arg(schema_path);
     } else {
         cmd.arg("--ddl").arg(schema_path);

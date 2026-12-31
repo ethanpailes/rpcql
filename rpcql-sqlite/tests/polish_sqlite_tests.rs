@@ -354,7 +354,6 @@ ALTER TABLE evolved RENAME TO evolved_v2;
 }
 
 #[test]
-#[ignore = "BUG: load_schema_ddl marks INTEGER PRIMARY KEY as having a default on WITHOUT ROWID tables, where SQLite does not auto-generate it"]
 fn ddl_loader_without_rowid_integer_pk_is_not_auto_default() {
     let ddl = "CREATE TABLE wr (id INTEGER PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;";
     let (conn, cat) = open_with_ddl(ddl);
@@ -678,7 +677,8 @@ fn eval_cast_all_supported_and_unsupported_conversions() {
     assert_eq!(cast(SqliteScalar::Bool(false), "real"), Ok(SqliteScalar::Real(0.0)));
     assert_eq!(cast(SqliteScalar::Bool(true), "text"), Ok(SqliteScalar::Text("1".into())));
     assert_eq!(cast(SqliteScalar::Bool(false), "text"), Ok(SqliteScalar::Text("0".into())));
-    assert!(cast(SqliteScalar::Bool(true), "blob").is_err());
+    assert_eq!(cast(SqliteScalar::Bool(true), "blob"), Ok(SqliteScalar::Blob(b"1".to_vec())));
+    assert_eq!(cast(SqliteScalar::Bool(false), "blob"), Ok(SqliteScalar::Blob(b"0".to_vec())));
 
     // From int.
     assert_eq!(cast(SqliteScalar::Int(0), "bool"), Ok(SqliteScalar::Bool(false)));
@@ -686,14 +686,24 @@ fn eval_cast_all_supported_and_unsupported_conversions() {
     assert_eq!(cast(SqliteScalar::Int(-42), "bool"), Ok(SqliteScalar::Bool(true)));
     assert_eq!(cast(SqliteScalar::Int(5), "real"), Ok(SqliteScalar::Real(5.0)));
     assert_eq!(cast(SqliteScalar::Int(-99), "text"), Ok(SqliteScalar::Text("-99".into())));
-    assert!(cast(SqliteScalar::Int(1), "blob").is_err());
+    assert_eq!(cast(SqliteScalar::Int(1), "blob"), Ok(SqliteScalar::Blob(b"1".to_vec())));
 
     // From real.
     assert_eq!(cast(SqliteScalar::Real(3.9), "int"), Ok(SqliteScalar::Int(3)));
     assert_eq!(cast(SqliteScalar::Real(-3.9), "int"), Ok(SqliteScalar::Int(-3)));
+    assert_eq!(cast(SqliteScalar::Real(i64::MIN as f64), "int"), Ok(SqliteScalar::Int(i64::MIN)));
+    assert!(cast(SqliteScalar::Real(f64::NAN), "int").is_err());
+    assert!(cast(SqliteScalar::Real(f64::INFINITY), "int").is_err());
+    assert!(cast(SqliteScalar::Real(f64::NEG_INFINITY), "int").is_err());
+    assert!(cast(SqliteScalar::Real(-(i64::MIN as f64)), "int").is_err());
+    assert!(cast(SqliteScalar::Real(-1e20), "int").is_err());
     assert_eq!(cast(SqliteScalar::Real(2.5), "text"), Ok(SqliteScalar::Text("2.5".into())));
-    assert!(cast(SqliteScalar::Real(1.0), "bool").is_err());
-    assert!(cast(SqliteScalar::Real(1.0), "blob").is_err());
+    assert_eq!(cast(SqliteScalar::Real(1.0), "text"), Ok(SqliteScalar::Text("1.0".into())));
+    assert_eq!(cast(SqliteScalar::Real(0.0), "text"), Ok(SqliteScalar::Text("0.0".into())));
+    assert_eq!(cast(SqliteScalar::Real(-0.0), "text"), Ok(SqliteScalar::Text("0.0".into())));
+    assert_eq!(cast(SqliteScalar::Real(1.0), "bool"), Ok(SqliteScalar::Bool(true)));
+    assert_eq!(cast(SqliteScalar::Real(0.0), "bool"), Ok(SqliteScalar::Bool(false)));
+    assert_eq!(cast(SqliteScalar::Real(1.0), "blob"), Ok(SqliteScalar::Blob(b"1.0".to_vec())));
 
     // From text.
     assert_eq!(cast(SqliteScalar::Text("  -12 ".into()), "int"), Ok(SqliteScalar::Int(-12)));
@@ -717,6 +727,9 @@ fn eval_cast_all_supported_and_unsupported_conversions() {
         cast(SqliteScalar::Blob(b"utf8".to_vec()), "text"),
         Ok(SqliteScalar::Text("utf8".into()))
     );
+    assert_eq!(cast(SqliteScalar::Blob(b"1".to_vec()), "int"), Ok(SqliteScalar::Int(1)));
+    assert_eq!(cast(SqliteScalar::Blob(b"1.5".to_vec()), "real"), Ok(SqliteScalar::Real(1.5)));
+    assert_eq!(cast(SqliteScalar::Blob(b"1".to_vec()), "bool"), Ok(SqliteScalar::Bool(true)));
     assert!(cast(SqliteScalar::Blob(vec![0xff, 0xfe]), "text").is_err());
     assert!(cast(SqliteScalar::Blob(vec![1]), "int").is_err());
     assert!(cast(SqliteScalar::Blob(vec![1]), "real").is_err());
@@ -807,7 +820,6 @@ fn runtime_from_literal_ops_and_cmp() {
 }
 
 #[test]
-#[ignore = "BUG: SQL lowering of cast(int, bool) emits CAST(e AS INTEGER) without != 0 normalization, so cast(5, bool) == true evaluates to false instead of true"]
 fn sql_cast_int_to_bool_matches_eval_cast() {
     let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);";
     let (conn, cat) = open_with_ddl(ddl);
@@ -831,7 +843,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: SQL lowering of cast(text, bool) emits CAST(e AS INTEGER), so cast(\"true\", bool) evaluates to false instead of true (unlike eval_cast)"]
 fn sql_cast_text_to_bool_matches_eval_cast() {
     let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT NOT NULL);";
     let (conn, cat) = open_with_ddl(ddl);
@@ -1647,7 +1658,6 @@ modify noop_ret(id: int, new_note: Maybe<text>) {
 }
 
 #[test]
-#[ignore = "BUG: insert({}).on_conflict() emits invalid SQLite syntax `INSERT INTO t DEFAULT VALUES ON CONFLICT DO NOTHING` (syntax error near ON)"]
 fn default_values_with_on_conflict_generates_valid_sql() {
     let ddl = "CREATE TABLE auto_tbl (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT DEFAULT 'x');";
     let (conn, cat) = open_with_ddl(ddl);
@@ -2071,7 +2081,6 @@ query q(b: bool, i: int, r: real, t: text, bl: blob, opt: Maybe<int>, xs: List<i
 }
 
 #[test]
-#[ignore = "BUG: decode_base64 accepts invalid padding such as ====, A===, =AAA, AA=A, and mid-string AA==AA=="]
 fn decode_args_json_rejects_invalid_base64_padding() {
     let m = must_compile("query q() -> int { 0 }", &Catalog::new());
     let p = vec![("bl".into(), Type::scalar("blob"))];
@@ -2274,7 +2283,6 @@ suite main_s {
 }
 
 #[test]
-#[ignore = "BUG: run_test_plan evaluates param expressions before applying filter, aborting on failing params in filtered-out tests"]
 fn run_test_plan_filter_skips_failing_param_in_unmatched_test() {
     let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY);";
     let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();

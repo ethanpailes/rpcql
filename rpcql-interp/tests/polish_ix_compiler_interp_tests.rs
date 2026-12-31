@@ -2432,7 +2432,6 @@ query pruned() { orders.union_all(orders).map(\o -> { o.order_id }) }
 const PAGE_HELPER: &str = "fn page<R>(q: rel R, n: int) -> rel R { q.offset(0).limit(n) }\n";
 
 #[test]
-#[ignore = "BUG: relations built inside a generic `fn` keep row type `R`, so a query ending in `page(q, 5)` has no output columns (SQLite returns empty records); expected `{id: int}`"]
 fn generic_helper_relation_has_concrete_row_type() {
     let m = module(&format!(
         "{PAGE_HELPER}query q() {{ page(users.map(\\u -> {{ u.id }}), 5) }}"
@@ -2445,7 +2444,6 @@ fn generic_helper_relation_has_concrete_row_type() {
 }
 
 #[test]
-#[ignore = "BUG: query slots built from a generic helper have an empty `row_type`; expected the slot's columns"]
 fn generic_helper_query_slot_has_columns() {
     let m = module(&format!(
         "{PAGE_HELPER}query q() {{ (page(users.map(\\u -> {{ u.id }}), 5), 1) }}"
@@ -2458,7 +2456,6 @@ fn generic_helper_query_slot_has_columns() {
 }
 
 #[test]
-#[ignore = "BUG: `distinct`/`union` inside a generic `fn` have row type `R`, so backends drop columns not read later (on SQLite `distinct` returns 1 row instead of 2 and `union` fails); expected {amount, user_id}"]
 fn generic_dedup_nodes_keep_every_column() {
     let m = module(
         r#"
@@ -2495,7 +2492,6 @@ query union() {
 }
 
 #[test]
-#[ignore = "BUG: `insert(rel)` from a generic helper has an empty column list (lowers to `INSERT INTO t ()`); expected [id, name]"]
 fn insert_from_generic_helper_lists_columns() {
     let m = module(&format!(
         "{PAGE_HELPER}modify w() {{ archive.insert(page(users.map(\\u -> {{ u.id, u.name }}), 5)) }}"
@@ -2510,7 +2506,6 @@ fn insert_from_generic_helper_lists_columns() {
 }
 
 #[test]
-#[ignore = "BUG: callbacks applied inside a generic callback combinator produce columns typed `()` (Postgres then binds `in` lists as JSONB[]); expected the real column types"]
 fn generic_callback_combinator_keeps_column_types() {
     let m = module(
         r#"
@@ -2543,7 +2538,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: a record-valued `if` in a projection compiles, but the plan cannot be pruned or lowered (`expected record expression in projection`); expected a usable plan or a compile error"]
 fn record_valued_if_projection_is_usable() {
     let src = r#"import schema::*;
 query q() { users.map(\u -> if u.active { { id: u.id } } else { { id: 0 } }).map(\r -> { r.id }) }
@@ -2558,7 +2552,6 @@ query q() { users.map(\u -> if u.active { { id: u.id } } else { { id: 0 } }).map
 }
 
 #[test]
-#[ignore = "BUG: a record update on a callback result in `group_by` is rejected (`retains non-grouping field`) although every field is group-level (SEMANTICS 6.5 allows record updates and callbacks over group-level values); expected it to compile"]
 fn group_by_projection_can_update_a_callback_result() {
     let src = r#"import schema::*;
 query q() {
@@ -2570,7 +2563,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: plans read every column of an `update_from_join`/`filter_join` source, but referenced_schema lists only the used ones, so dropping `orders.note` passes the schema check and breaks the statement"]
 fn modification_join_sources_read_only_footprint_columns() {
     let m = module(
         r#"
@@ -2607,7 +2599,6 @@ fn assert_footprint_covers(src: &str) {
 }
 
 #[test]
-#[ignore = "BUG: a callback assigned through a pointer is missing from the footprint; expected `users.score` in referenced_schema"]
 fn footprint_includes_callback_assigned_through_a_pointer() {
     assert_footprint_covers(
         r#"
@@ -2622,7 +2613,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: loop bodies are analyzed once, so a callback carried over two iterations is missing from the footprint; expected `users.score` in referenced_schema"]
 fn footprint_includes_callback_carried_by_a_loop() {
     assert_footprint_covers(
         r#"
@@ -2638,7 +2628,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: columns read from a relation bound by `for` are missing from the footprint; expected `users.id` in referenced_schema"]
 fn footprint_includes_relations_bound_by_for() {
     assert_footprint_covers(
         r#"
@@ -2652,7 +2641,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: columns read from `maybe_rel ?? rel` are missing from the footprint; expected `users.id` in referenced_schema"]
 fn footprint_includes_coalesced_relations() {
     assert_footprint_covers(
         r#"
@@ -2665,7 +2653,6 @@ query q() {
 }
 
 #[test]
-#[ignore = "BUG: `params` values run without escape information, so `&x` on a local `var` fails (`took address of non-escaped local`); expected the test case to pass"]
 fn suite_params_can_take_the_address_of_a_local() {
     let plan = compile_plan(
         r#"suite s { test t(a: int) { assert_eq(a, 7); } params { "x": { var x = 1; let p = &x; *p = 7; x } } }"#,
@@ -2676,7 +2663,6 @@ fn suite_params_can_take_the_address_of_a_local() {
 }
 
 #[test]
-#[ignore = "BUG: a pointer-typed `test` parameter compiles, then panics (index out of bounds) because its cell belongs to another arena; expected a compile error or a working pointer"]
 fn suite_pointer_params_do_not_panic() {
     let src = r#"suite s { test t(a: *int) { assert_eq(*a, 7); } params { "x": &7 } }"#;
     // Rejecting the parameter type at compile time would also be a valid fix.
@@ -2689,7 +2675,6 @@ fn suite_pointer_params_do_not_panic() {
 const DEEP_VALUE_CHILD: &str = "RPCQL_IX_DEEP_VALUE_CHILD";
 
 #[test]
-#[ignore = "BUG: a recursive enum nested 9000 deep fits the default budgets but overflows the stack and aborts the process; expected a value or a RuntimeError"]
 fn deep_recursive_value_does_not_overflow_the_stack() {
     if std::env::var_os(DEEP_VALUE_CHILD).is_some() {
         let m = module(
@@ -2710,7 +2695,7 @@ fn deep() -> int {
         .args([
             "--exact",
             "deep_recursive_value_does_not_overflow_the_stack",
-            "--ignored",
+            "--include-ignored",
         ])
         .env(DEEP_VALUE_CHILD, "1")
         .output()

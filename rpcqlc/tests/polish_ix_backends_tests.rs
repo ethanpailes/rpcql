@@ -787,7 +787,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-sqlite and rpcql-mysql emit SELECT DISTINCT over pruned columns instead of full row columns (PG counterpart: polish_pg_tests::bug_sql_distinct_preserves_full_row_before_projection_pruning); expected [a, a, b], actual [a, b]"]
 fn bug_sqlite_and_mysql_distinct_before_map_prunes_columns() {
     let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, grp TEXT NOT NULL);";
     let src = r#"
@@ -815,7 +814,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-pg lowers sort().distinct() to SELECT DISTINCT over an ordered subquery, losing first-occurrence order (SEMANTICS.md 6.9); expected [b, c, a], actual [a, b, c]"]
 fn bug_pg_sort_then_distinct_loses_first_occurrence_order() {
     let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, grp TEXT NOT NULL);";
     let src = r#"
@@ -1038,7 +1036,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-pg emits bare SUM(bigint) (PG numeric) without BIGINT cast/param cast; sum+param and sum>param fail parameter serialization, and sum/2 fails decode with expected int, got 2.5"]
 fn bug_pg_sum_bigint_returns_numeric_breaks_int_params_and_div() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, v BIGINT NOT NULL);";
     let src = r#"
@@ -1071,7 +1068,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-pg emits bare AVG(bigint) (PG numeric) without DOUBLE PRECISION cast/param cast; avg(v) + float8_param fails with error serializing parameter 0"]
 fn bug_pg_avg_bigint_returns_numeric_breaks_float8_param() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, v BIGINT NOT NULL);";
     let src = r#"
@@ -1330,7 +1326,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: MySQL/MariaDB evaluates single-table SET a = b, b = a left-to-right; simultaneous column swaps in update and on_conflict yield (20, 20) instead of (20, 10) (violating SEMANTICS.md 3.6 & 7.2; update_from_join passes)"]
 fn bug_mariadb_simultaneous_column_swap_update_and_upsert() {
     let ddl = "CREATE TABLE pair (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL);";
     let src = r#"
@@ -1568,7 +1563,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: MariadbDialect emits 3-arg LAG(x, 1, default) / LEAD(x, 1, default), which MariaDB 11.8 rejects with ERROR 1064"]
 fn bug_mariadb_window_lag_lead_three_arg_default_syntax_error() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL);";
     let src = r#"
@@ -1585,7 +1579,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-mysql drops (col IS NULL) prefix when RANGE has an offset; on sort(:x asc unknowns_last), range(..=@+5), expected [1, 3, 103], actual [101, 103, 100]"]
 fn bug_mariadb_window_range_offset_drops_null_ordering() {
     let ddl = "CREATE TABLE scores (id BIGINT PRIMARY KEY, x BIGINT, v BIGINT NOT NULL);";
     let src = r#"
@@ -1678,7 +1671,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: SqliteDialect inherits default can_cast=true for all 25 scalar pairs while SqliteRuntime::eval_cast rejects 7 (bool->blob, int->blob, real->bool, real->blob, blob->bool, blob->int, blob->real)"]
 fn bug_sqlite_can_cast_allows_pairs_rejected_by_eval_cast() {
     let samples: [(&str, SqliteScalar); 5] = [
         ("bool", SqliteScalar::Bool(true)),
@@ -1703,7 +1695,6 @@ fn bug_sqlite_can_cast_allows_pairs_rejected_by_eval_cast() {
 }
 
 #[test]
-#[ignore = "BUG: PG and MariaDB SQL CAST(float AS BIGINT/SIGNED) round (1.9->2, -1.9->-2), while PgRuntime/MysqlRuntime eval_cast truncate (1, -1) like SQLite"]
 fn bug_pg_and_mariadb_cast_float_to_int_rounds_unlike_eval_cast() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, f DOUBLE PRECISION NOT NULL);";
     let src = r#"
@@ -1721,7 +1712,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-mysql lowers cast(text, bool) to CAST(e AS SIGNED), returning false (0) for \"true\" instead of true (unlike MysqlRuntime::eval_cast; counterpart: polish_mysql_tests::mysql_cast_int_to_bool_normalizes_nonzero_to_boolean)"]
 fn bug_mariadb_cast_text_to_bool_sql_vs_eval_cast() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, s TEXT NOT NULL);";
     let src = r#"
@@ -1744,7 +1734,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: SQLite SQL CAST(1.0 AS TEXT) returns \"1.0\" while SqliteRuntime::eval_cast(Real(1.0), text) returns \"1\""]
 fn bug_sqlite_cast_real_to_text_sql_vs_eval_cast() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, f DOUBLE PRECISION NOT NULL);";
     let src = r#"
@@ -1762,7 +1751,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: PG SQL CAST(bytea AS TEXT) returns hex \"\\\\x6869\" while PgRuntime::eval_cast(Bytea(b\"hi\"), text) returns UTF-8 \"hi\""]
 fn bug_pg_cast_bytea_to_text_sql_vs_eval_cast() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, b BYTEA NOT NULL);";
     let src = r#"
@@ -1799,7 +1787,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: PG SQL accepts CAST('yes'/'TRUE' AS BOOLEAN) as true while PgRuntime::eval_cast rejects them"]
 fn bug_pg_eval_cast_text_to_bool_rejects_pg_synonyms() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, s TEXT NOT NULL);";
     let src = r#"
@@ -1818,7 +1805,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: float modulo 5.5 % 2.0 returns 1.5 in eval_binop and MariaDB, but SQLite returns 1.0 and PG fails with 42883 operator does not exist: double precision % double precision"]
 fn bug_sqlite_and_pg_float_modulo_sql_vs_eval_binop() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, a DOUBLE PRECISION NOT NULL, b DOUBLE PRECISION NOT NULL);";
     let src = r#"
@@ -1836,7 +1822,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcql-sqlite and rpcqlc mysql_test decode SQL NULL from 10 / 0 as Value::Unknown into a non-nullable int field instead of erroring (unlike PG)"]
 fn bug_sqlite_and_mysql_decode_null_into_non_nullable_on_div_zero() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT NOT NULL);";
     let src = r#"
@@ -1855,7 +1840,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: SqliteRuntime and MysqlRuntime eval_cast(float, int) saturate NaN->0 and Inf->i64::MAX instead of erroring (PG counterpart: polish_pg_tests::bug_eval_cast_float8_non_finite_to_int_rejected)"]
 fn bug_sqlite_and_mysql_eval_cast_non_finite_float_to_int_saturates() {
     let int_ty = ScalarType::int();
     assert!(SqliteRuntime.eval_cast(&SqliteScalar::Real(f64::NAN), &int_ty).is_err());
@@ -2125,7 +2109,6 @@ fn parity_live_schema_verification_pg_and_mariadb() {
 }
 
 #[test]
-#[ignore = "BUG: rpcqlc pg_test wraps queries in row_to_json(_q)::text, conflating JSON literal null with SQL NULL (errors on non-null json, decodes Maybe<jsonb> null as unknown)"]
 fn bug_pg_test_runner_conflates_json_null_with_sql_null() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, j JSON NOT NULL, mj JSONB);";
     let src = r#"
@@ -2146,7 +2129,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcqlc pg_test parses row_to_json via serde_json::Value (no arbitrary_precision), dropping trailing scale (NUMERIC 10.00 -> \"10.0\") and rounding wide numerics"]
 fn bug_pg_test_runner_numeric_loses_scale_via_json_f64() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, n NUMERIC(10, 2) NOT NULL);";
     let src = r#"
@@ -2163,7 +2145,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcqlc pg_test fails on non-finite PG float8 values serialized by row_to_json as strings (expected float8, got \"Infinity\")"]
 fn bug_pg_test_runner_rejects_non_finite_float8() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, f DOUBLE PRECISION NOT NULL);";
     let src = r#"
@@ -2180,7 +2161,6 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG: rpcqlc pg_test and mysql_test evaluate params before applying --filter, aborting on failing params in filtered-out tests (SQLite counterpart: polish_sqlite_tests::run_test_plan_filter_skips_failing_param_in_unmatched_test)"]
 fn bug_pg_and_mysql_test_runner_evaluates_params_before_filter() {
     let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY);";
     let src = r#"
@@ -2308,7 +2288,6 @@ query lock_sh(id: int) { jobs.filter(\j -> j.id == id).map(\j -> { id: j.id }).l
 }
 
 #[test]
-#[ignore = "BUG: rpcql-mysql appends FOR UPDATE [NOWAIT|SKIP LOCKED] outside derived tables; live MariaDB 11.8 InnoDB silently ignores outer locking in both directions (no lock acquired, NOWAIT succeeds, SKIP LOCKED returns locked row)"]
 fn bug_mariadb_row_locking_silently_ignored_on_derived_tables() {
     let ddl = "CREATE TABLE jobs (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) ENGINE=InnoDB;";
     let src = r#"
@@ -2568,7 +2547,6 @@ CREATE TABLE `a``;b` (id BIGINT PRIMARY KEY, s TEXT DEFAULT 'x;y');
 }
 
 #[test]
-#[ignore = "BUG: rpcql-sqlite and rpcql-mysql emit bare NaN/inf identifiers for non-finite Literal::Float (PG counterpart: polish_pg_tests::bug_sql_non_finite_float_literal_valid_pg_sql)"]
 fn bug_sqlite_and_mysql_emit_bare_non_finite_float_literals() {
     let rec_x = |ty_name: &str| {
         RecordType::new(BTreeMap::from([("x".to_string(), Type::scalar(ty_name))]))

@@ -2,8 +2,8 @@ use crate::{format_diagnostics, load_catalog_from_paths, mysql_test, pg_test, re
 use clap::Args;
 use mysql::prelude::*;
 use rpcql_core::{
-    CompiledModule, Dialect, ExplainRequest, ParamBinding, ParamShape, ParamValue, RowCardinality,
-    SqlQuery, Type,
+    CompiledModule, Dialect, ExplainRequest, ModPlanKind, ParamBinding, ParamShape, ParamValue,
+    RowCardinality, SqlQuery, Type,
 };
 use rpcql_interp::{Interpreter, Value};
 use rpcql_mysql::{MariadbDialect, MysqlDialect, MysqlRuntime, MysqlScalar};
@@ -426,9 +426,15 @@ where
             }
             .map_err(|e| format!("failed to lower modify `{}`: {e}", modify.name))?;
             let Some(sql_query) = lowered else {
+                let reason = match &eval_out.plan.kind {
+                    ModPlanKind::InsertMany { rows, .. } if rows.is_empty() => {
+                        "no-op (no rows to insert)"
+                    }
+                    _ => "no-op (no columns assigned)",
+                };
                 return Ok(ExplainPlan::NoSql {
                     header: format!("-- modify {} ({dialect_name})", modify.name),
-                    reason: "no-op (no columns assigned)",
+                    reason,
                 });
             };
             let formatted_params =

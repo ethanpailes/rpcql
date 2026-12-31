@@ -39,6 +39,24 @@ impl LanguageBackend for JavaBackend {
         }
     }
 
+    fn validate_driver(&self, dialect: &str, driver: &str) -> Result<(), String> {
+        match (dialect, driver) {
+            ("postgres", "jdbc")
+            | ("sqlite", "rpcql-sqlite")
+            | ("mysql" | "mariadb", "jdbc") => Ok(()),
+            ("postgres", _) => Err(format!(
+                "unsupported Java PostgreSQL driver `{driver}` (expected `jdbc`)"
+            )),
+            ("sqlite", _) => Err(format!(
+                "unsupported Java SQLite driver `{driver}` (expected `rpcql-sqlite`)"
+            )),
+            ("mysql" | "mariadb", _) => Err(format!(
+                "unsupported Java MySQL driver `{driver}` (expected `jdbc`)"
+            )),
+            (other, _) => self.default_driver(other).map(|_| ()),
+        }
+    }
+
     fn generate(&self, ctx: &GenContext<'_>) -> Result<String, String> {
         let pkg_name = ctx
             .package_name_override
@@ -260,14 +278,15 @@ fn java_module_coords(
     } else {
         let parent = &module[..module.len() - 1];
         let last = &module[module.len() - 1];
-        let package = if parent.is_empty() {
+        let escaped: Vec<String> = parent.iter().map(|s| java_ident(s)).collect();
+        let package = if escaped.is_empty() {
             base_pkg.to_string()
         } else {
-            format!("{base_pkg}.{}", parent.join("."))
+            format!("{base_pkg}.{}", escaped.join("."))
         };
         let class_name = format!("{}Client", pascal_case(last));
         let mut file = PathBuf::new();
-        for seg in parent {
+        for seg in &escaped {
             file.push(seg);
         }
         file.push(format!("{class_name}.java"));
@@ -751,7 +770,10 @@ pub(super) fn format_decode_expr(
             let mapped = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.java_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.java_sqlite_scalar(name)?.to_string(),
-                "mysql" | "mariadb" => ctx.config.java_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx
+                    .config
+                    .java_mysql_scalar(&ctx.interface.dialect, name)
+                    .to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             let decoded = match (name.as_str(), mapped.as_str(), boxed) {
@@ -1533,7 +1555,10 @@ pub(super) fn format_java_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.java_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.java_sqlite_scalar(name)?.to_string(),
-                "mysql" | "mariadb" => ctx.config.java_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx
+                    .config
+                    .java_mysql_scalar(&ctx.interface.dialect, name)
+                    .to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             Ok(if boxed { box_primitive(&raw) } else { raw })
@@ -1607,7 +1632,7 @@ pub(super) fn emit_javadoc(out: &mut String, doc: Option<&str>, indent: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let escaped = trimmed.replace("*/", "*&#47;");
+    let escaped = trimmed.replace("*/", "*&#47;").replace("\\u", "&#92;u");
     if !escaped.contains('\n') {
         let _ = writeln!(out, "{indent}/** {escaped} */");
     } else {

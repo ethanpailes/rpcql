@@ -1171,7 +1171,6 @@ fn rpcql_gen_shared_out_and_pg_sql_out_dir_do_not_clobber_each_other() {
 }
 
 #[test]
-#[ignore = "BUG: `[codegen.rust] client_name` in rpcql.toml renames submodule clients too, while `rpcql-gen --client-name` and Python/TypeScript only rename the root client"]
 fn rust_multi_module_client_name_only_renames_root_client() {
     let rpcql = rpcql_bin();
     let dir = TempDir::new("rust_client_name");
@@ -1205,7 +1204,6 @@ fn rust_multi_module_client_name_only_renames_root_client() {
 }
 
 #[test]
-#[ignore = "BUG: `[codegen.go] client_name` in rpcql.toml renames submodule clients too (ignoring generate_multi clearing client_name_override)"]
 fn go_multi_module_client_name_only_renames_root_client() {
     let rpcql = rpcql_bin();
     let dir = TempDir::new("go_client_name");
@@ -1466,7 +1464,6 @@ fn rpcql_test_with_bare_root_entry_does_not_duplicate_suites() {
 }
 
 #[test]
-#[ignore = "BUG: `rpcql gen` detect_go_import_path does not normalize `..` in relative `codegen.out`, emitting invalid Go import path containing `..`"]
 fn go_import_prefix_normalizes_parent_segments_in_relative_out_dir() {
     let rpcql = rpcql_bin();
     let root = TempDir::new("go_dotdot");
@@ -1500,7 +1497,6 @@ fn go_import_prefix_normalizes_parent_segments_in_relative_out_dir() {
 }
 
 #[test]
-#[ignore = "BUG: `rpcql test` passes `--ddl` even when `schema` is a `.json` file, causing a confusing SQL syntax error instead of a clear schema.json unsupported message"]
 fn rpcql_test_with_schema_json_reports_clear_error_instead_of_sql_parse_error() {
     let rpcql = rpcql_bin();
     let dir = TempDir::new("test_schema_json");
