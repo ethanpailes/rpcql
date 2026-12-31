@@ -8,6 +8,15 @@ use std::path::Path;
 pub struct Config {
     pub rust: RustConfig,
     pub go: GoConfig,
+    pub python: PythonConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PythonConfig {
+    pub client_name: Option<String>,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -138,6 +147,45 @@ impl Config {
             "real" => Ok("float64"),
             "text" => Ok("string"),
             "blob" => Ok("[]byte"),
+            other => Err(format!("unsupported SQLite scalar type `{other}`")),
+        }
+    }
+
+    /// Resolves a PostgreSQL `rpcql` scalar type to its configured Python type path.
+    pub fn python_pg_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.python.postgres.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "bool",
+            "int" => "int",
+            "float8" => "float",
+            "text" => "str",
+            "bytea" => "bytes",
+            "uuid" => "str",
+            "numeric" => "str",
+            "timestamp" => "str",
+            "timestamptz" => "str",
+            "date" => "str",
+            "time" => "str",
+            "interval" => "str",
+            "json" | "jsonb" => "typing.Any",
+            "inet" => "str",
+            _ => "str",
+        }
+    }
+
+    /// Resolves a SQLite `rpcql` scalar type to its configured Python type path.
+    pub fn python_sqlite_scalar<'a>(&'a self, name: &'a str) -> Result<&'a str, String> {
+        if let Some(custom) = self.python.sqlite.types.get(name) {
+            return Ok(custom.as_str());
+        }
+        match name {
+            "bool" => Ok("bool"),
+            "int" => Ok("int"),
+            "real" => Ok("float"),
+            "text" => Ok("str"),
+            "blob" => Ok("bytes"),
             other => Err(format!("unsupported SQLite scalar type `{other}`")),
         }
     }

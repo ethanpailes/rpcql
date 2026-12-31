@@ -1,0 +1,8 @@
+dialect = "sqlite"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "python"
+# driver = "rpcql-sqlite" # default for python + sqlite
+# out = "src/rpcql"       # default for python

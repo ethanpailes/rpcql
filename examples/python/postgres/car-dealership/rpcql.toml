@@ -1,0 +1,12 @@
+dialect = "postgres"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[postgres]
+sql_out = "rpcql/sql"
+versioned = true
+
+[codegen]
+lang = "python"
+# driver = "psycopg" # options: psycopg, psycopg-async
+# out = "src/rpcql"  # default for python

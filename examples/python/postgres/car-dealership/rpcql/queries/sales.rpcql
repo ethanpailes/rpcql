@@ -1,0 +1,169 @@
+import schema::sales;
+import schema::salespeople;
+import schema::vehicles;
+import schema::models;
+import schema::makes;
+import schema::customers;
+import schema::locations;
+
+/// Ordering options for the staff sales leaderboard.
+enum LeaderboardSort {
+    /// Highest total revenue first (staff with no sales appear last).
+    RevenueDesc,
+    /// Most deals closed first.
+    DealsDesc,
+    /// Alphabetical by salesperson name.
+    NameAsc,
+}
+
+/// Summarizes closed deals and total revenue per salesperson.
+query salesperson_leaderboard(
+    location_id: Maybe<int>,
+    active_only: bool,
+    sort: LeaderboardSort,
+) {
+    var filtered_salespeople = salespeople;
+    if active_only {
+        filtered_salespeople = filtered_salespeople.filter(\row -> row.active);
+    }
+    if let loc_id = location_id {
+        filtered_salespeople = filtered_salespeople.filter(\row -> row.location_id == loc_id);
+    }
+
+    let with_loc = filtered_salespeople.inner_join(
+        locations,
+        \(person, loc) -> person.location_id == loc.id,
+        \(person, loc) -> {
+            id: person.id,
+            full_name: person.full_name,
+            location_name: loc.name,
+        },
+    );
+
+    let joined = with_loc.left_join(
+        sales,
+        \(person, sale) -> person.id == sale.salesperson_id,
+        \(person, sale) -> {
+            id: person.id,
+            full_name: person.full_name,
+            location_name: person.location_name,
+            sale_price_cents: sale.sale_price_cents,
+        },
+    );
+
+    let summary = joined.group_by(:id, :full_name, :location_name, \row -> {
+        id: row.id,
+        full_name: row.full_name,
+        location_name: row.location_name,
+        deals_closed: count(row.sale_price_cents),
+        total_revenue_cents: sum(row.sale_price_cents),
+    });
+
+    match sort {
+        LeaderboardSort::RevenueDesc => {
+            summary.sort(:total_revenue_cents desc unknowns_last, :full_name asc)
+        }
+        LeaderboardSort::DealsDesc => summary.sort(:deals_closed desc, :full_name asc),
+        LeaderboardSort::NameAsc => summary.sort(:full_name asc),
+    }
+}
+
+/// Returns the most recently completed vehicle sales.
+query recent_sales(limit: int) {
+    sales
+        .inner_join(
+            vehicles,
+            \(sale, veh) -> sale.vehicle_id == veh.id,
+            \(sale, veh) -> {
+                sale_id: sale.id,
+                sale_price_cents: sale.sale_price_cents,
+                sold_at: sale.sold_at,
+                customer_id: sale.customer_id,
+                salesperson_id: sale.salesperson_id,
+                vin: veh.vin,
+                year: veh.year,
+                model_id: veh.model_id,
+            },
+        )
+        .inner_join(
+            models,
+            \(row, model) -> row.model_id == model.id,
+            \(row, model) -> {
+                sale_id: row.sale_id,
+                sale_price_cents: row.sale_price_cents,
+                sold_at: row.sold_at,
+                customer_id: row.customer_id,
+                salesperson_id: row.salesperson_id,
+                vin: row.vin,
+                year: row.year,
+                make_id: model.make_id,
+                model_name: model.name,
+            },
+        )
+        .inner_join(
+            makes,
+            \(row, make) -> row.make_id == make.id,
+            \(row, make) -> {
+                sale_id: row.sale_id,
+                sale_price_cents: row.sale_price_cents,
+                sold_at: row.sold_at,
+                customer_id: row.customer_id,
+                salesperson_id: row.salesperson_id,
+                vin: row.vin,
+                year: row.year,
+                make_name: make.name,
+                model_name: row.model_name,
+            },
+        )
+        .inner_join(
+            customers,
+            \(row, cust) -> row.customer_id == cust.id,
+            \(row, cust) -> {
+                sale_id: row.sale_id,
+                sale_price_cents: row.sale_price_cents,
+                sold_at: row.sold_at,
+                salesperson_id: row.salesperson_id,
+                vin: row.vin,
+                year: row.year,
+                make_name: row.make_name,
+                model_name: row.model_name,
+                customer_name: cust.full_name,
+            },
+        )
+        .inner_join(
+            salespeople,
+            \(row, sp) -> row.salesperson_id == sp.id,
+            \(row, sp) -> {
+                sale_id: row.sale_id,
+                sale_price_cents: row.sale_price_cents,
+                sold_at: row.sold_at,
+                vin: row.vin,
+                year: row.year,
+                make: row.make_name,
+                model: row.model_name,
+                customer_name: row.customer_name,
+                salesperson_name: sp.full_name,
+            },
+        )
+        .sort(:sold_at desc)
+        .limit(limit)
+}
+
+/// Records a completed vehicle sale (`sold_at` uses the table default `NOW()`).
+modify record_sale(
+    id: uuid,
+    vehicle_id: uuid,
+    customer_id: uuid,
+    salesperson_id: int,
+    sale_price_cents: int,
+) {
+    sales
+        .insert({
+            id: id,
+            vehicle_id: vehicle_id,
+            customer_id: customer_id,
+            salesperson_id: salesperson_id,
+            sale_price_cents: sale_price_cents,
+        })
+        .returning(\sale -> { id: sale.id })
+}

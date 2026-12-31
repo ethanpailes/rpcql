@@ -2,6 +2,7 @@ mod backend;
 mod config;
 mod go;
 mod interface;
+mod python;
 mod rust;
 
 use backend::{GenContext, LanguageBackend};
@@ -19,6 +20,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 enum LangArg {
     Rust,
     Go,
+    Python,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -62,7 +64,7 @@ struct Cli {
     #[arg(long, value_enum)]
     dialect: Option<DialectArg>,
 
-    /// Target database driver crate (e.g. `rusqlite` for SQLite; `tokio-postgres`, `postgres`, or `sqlx` for Postgres).
+    /// Target database driver (e.g. `rusqlite`/`rpcql-sqlite`; `tokio-postgres`/`postgres`/`sqlx`; `pgx`/`database-sql`; `psycopg`/`psycopg-async`).
     #[arg(long)]
     driver: Option<String>,
 
@@ -181,6 +183,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let backend: &dyn LanguageBackend = match cli.lang {
         LangArg::Rust => &rust::RustBackend,
         LangArg::Go => &go::GoBackend,
+        LangArg::Python => &python::PythonBackend,
     };
     let driver = match &cli.driver {
         Some(d) => d.as_str(),
