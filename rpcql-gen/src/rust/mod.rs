@@ -19,7 +19,7 @@ impl LanguageBackend for RustBackend {
         match dialect {
             "sqlite" => Ok("rusqlite"),
             "postgres" => Ok("tokio-postgres"),
-            "mysql" => Ok("rpcql-mysql"),
+            "mysql" | "mariadb" => Ok("rpcql-mysql"),
             other => Err(format!(
                 "unsupported dialect `{other}` for Rust backend (expected `sqlite`, `postgres`, or `mysql`)"
             )),
@@ -241,7 +241,7 @@ impl RustBackend {
                     skip_module_json_const,
                 )?,
                 "postgres" => postgres::emit_client(&mut out, &client_name, ctx)?,
-                "mysql" => {
+                "mysql" | "mariadb" => {
                     mysql::emit_client(&mut out, &client_name, ctx, skip_module_json_const)?
                 }
                 other => return Err(format!("unsupported dialect `{other}` for Rust backend")),
@@ -304,7 +304,7 @@ pub(super) fn format_rust_type(
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.rust_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.rust_sqlite_scalar(name)?.to_string()),
-            "mysql" => Ok(ctx.config.rust_mysql_scalar(name).to_string()),
+            "mysql" | "mariadb" => Ok(ctx.config.rust_mysql_scalar(name).to_string()),
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Struct { module, name, args }

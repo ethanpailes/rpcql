@@ -165,16 +165,12 @@ def build_server(conn: Any) -> RpcServer:
 
         conn.begin()
         try:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    "SELECT 1 FROM vehicles WHERE id = %s AND status = 'available' FOR UPDATE",
-                    (request.vehicle_id,),
+            locked = inventory_client.lock_vehicle_status(request.vehicle_id)
+            if locked is None or locked.status != "available":
+                raise RpcError(
+                    StatusCode.FAILED_PRECONDITION,
+                    f"vehicle {request.vehicle_id} is not available",
                 )
-                if cursor.fetchone() is None:
-                    raise RpcError(
-                        StatusCode.FAILED_PRECONDITION,
-                        f"vehicle {request.vehicle_id} is not available",
-                    )
             showroom_client.upsert_customer(
                 str(uuid.uuid4()),
                 request.customer_name,

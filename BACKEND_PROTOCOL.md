@@ -1,7 +1,7 @@
 # Backend Plugin Protocol (JSONL)
 
 `rpcql` resolves database backends through a string-keyed [`BackendRegistry`](rpcql-core/src/backend.rs).
-Built-in dialects (`sqlite`, `postgres`, `mysql`) implement the `Backend` trait directly in-process.
+Built-in dialects (`sqlite`, `postgres`, `mysql`, `mariadb`) implement the `Backend` trait directly in-process.
 External backends implement the exact same trait contract via `SubprocessBackend`, which spawns an
 executable and speaks line-delimited JSON (JSONL) RPC over `stdin` and `stdout` (`stderr` is inherited
 for diagnostics/logging).
@@ -72,7 +72,9 @@ requests (e.g. for the lifetime of an `rpcqlc` invocation or an `rpcql-lsp` work
     "returning": true,
     "full_outer_join": true,
     "targeted_on_conflict": true,
-    "framed_ranking_windows": true
+    "framed_ranking_windows": true,
+    "row_locking": true,
+    "row_lock_share_modifiers": true
   }
 }
 ```
@@ -84,3 +86,5 @@ requests (e.g. for the lifetime of an `rpcqlc` invocation or an `rpcql-lsp` work
   - `full_outer_join` — `.outer_join(...)` (`FULL OUTER JOIN`).
   - `targeted_on_conflict` — explicit conflict columns in `.on_conflict(:col, ...)`.
   - `framed_ranking_windows` — explicit `rows(...)` / `range(...)` frames with ranking or navigation window functions (`row_number`, `rank`, `dense_rank`, `ntile`, `percent_rank`, `cume_dist`, `lag`, `lead`).
+  - `row_locking` — `.lock_for_update(...)` and `.lock_for_share(...)` (`false` on SQLite).
+  - `row_lock_share_modifiers` — `nowait` and `skip_locked` modifiers on `.lock_for_share(...)` (`false` on MariaDB, where bare `.lock_for_share()` lowers to `LOCK IN SHARE MODE`).

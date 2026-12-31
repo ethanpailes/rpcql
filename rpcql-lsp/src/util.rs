@@ -143,6 +143,16 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
     ("first", "first() -> First<R>", "Return at most 1 row (lowered with `LIMIT 1`)."),
     ("one", "one() -> One<R>", "Return exactly 1 row (lowered with `LIMIT 2`; errors if 0 or >1 rows match)."),
     ("offset", "offset(n: int) -> rel R", "Skip the first `n` rows."),
+    (
+        "lock_for_update",
+        "lock_for_update([nowait | skip_locked]) -> T",
+        "Acquire an exclusive row lock (`FOR UPDATE`) on the returned rows. Must be the final operation inside a `query`.",
+    ),
+    (
+        "lock_for_share",
+        "lock_for_share([nowait | skip_locked]) -> T",
+        "Acquire a shared row lock (`FOR SHARE`, or `LOCK IN SHARE MODE` on MariaDB) on the returned rows. Must be the final operation inside a `query`.",
+    ),
     ("distinct", "distinct() -> rel R", "Deduplicate identical rows."),
     ("union", "union(rhs: rel R) -> rel R", "Set union (deduplicated) with `rhs`."),
     ("union_all", "union_all(rhs: rel R) -> rel R", "Multiset union (keeping duplicates) with `rhs`."),

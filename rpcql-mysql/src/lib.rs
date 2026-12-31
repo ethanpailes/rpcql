@@ -8,7 +8,7 @@ pub mod runtime;
 pub mod schema;
 pub mod sql;
 
-pub use dialect::MysqlDialect;
+pub use dialect::{MariadbDialect, MysqlDialect};
 pub use runtime::{
     MysqlError, MysqlParamJson, MysqlPlanner, MysqlRuntime, MysqlScalar, PlannedQuerySlot,
     PlannedQuerySlotJson, PlannedQueryValue, PlannedQueryValueJson, PlannedSql, PlannedSqlJson,

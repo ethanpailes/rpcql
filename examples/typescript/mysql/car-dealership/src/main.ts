@@ -206,11 +206,8 @@ async function handleBookTestDrive(
     throw new RpcError("INVALID_ARGUMENT", "customerName and customerEmail are required");
   }
   return withTransaction(pool, async (client) => {
-    const [lockRows] = await client.query(
-      "SELECT 1 FROM vehicles WHERE id = ? AND status = 'available' FOR UPDATE",
-      [request.vehicleId],
-    );
-    if ((lockRows as readonly unknown[]).length === 0) {
+    const locked = await new InventoryClient(client, planner).lockVehicleStatus(request.vehicleId);
+    if (locked === null || locked.status !== "available") {
       throw new RpcError("FAILED_PRECONDITION", `vehicle ${request.vehicleId} is not available`);
     }
     const showroomClient = new ShowroomClient(client, planner);

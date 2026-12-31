@@ -20,7 +20,7 @@ Top-level `handle*` RPC functions in [main.ts](./src/main.ts) receive the Postgr
 - `ListLocations` — list locations with available vehicle counts
 - `UpdateVehicle` — partial update using `Patch<T>` (`NOT_FOUND` when missing)
 - `ImportMakes` — bulk insert ignoring duplicate names
-- `BookTestDrive` — transactional test-drive booking (with `SELECT ... FOR UPDATE` row lock)
+- `BookTestDrive` — transactional test-drive booking (with `lockVehicleStatus` / `.lock_for_update()`)
 - `CancelTestDrive` — delete test drive by ID (`NOT_FOUND` when missing)
 - `RecordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` if unavailable), `cancelScheduledTestDrives`, `upsertCustomer`, and `recordSale`
 - `GetSalesDashboard` — salesperson leaderboard and recent sales

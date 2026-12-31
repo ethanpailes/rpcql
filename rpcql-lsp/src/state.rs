@@ -7,7 +7,7 @@ use rpcql_core::{
     Backend, Catalog, Dialect, LineIndex, MockDialect, SubprocessBackend,
     load_catalog_from_ddl_files,
 };
-use rpcql_mysql::MysqlDialect;
+use rpcql_mysql::{MariadbDialect, MysqlDialect};
 use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
 use std::collections::{BTreeSet, HashMap};
@@ -22,6 +22,7 @@ pub enum DialectKind {
     Sqlite,
     Postgres,
     Mysql,
+    Mariadb,
     Mock,
     External(Arc<SubprocessBackend>),
 }
@@ -41,9 +42,10 @@ impl DialectKind {
             "sqlite" => Ok(Self::Sqlite),
             "postgres" => Ok(Self::Postgres),
             "mysql" => Ok(Self::Mysql),
+            "mariadb" => Ok(Self::Mariadb),
             "mock" => Ok(Self::Mock),
             other => Err(format!(
-                "unknown dialect `{other}` (built-in dialects: sqlite, postgres, mysql; set `backend = \"<path>\"` in `rpcql.toml` for an external backend)"
+                "unknown dialect `{other}` (built-in dialects: sqlite, postgres, mysql, mariadb; set `backend = \"<path>\"` in `rpcql.toml` for an external backend)"
             )),
         }
     }
@@ -52,11 +54,13 @@ impl DialectKind {
         static SQLITE: SqliteDialect = SqliteDialect;
         static PG: PgDialect = PgDialect;
         static MYSQL: MysqlDialect = MysqlDialect;
+        static MARIADB: MariadbDialect = MariadbDialect;
         static MOCK: MockDialect = MockDialect;
         match self {
             Self::Sqlite => &SQLITE,
             Self::Postgres => &PG,
             Self::Mysql => &MYSQL,
+            Self::Mariadb => &MARIADB,
             Self::Mock => &MOCK,
             Self::External(backend) => backend.dialect(),
         }

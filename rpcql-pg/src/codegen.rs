@@ -134,15 +134,20 @@ pub fn emit_sql_wrappers_with_schema(
                     })
                     .collect();
 
+                let (volatility, exec_fn) = if q.uses_row_locking {
+                    ("VOLATILE", "rpcql._exec_volatile")
+                } else {
+                    ("STABLE", "rpcql._exec")
+                };
                 let _ = writeln!(
                     out,
                     "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
                      RETURNS TABLE ({})\n\
                      LANGUAGE sql\n\
-                     STABLE\n\
+                     {volatility}\n\
                      AS $$\n    \
                          SELECT {}\n    \
-                         FROM rpcql._exec({mod_lit}, {hash_lit}, {q_lit}, {args_array}) AS _row;\n\
+                         FROM {exec_fn}({mod_lit}, {hash_lit}, {q_lit}, {args_array}) AS _row;\n\
                      $$;\n",
                     params_sql.join(", "),
                     ret_cols.join(", "),
@@ -154,14 +159,19 @@ pub fn emit_sql_wrappers_with_schema(
                 );
             }
             _ => {
+                let (volatility, exec_fn) = if q.uses_row_locking {
+                    ("VOLATILE", "rpcql._exec_value_volatile")
+                } else {
+                    ("STABLE", "rpcql._exec_value")
+                };
                 let _ = writeln!(
                     out,
                     "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
                      RETURNS JSONB\n\
                      LANGUAGE sql\n\
-                     STABLE\n\
+                     {volatility}\n\
                      AS $$\n    \
-                         SELECT rpcql._exec_value({mod_lit}, {hash_lit}, {q_lit}, {args_array});\n\
+                         SELECT {exec_fn}({mod_lit}, {hash_lit}, {q_lit}, {args_array});\n\
                      $$;\n",
                     params_sql.join(", "),
                 );

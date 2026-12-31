@@ -7,8 +7,17 @@ use rpcql_core::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
-/// Lowers a callback-free `RelGraph` into parameterized MySQL / MariaDB SQL (`?` placeholders).
+/// Lowers a callback-free `RelGraph` into parameterized MySQL 8+ SQL (`?` placeholders).
 pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, DialectError> {
+    lower_with_flavor(graph, param_shapes, crate::dialect::MysqlFlavor::Mysql)
+}
+
+/// Lowers a callback-free `RelGraph` into parameterized MySQL or MariaDB SQL (`?` placeholders).
+pub(crate) fn lower_with_flavor(
+    graph: &RelGraph,
+    param_shapes: &[ParamShape],
+    flavor: crate::dialect::MysqlFlavor,
+) -> Result<SqlQuery, DialectError> {
     let mut ref_counts: HashMap<RelId, usize> = HashMap::new();
     let mut visited = HashSet::new();
     count_refs(graph, graph.root, &mut ref_counts, &mut visited);
@@ -60,6 +69,49 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
 
     let root_sql = emitter.emit_node_ref(graph.root, None)?;
     sql.push_str(&root_sql);
+    if let Some(lock) = graph.row_lock {
+        match (lock.mode, lock.wait, flavor) {
+            (rpcql_core::RowLockMode::Update, rpcql_core::RowLockWait::Wait, _) => {
+                sql.push_str(" FOR UPDATE");
+            }
+            (rpcql_core::RowLockMode::Update, rpcql_core::RowLockWait::NoWait, _) => {
+                sql.push_str(" FOR UPDATE NOWAIT");
+            }
+            (rpcql_core::RowLockMode::Update, rpcql_core::RowLockWait::SkipLocked, _) => {
+                sql.push_str(" FOR UPDATE SKIP LOCKED");
+            }
+            (
+                rpcql_core::RowLockMode::Share,
+                rpcql_core::RowLockWait::Wait,
+                crate::dialect::MysqlFlavor::Mysql,
+            ) => sql.push_str(" FOR SHARE"),
+            (
+                rpcql_core::RowLockMode::Share,
+                rpcql_core::RowLockWait::NoWait,
+                crate::dialect::MysqlFlavor::Mysql,
+            ) => sql.push_str(" FOR SHARE NOWAIT"),
+            (
+                rpcql_core::RowLockMode::Share,
+                rpcql_core::RowLockWait::SkipLocked,
+                crate::dialect::MysqlFlavor::Mysql,
+            ) => sql.push_str(" FOR SHARE SKIP LOCKED"),
+            (
+                rpcql_core::RowLockMode::Share,
+                rpcql_core::RowLockWait::Wait,
+                crate::dialect::MysqlFlavor::Mariadb,
+            ) => sql.push_str(" LOCK IN SHARE MODE"),
+            (
+                rpcql_core::RowLockMode::Share,
+                rpcql_core::RowLockWait::NoWait | rpcql_core::RowLockWait::SkipLocked,
+                crate::dialect::MysqlFlavor::Mariadb,
+            ) => {
+                return Err(DialectError(
+                    "MariaDB `LOCK IN SHARE MODE` does not support `nowait` / `skip_locked` (use `lock_for_update` or bare `lock_for_share()`)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
 
     Ok(SqlQuery {
         sql,
@@ -84,6 +136,7 @@ pub fn lower_mod(
     let empty_graph = RelGraph {
         nodes: Vec::new(),
         root: RelId(0),
+        row_lock: None,
     };
     let table_sql = quote_ident(&plan.table);
     let mut emitter = Emitter {

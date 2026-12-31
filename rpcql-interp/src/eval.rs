@@ -181,15 +181,24 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
         let packed = pack_args(args);
         let mut state = ExecState::new(self.module, self.runtime, self.budgets);
         let val = state.run_body(&query.param, packed, &query.body, &query.locals)?;
-        let Value::Rel(root) = val else {
-            return Err(RuntimeError::InternalTypeError(format!(
-                "query `{name}` did not evaluate to a relation"
-            )));
+        let (root, row_lock) = match val {
+            Value::Rel(root) => (root, None),
+            Value::Locked {
+                rel,
+                cardinality: RowCardinality::Many,
+                lock,
+            } => (rel, Some(lock)),
+            _ => {
+                return Err(RuntimeError::InternalTypeError(format!(
+                    "query `{name}` did not evaluate to a relation"
+                )));
+            }
         };
         Ok(EvalOutput {
             graph: RelGraph {
                 nodes: state.rel_nodes,
                 root,
+                row_lock,
             },
             params: state.params,
             return_type: query.return_type.clone(),
@@ -1078,6 +1087,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 self.eval_row_cardinality(base, RowCardinality::Optional, 1)
             }
             ExprIrKind::One(base) => self.eval_row_cardinality(base, RowCardinality::One, 2),
+            ExprIrKind::Lock { base, lock } => self.eval_lock(base, *lock),
             ExprIrKind::Insert { base, source } => self.eval_insert(base, source),
             ExprIrKind::Update { base, updater } => self.eval_update(base, updater),
             ExprIrKind::Delete { base } => self.eval_delete(base),
@@ -1601,6 +1611,28 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
 
     // ---- Modification operations ----
 
+    #[inline(never)]
+    fn eval_lock(&mut self, base: &ExprIr, lock: rpcql_core::RowLock) -> EvalResult<R::Scalar> {
+        match self.eval_expr(base)? {
+            Value::Rel(rel) => Ok(Value::Locked {
+                rel,
+                cardinality: RowCardinality::Many,
+                lock,
+            }),
+            Value::Row { rel, cardinality } => Ok(Value::Locked {
+                rel,
+                cardinality,
+                lock,
+            }),
+            Value::Locked { .. } => Err(Flow::Error(RuntimeError::InternalTypeError(
+                "cannot apply row lock more than once".to_string(),
+            ))),
+            _ => Err(Flow::Error(RuntimeError::InternalTypeError(
+                "row lock receiver was not a relation or single-row query".to_string(),
+            ))),
+        }
+    }
+
     fn eval_row_cardinality(
         &mut self,
         base: &ExprIr,
@@ -1658,6 +1690,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 let source = RelGraph {
                     nodes: self.rel_nodes.clone(),
                     root: src_root,
+                    row_lock: None,
                 };
                 ModPlanKind::InsertRel {
                     columns,
@@ -2386,6 +2419,7 @@ fn push_query_slot(
         graph: RelGraph {
             nodes: rel_nodes.to_vec(),
             root,
+            row_lock: None,
         },
         row_type,
         cardinality,
@@ -2532,6 +2566,15 @@ fn extract_template<S>(
             let idx = push_query_slot(rel, cardinality, rel_nodes, max_queries, queries)?;
             Ok(ResultTemplate::Query(idx))
         }
+        Value::Locked {
+            rel,
+            cardinality,
+            lock,
+        } => {
+            let idx = push_query_slot(rel, cardinality, rel_nodes, max_queries, queries)?;
+            queries[idx].graph.row_lock = Some(lock);
+            Ok(ResultTemplate::Query(idx))
+        }
         Value::Ptr(_)
         | Value::Record(_)
         | Value::Mod(_)
@@ -2584,6 +2627,7 @@ pub fn format_value<S: std::fmt::Debug>(val: &Value<S>) -> String {
         },
         Value::Ptr(_) => "<ptr>".to_string(),
         Value::Rel(_) => "<rel>".to_string(),
+        Value::Locked { .. } => "<locked rel>".to_string(),
         Value::Row { .. } => "<row>".to_string(),
         Value::Mod(_) => "<mod>".to_string(),
         Value::Fn(_) => "<fn>".to_string(),

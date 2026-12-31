@@ -231,13 +231,8 @@ private fun handleBookTestDrive(
     val customerPhone = request.customerPhone?.trim()?.ifEmpty { null }
 
     return inTransaction(connection) {
-        val lockSql = "SELECT status FROM vehicles WHERE id = ? FOR UPDATE"
-        val status = connection.prepareStatement(lockSql).use { lockStatement ->
-            lockStatement.setString(1, vehicleId)
-            lockStatement.executeQuery().use { resultSet ->
-                if (resultSet.next()) resultSet.getString(1) else null
-            }
-        } ?: throw RpcException(StatusCode.NOT_FOUND, "vehicle $vehicleId not found")
+        val status = InventoryClient(connection).lockVehicleStatus(vehicleId)?.status
+            ?: throw RpcException(StatusCode.NOT_FOUND, "vehicle $vehicleId not found")
         if (status != "available") {
             throw RpcException(
                 StatusCode.FAILED_PRECONDITION,

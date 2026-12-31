@@ -4,8 +4,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
@@ -17,6 +15,7 @@ import rpcql.InventoryClient.CatalogOverviewFeaturedPickRow;
 import rpcql.InventoryClient.GetVehicleRow;
 import rpcql.InventoryClient.InventoryFilter;
 import rpcql.InventoryClient.InventorySort;
+import rpcql.InventoryClient.LockVehicleStatusRow;
 import rpcql.InventoryClient.NewMake;
 import rpcql.InventoryClient.Patch;
 import rpcql.InventoryClient.PriceRankedInventoryRow;
@@ -198,21 +197,16 @@ public final class Main {
         boolean committed = false;
         try {
             connection.setAutoCommit(false);
-            String lockSql = "SELECT status FROM vehicles WHERE id = ? FOR UPDATE";
-            try (PreparedStatement lockStatement = connection.prepareStatement(lockSql)) {
-                lockStatement.setString(1, request.vehicleId());
-                try (ResultSet resultSet = lockStatement.executeQuery()) {
-                    if (!resultSet.next()) {
-                        throw new Rpc.RpcException(
-                                Rpc.StatusCode.NOT_FOUND,
-                                "vehicle not found: " + request.vehicleId());
-                    }
-                    if (!"available".equals(resultSet.getString(1))) {
-                        throw new Rpc.RpcException(
-                                Rpc.StatusCode.FAILED_PRECONDITION,
-                                "vehicle is not available: " + request.vehicleId());
-                    }
-                }
+            LockVehicleStatusRow locked =
+                    new InventoryClient(connection).lockVehicleStatus(request.vehicleId());
+            if (locked == null) {
+                throw new Rpc.RpcException(
+                        Rpc.StatusCode.NOT_FOUND, "vehicle not found: " + request.vehicleId());
+            }
+            if (!"available".equals(locked.status())) {
+                throw new Rpc.RpcException(
+                        Rpc.StatusCode.FAILED_PRECONDITION,
+                        "vehicle is not available: " + request.vehicleId());
             }
             ShowroomClient showroomClient = new ShowroomClient(connection);
             showroomClient.upsertCustomer(

@@ -1,4 +1,4 @@
-use crate::dialect::MysqlDialect;
+use crate::dialect::{MariadbDialect, MysqlDialect};
 use rpcql_core::{
     BinOp, CompiledModule, Dialect, DialectError, EnumVariantKind, FORMAT_VERSION, HostRuntime,
     Literal, ParamBinding, ParamShape, ParamValue, RowCardinality, SchemaMismatchError, SqlQuery,
@@ -459,7 +459,7 @@ impl MysqlPlanner {
         let SqlQuery {
             sql,
             param_bindings,
-        } = MysqlDialect.lower_to_sql(&eval_out.graph, &shapes)?;
+        } = dialect_for(module).lower_to_sql(&eval_out.graph, &shapes)?;
         let params = flatten_bindings(&eval_out.params, &param_bindings)?;
         Ok(PlannedSql { sql, params })
     }
@@ -498,7 +498,7 @@ impl MysqlPlanner {
             let SqlQuery {
                 sql,
                 param_bindings,
-            } = MysqlDialect.lower_to_sql(&slot.graph, &shapes)?;
+            } = dialect_for(module).lower_to_sql(&slot.graph, &shapes)?;
             let params = flatten_bindings(&eval_out.params, &param_bindings)?;
             queries.push(PlannedQuerySlot {
                 sql: PlannedSql { sql, params },
@@ -539,7 +539,7 @@ impl MysqlPlanner {
         let Some(SqlQuery {
             sql,
             param_bindings,
-        }) = MysqlDialect.lower_mod_to_sql(&eval_out.plan, &shapes)?
+        }) = dialect_for(module).lower_mod_to_sql(&eval_out.plan, &shapes)?
         else {
             return Ok(None);
         };
@@ -565,6 +565,14 @@ impl MysqlPlanner {
     }
 }
 
+fn dialect_for(module: &CompiledModule) -> &'static dyn Dialect {
+    if module.dialect == "mariadb" {
+        &MariadbDialect
+    } else {
+        &MysqlDialect
+    }
+}
+
 pub(crate) fn check_module_header(module: &CompiledModule) -> Result<(), MysqlError> {
     if module.format_version != FORMAT_VERSION {
         return Err(MysqlError::Module(format!(
@@ -572,9 +580,9 @@ pub(crate) fn check_module_header(module: &CompiledModule) -> Result<(), MysqlEr
             module.format_version
         )));
     }
-    if module.dialect != "mysql" {
+    if !matches!(module.dialect.as_str(), "mysql" | "mariadb") {
         return Err(MysqlError::Module(format!(
-            "module targets dialect `{}`, expected `mysql`",
+            "module targets dialect `{}`, expected `mysql` or `mariadb`",
             module.dialect
         )));
     }

@@ -63,6 +63,17 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
 
     let root_sql = emitter.emit_node_ref(graph.root, None)?;
     sql.push_str(&root_sql);
+    if let Some(lock) = graph.row_lock {
+        match lock.mode {
+            rpcql_core::RowLockMode::Update => sql.push_str(" FOR UPDATE"),
+            rpcql_core::RowLockMode::Share => sql.push_str(" FOR SHARE"),
+        }
+        match lock.wait {
+            rpcql_core::RowLockWait::Wait => {}
+            rpcql_core::RowLockWait::NoWait => sql.push_str(" NOWAIT"),
+            rpcql_core::RowLockWait::SkipLocked => sql.push_str(" SKIP LOCKED"),
+        }
+    }
 
     Ok(SqlQuery {
         sql,
@@ -91,6 +102,7 @@ pub fn lower_mod_with_catalog(
     let empty_graph = RelGraph {
         nodes: Vec::new(),
         root: RelId(0),
+        row_lock: None,
     };
     let custom_types = catalog
         .and_then(|c| c.get(&plan.table))

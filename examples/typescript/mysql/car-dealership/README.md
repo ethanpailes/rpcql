@@ -20,7 +20,7 @@ Top-level `handle*` RPC functions in [main.ts](./src/main.ts) receive the MySQL 
 - `ListLocations` — list locations with available vehicle counts
 - `UpdateVehicle` — partial update using `Patch<T>` (`NOT_FOUND` when missing)
 - `ImportMakes` — bulk insert ignoring duplicate keys
-- `BookTestDrive` — transactional test-drive booking (`SELECT ... FOR UPDATE`, `upsertCustomer`, `getCustomerByEmail`, `insertTestDrive`)
+- `BookTestDrive` — transactional test-drive booking (`lockVehicleStatus` / `.lock_for_update()`, `upsertCustomer`, `getCustomerByEmail`, `insertTestDrive`)
 - `CancelTestDrive` — delete test drive by ID (`NOT_FOUND` when missing)
 - `RecordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` if unavailable), `cancelScheduledTestDrives`, `upsertCustomer`, `getCustomerByEmail`, and `recordSale`
 - `GetSalesDashboard` — salesperson leaderboard and recent sales

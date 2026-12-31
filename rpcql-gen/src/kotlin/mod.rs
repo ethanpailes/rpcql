@@ -34,7 +34,7 @@ impl LanguageBackend for KotlinBackend {
         match dialect {
             "postgres" => Ok("jdbc"),
             "sqlite" => Ok("rpcql-sqlite"),
-            "mysql" => Ok("jdbc"),
+            "mysql" | "mariadb" => Ok("jdbc"),
             other => Err(format!(
                 "unsupported dialect `{other}` for Kotlin backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
@@ -214,7 +214,7 @@ fn generate_module(
                 &mut imports,
                 &mut needs_json_writer,
             )?,
-            "mysql" => mysql::emit_client(
+            "mysql" | "mariadb" => mysql::emit_client(
                 &mut body,
                 &mut companion,
                 ctx,
@@ -709,7 +709,7 @@ fn has_byte_array_field<'a>(
             InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.kotlin_pg_scalar(name) == "ByteArray",
                 "sqlite" => ctx.config.kotlin_sqlite_scalar(name)? == "ByteArray",
-                "mysql" => ctx.config.kotlin_mysql_scalar(name) == "ByteArray",
+                "mysql" | "mariadb" => ctx.config.kotlin_mysql_scalar(name) == "ByteArray",
                 _ => false,
             },
             _ => false,
@@ -768,7 +768,7 @@ pub(super) fn format_kt_type(
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.kotlin_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.kotlin_sqlite_scalar(name)?.to_string()),
-            "mysql" => Ok(ctx.config.kotlin_mysql_scalar(name).to_string()),
+            "mysql" | "mariadb" => Ok(ctx.config.kotlin_mysql_scalar(name).to_string()),
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Maybe { inner } => Ok(format!("{}?", format_kt_type(inner, ctx, mod_ctx)?)),

@@ -1,6 +1,6 @@
 use rpcql_core::{Dialect, Type};
 use rpcql_mysql::{
-    MysqlColumnInfo, MysqlDialect, MysqlParamJson, MysqlPlanner, MysqlScalar,
+    MariadbDialect, MysqlColumnInfo, MysqlDialect, MysqlParamJson, MysqlPlanner, MysqlScalar,
     verify_module_mysql_schema,
 };
 use serde_json::json;
@@ -428,4 +428,55 @@ query q() {
     let before_range = &plan.sql[..range_idx];
     let last_order = before_range.rfind("ORDER BY ").unwrap();
     assert!(!before_range[last_order..].contains("IS NULL"), "{}", &before_range[last_order..]);
+}
+
+#[test]
+fn mysql_and_mariadb_row_locking_lowering_and_capabilities() {
+    let ddl = "CREATE TABLE jobs (id BIGINT PRIMARY KEY, status VARCHAR(32) NOT NULL);";
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+query upd() { schema::jobs.map(\j -> { id: j.id }).limit(1).lock_for_update(skip_locked) }
+query shr() { schema::jobs.map(\j -> { id: j.id }).lock_for_share() }
+query first_upd(id: int) -> First<{ status: text }> {
+    schema::jobs.filter(\j -> j.id == id).map(\j -> { status: j.status }).first().lock_for_update()
+}
+"#;
+    let planner = MysqlPlanner::new();
+
+    // MySQL 8+
+    let mysql_mod = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap().module;
+    assert_eq!(mysql_mod.dialect, "mysql");
+    assert!(
+        planner.plan_query_json(&mysql_mod, "upd", &json!([])).unwrap().sql.ends_with("FOR UPDATE SKIP LOCKED")
+    );
+    assert!(
+        planner.plan_query_json(&mysql_mod, "shr", &json!([])).unwrap().sql.ends_with("FOR SHARE")
+    );
+    let mysql_val = planner.plan_query_value_json(&mysql_mod, "first_upd", &json!([1])).unwrap();
+    assert!(mysql_val.queries[0].sql.sql.ends_with("FOR UPDATE"), "{}", mysql_val.queries[0].sql.sql);
+
+    // MySQL 8+ allows `nowait` / `skip_locked` on `lock_for_share`.
+    let share_mod_src =
+        "query s() { schema::jobs.map(\\j -> { id: j.id }).lock_for_share(skip_locked) }\n";
+    let sm_mod = rpcql_compiler::compile(share_mod_src, &catalog, &MysqlDialect).unwrap().module;
+    assert!(
+        planner.plan_query_json(&sm_mod, "s", &json!([])).unwrap().sql.ends_with("FOR SHARE SKIP LOCKED")
+    );
+
+    // MariaDB 10.6+
+    let maria_mod = rpcql_compiler::compile(src, &catalog, &MariadbDialect).unwrap().module;
+    assert_eq!(maria_mod.dialect, "mariadb");
+    assert!(
+        planner.plan_query_json(&maria_mod, "upd", &json!([])).unwrap().sql.ends_with("FOR UPDATE SKIP LOCKED")
+    );
+    assert!(
+        planner.plan_query_json(&maria_mod, "shr", &json!([])).unwrap().sql.ends_with("LOCK IN SHARE MODE")
+    );
+
+    // MariaDB rejects `nowait` / `skip_locked` on `lock_for_share` at compile time.
+    let errs = rpcql_compiler::compile(share_mod_src, &catalog, &MariadbDialect).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("does not support `skip_locked` on `lock_for_share`")),
+        "{errs:?}"
+    );
 }

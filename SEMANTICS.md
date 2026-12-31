@@ -576,6 +576,29 @@ q1.except(q2)
   - `except`: Set difference (each record present in `q1` and not in `q2`, multiplicity `1`).
 - **Order**: Reset to **unordered**.
 
+### 6.11 Row Locking (`lock_for_update`, `lock_for_share`)
+
+```text
+q.lock_for_update()
+q.lock_for_update(nowait)
+q.lock_for_update(skip_locked)
+q.lock_for_share()
+q.lock_for_share(nowait)
+q.lock_for_share(skip_locked)
+```
+
+- **Type**: Preserves the receiver type `T`, where `T` is `rel R`, `First<R>`, or `One<R>`.
+- **Placement & scoping**:
+  - Allowed **only** directly inside a `query` entry point (not inside helper `fn`s, closures, `modify` blocks, or `suite` tests). This ensures row locking is always visible at the entry point.
+  - **Strictly terminal**: must appear after `limit`, `offset`, `first`, and `one` (e.g. `q.first().lock_for_update()`), and no relational or cardinality operator may be chained after it. Double-locking and locking directly on `distinct`, `group_by`, `aggregate`, `window`, or set operations are rejected at compile time.
+- **Modifiers**: `nowait` and `skip_locked` are bare contextual identifiers (not reserved keywords).
+- **Transactions**: `rpcql` preserves its explicit transaction model; callers are responsible for wrapping locking queries in `BEGIN`/`COMMIT` (or host driver transactions).
+- **Dialect support & lowering** (gated by `Capabilities::row_locking` and `Capabilities::row_lock_share_modifiers`):
+  - **PostgreSQL**: emits `FOR UPDATE` / `FOR SHARE` with optional `NOWAIT` / `SKIP LOCKED`. Generated SQL wrappers for queries containing row locking are emitted as `VOLATILE` (executing via mutable SPI) rather than `STABLE`.
+  - **MySQL (`mysql`, 8+)**: emits `FOR UPDATE` / `FOR SHARE` with optional `NOWAIT` / `SKIP LOCKED`.
+  - **MariaDB (`mariadb`, 10.6+)**: emits `FOR UPDATE [NOWAIT | SKIP LOCKED]` and `LOCK IN SHARE MODE` for bare `lock_for_share()`. Passing `nowait` or `skip_locked` to `lock_for_share` is rejected at compile time.
+  - **SQLite**: unsupported (`row_locking = false`); rejected at compile time.
+
 ---
 
 ## 7. Modification-Phase Operations

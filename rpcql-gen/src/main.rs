@@ -333,7 +333,7 @@ fn invoke_rpcqlc(
     let tmp = TempDir::new()?;
     let iface_path = tmp.0.join("interface.json");
     let mod_path = tmp.0.join("module.rpcqlc");
-    let needs_module = matches!(dialect, "sqlite" | "mysql");
+    let needs_module = matches!(dialect, "sqlite" | "mysql" | "mariadb");
 
     let mut cmd = Command::new(&cli.rpcqlc);
     cmd.arg("compile")

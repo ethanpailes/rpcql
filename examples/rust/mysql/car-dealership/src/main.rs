@@ -283,20 +283,18 @@ fn handle_book_test_drive<Session: DbSession>(
 
     session.begin().map_err(internal_err)?;
     let outcome = (|| -> RpcResult<BookTestDriveResponse> {
-        let locked = session
-            .query(
-                "SELECT 1 FROM vehicles WHERE id = ? AND status = 'available' FOR UPDATE",
-                &[Some(MysqlScalar::Text(request.vehicle_id.clone()))],
-            )
+        let mut exec = SessionRef(session);
+        let locked = InventoryClient::new(&mut exec)
+            .map_err(internal_err)?
+            .lock_vehicle_status(request.vehicle_id.clone())
             .map_err(internal_err)?;
-        if locked.is_empty() {
+        if locked.is_none_or(|row| row.status != "available") {
             return Err(Status::failed_precondition(format!(
                 "vehicle {} is not available",
                 request.vehicle_id
             )));
         }
 
-        let mut exec = SessionRef(session);
         let mut showroom_client = ShowroomClient::new(&mut exec).map_err(internal_err)?;
         showroom_client
             .upsert_customer(

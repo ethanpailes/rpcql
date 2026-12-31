@@ -18,6 +18,14 @@ impl Dialect for SqliteDialect {
         self.scalar_types().contains(&name)
     }
 
+    fn capabilities(&self) -> rpcql_core::Capabilities {
+        rpcql_core::Capabilities {
+            row_locking: false,
+            row_lock_share_modifiers: false,
+            ..rpcql_core::Capabilities::default()
+        }
+    }
+
     fn scalar_types(&self) -> Vec<&str> {
         vec!["bool", "int", "real", "text", "blob"]
     }

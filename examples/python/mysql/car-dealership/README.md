@@ -13,7 +13,7 @@ Handlers in [main.py](./main.py) are registered directly on `RpcServer` and call
   - `One<R>` (`require_location` returning `RequireLocationRow`, mapping missing-row errors to `NOT_FOUND`)
   - Composite struct return (`catalog_overview` returning `CatalogOverview` with `makes`, `body_styles`, and `featured_pick`)
 - **Partial updates (`Patch`) & bulk inserts**: `update_vehicle` uses `PatchKeep`/`PatchSet`; `import_makes` bulk-inserts with `on_conflict`.
-- **Transactions**: `BookTestDrive` (with `SELECT ... FOR UPDATE`) and `RecordSale` use explicit `conn.begin()` / `conn.commit()` / `conn.rollback()`, reading back customer IDs with `get_customer_by_email` after `upsert_customer`.
+- **Transactions**: `BookTestDrive` (with `lock_vehicle_status` / `.lock_for_update()`) and `RecordSale` use explicit `conn.begin()` / `conn.commit()` / `conn.rollback()`, reading back customer IDs with `get_customer_by_email` after `upsert_customer`.
 - **Query tests**: `rpcql/dealership_test.rpcql` defines executable `suite` tests runnable with `rpcql test`.
 
 ## RPCs

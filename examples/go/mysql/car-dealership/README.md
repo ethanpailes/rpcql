@@ -30,7 +30,7 @@ Backend car-dealership RPC microservice example backed by MySQL (`database/sql` 
 - `ListLocations` — all locations with available vehicle counts
 - `UpdateVehicle` — partial update using `VehiclePatch` (`NOT_FOUND` when 0 rows updated)
 - `ImportMakes` — bulk insert ignoring duplicate keys
-- `BookTestDrive` — transactional availability check, customer upsert + email lookup, and test-drive insert
+- `BookTestDrive` — transactional `LockVehicleStatus` (`.lock_for_update()`), customer upsert + email lookup, and test-drive insert
 - `CancelTestDrive` — deletes a test drive (`NOT_FOUND` when 0 rows affected)
 - `RecordSale` — transactional mark-sold, test-drive cancellation, customer upsert + email lookup, and sale insert
 - `GetSalesDashboard` — salesperson leaderboard and recent sales

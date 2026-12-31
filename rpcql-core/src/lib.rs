@@ -34,8 +34,8 @@ pub use ir::{
     EnumVariantInitIr,
     EnumVariantPatternIr, ExprIr, ExprIrKind, InsertSourceIr, LValueIr, LocalDef, MatchArmIr,
     ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamValue, PathStep, PatternIr,
-    QueryCallbackIr, QueryParamIr, RelGraph,
-    RelNode, RelNodeKind, RelOpIr, ReturningClause, ScalarIr, ScalarIrKind, ScriptFn, ScriptMod,
+    QueryCallbackIr, QueryParamIr, RelGraph, RelNode, RelNodeKind, RelOpIr, ReturningClause,
+    RowLock, RowLockMode, RowLockWait, ScalarIr, ScalarIrKind, ScriptFn, ScriptMod,
     ScriptQuery, SortKeyIr, StmtIr, WindowFnKind, WindowFrame, WindowFrameBound, WindowFrameMode,
 };
 pub use ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};

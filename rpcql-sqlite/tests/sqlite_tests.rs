@@ -1223,3 +1223,15 @@ query demo(id_str: text, opt: Maybe<text>) {
     let errs = rpcql_compiler::compile(bad, &cat, &SqliteDialect).unwrap_err();
     assert!(errs.iter().any(|d| d.message.contains("not a scalar type")), "{errs:?}");
 }
+
+#[test]
+fn sqlite_rejects_row_locking_at_compile_time() {
+    let ddl = "CREATE TABLE items (id INTEGER PRIMARY KEY);";
+    let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let src = "query q() { schema::items.map(\\i -> { id: i.id }).first().lock_for_update() }\n";
+    let errs = rpcql_compiler::compile(src, &cat, &SqliteDialect).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("does not support row locking")),
+        "{errs:?}"
+    );
+}

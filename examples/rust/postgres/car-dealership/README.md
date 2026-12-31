@@ -13,7 +13,7 @@ Free `async fn` handlers in [src/main.rs](./src/main.rs) are invoked directly th
 - `ListLocations` — dealership locations with available vehicle counts (`showroom::list_locations`)
 - `UpdateVehicle` — partial updates using `Patch<T>`, mapped to `NotFound` when missing (`inventory::update_vehicle`)
 - `ImportMakes` — bulk insert with `on_conflict` ignoring duplicates (`inventory::import_makes`)
-- `BookTestDrive` — transaction with `SELECT ... FOR UPDATE` row lock, customer upsert, and test-drive insert
+- `BookTestDrive` — transaction with `lock_vehicle_status` (`.lock_for_update()`), customer upsert, and test-drive insert
 - `CancelTestDrive` — deletes a test drive, mapped to `NotFound` when 0 rows match (`showroom::delete_test_drive`)
 - `RecordSale` — transaction marking the vehicle sold (`FailedPrecondition` if 0 rows), cancelling scheduled test drives, upserting the customer, and recording the sale
 - `GetSalesDashboard` — salesperson leaderboard and recent sales from `rpcql/sales.rpcql` using inline `schema::` table references

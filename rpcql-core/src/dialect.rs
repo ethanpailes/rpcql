@@ -21,6 +21,10 @@ pub struct Capabilities {
     pub targeted_on_conflict: bool,
     /// Supports explicit `rows(...)` / `range(...)` frames alongside ranking/navigation window functions.
     pub framed_ranking_windows: bool,
+    /// Supports `.lock_for_update(...)` and `.lock_for_share(...)` row-level locking clauses.
+    pub row_locking: bool,
+    /// Supports `nowait` / `skip_locked` contention modifiers on `.lock_for_share(...)`.
+    pub row_lock_share_modifiers: bool,
 }
 
 impl Default for Capabilities {
@@ -30,6 +34,8 @@ impl Default for Capabilities {
             full_outer_join: true,
             targeted_on_conflict: true,
             framed_ranking_windows: true,
+            row_locking: true,
+            row_lock_share_modifiers: true,
         }
     }
 }

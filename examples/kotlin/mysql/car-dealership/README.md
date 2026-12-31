@@ -12,7 +12,7 @@ Minimal backend RPC microservice in Kotlin (1.9+ / 2.x, JVM 22+, JDBC + shared F
   - `One<R>`: `require_location` returns `RequireLocationRow` and fails when missing (mapped to `NOT_FOUND`).
   - Composite struct: `catalog_overview` returns `CatalogOverview` (`makes`, `bodyStyles`, and nullable `featuredPick`).
 - **Partial updates & bulk upsert**: `Patch<T>` (`Keep` / `Set`) in `update_vehicle`, `on_conflict` in `import_makes` and `upsert_customer` (followed by `getCustomerByEmail` since MySQL lacks `RETURNING`).
-- **Transactions**: `BookTestDrive` (with `SELECT ... FOR UPDATE` row lock) and `RecordSale` run atomically on the JDBC connection.
+- **Transactions**: `BookTestDrive` (with `lockVehicleStatus` / `.lock_for_update()`) and `RecordSale` run atomically on the JDBC connection.
 - **Query test suite**: `rpcql/dealership_test.rpcql` defines isolated fixture and parameterized tests runnable via `rpcql test`.
 
 ## RPC Methods
@@ -24,7 +24,7 @@ Minimal backend RPC microservice in Kotlin (1.9+ / 2.x, JVM 22+, JDBC + shared F
 - `GetVehicle` — single vehicle via `getVehicle` (`NOT_FOUND` when `null`)
 - `UpdateVehicle` — partial update via `Patch<T>` (`NOT_FOUND` when 0 rows updated)
 - `ImportMakes` — bulk insert with `on_conflict`
-- `BookTestDrive` — transactional `FOR UPDATE` check, `upsertCustomer`, `getCustomerByEmail`, and `insertTestDrive`
+- `BookTestDrive` — transactional `lockVehicleStatus` check, `upsertCustomer`, `getCustomerByEmail`, and `insertTestDrive`
 - `CancelTestDrive` — delete test drive (`NOT_FOUND` when 0 rows deleted)
 - `RecordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` when 0 rows), `cancelScheduledTestDrives`, `upsertCustomer`, `getCustomerByEmail`, and `recordSale`
 - `GetSalesDashboard` — `salespersonLeaderboard` + `recentSales`

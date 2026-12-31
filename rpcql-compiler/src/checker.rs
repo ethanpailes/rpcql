@@ -9,7 +9,8 @@ use rpcql_core::{
     CompiledModule, Dialect, EnumDef, EnumId, EnumVariantDef, EnumVariantInitIr, EnumVariantKind,
     EnumVariantPatternIr, ExprIr, ExprIrKind, FnId, InsertSourceIr, JoinKind, LValueIr, Literal,
     LocalDef, LocalId, MatchArmIr, ModId, PathStep, PatternIr, QueryCallbackIr, QueryId,
-    QueryParamIr, RelOpIr, RowId, ScalarIr, ScalarIrKind, ScalarType, ScriptFn, ScriptMod,
+    QueryParamIr, RelOpIr, RowId, RowLock, RowLockMode, RowLockWait, ScalarIr, ScalarIrKind,
+    ScalarType, ScriptFn, ScriptMod,
     ScriptQuery, SetOpKind, SortKeyIr, Span, StmtIr, StructDef, StructFieldDef, StructId, Type,
     UnOp, FORMAT_VERSION,
 };
@@ -330,6 +331,9 @@ struct Checker<'a, D: Dialect + ?Sized> {
     modifications: HashMap<String, ModSigInfo>,
     modify_decls: Vec<(ModId, ast::ModifyDecl)>,
     local_mod_rows: HashMap<LocalId, InfType>,
+    in_query: bool,
+    current_query_uses_lock: bool,
+    locked_locals: HashSet<LocalId>,
 
     scopes: Vec<Scope>,
     current_type_params: HashMap<String, u32>,
@@ -394,6 +398,9 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             modifications: HashMap::new(),
             modify_decls: Vec::new(),
             local_mod_rows: HashMap::new(),
+            in_query: false,
+            current_query_uses_lock: false,
+            locked_locals: HashSet::new(),
             scopes: vec![Scope::default()],
             current_type_params: HashMap::new(),
             current_locals: Vec::new(),
@@ -891,7 +898,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             }
             ExprIrKind::Delete { base }
             | ExprIrKind::First(base)
-            | ExprIrKind::One(base) => {
+            | ExprIrKind::One(base)
+            | ExprIrKind::Lock { base, .. } => {
                 self.finalize_expr(base, span);
             }
             ExprIrKind::OnConflict { base, updater, .. } => {
@@ -2807,6 +2815,9 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         self.current_local_types.clear();
         self.local_spans.clear();
         self.local_mod_rows.clear();
+        self.locked_locals.clear();
+        self.in_query = false;
+        self.current_query_uses_lock = false;
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
         self.push_scope(true);
@@ -2850,17 +2861,25 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         self.current_local_types.clear();
         self.local_spans.clear();
         self.local_mod_rows.clear();
+        self.locked_locals.clear();
+        self.in_query = false;
+        self.current_query_uses_lock = false;
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
         self.push_scope(true);
 
         let param_ir = self.bind_fn_params(&qd.params, &sig.param_ty, qd.span);
+        self.in_query = true;
         let (body_ir, body_ty) = self.check_block(&qd.body, Some(&sig.ret_ty));
         if let Err(msg) = self.tctx.coerce(&body_ty, &sig.ret_ty) {
             self.error(qd.body.span, msg);
         }
 
         self.pop_scope();
+        self.in_query = false;
+        let uses_row_locking = self.current_query_uses_lock;
+        self.current_query_uses_lock = false;
+        self.locked_locals.clear();
         self.current_type_params.clear(); self.type_param_spans.clear();
         self.current_ret_ty = None;
 
@@ -2885,6 +2904,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 return_type,
                 body: body_ir,
                 locals,
+                uses_row_locking,
             },
             sig.ret_ty.clone(),
         )
@@ -2899,6 +2919,9 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         self.current_local_types.clear();
         self.local_spans.clear();
         self.local_mod_rows.clear();
+        self.locked_locals.clear();
+        self.in_query = false;
+        self.current_query_uses_lock = false;
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
         self.push_scope(true);
@@ -3096,10 +3119,13 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         "refutable enum variant pattern is not allowed here; use `match`, `if let`, or `let ... else`",
                     );
                 }
-                if let PatternIr::Binding(id) = &pat_ir
-                    && let Some(row_ty) = self.mod_target_row(&val_ir)
-                {
-                    self.local_mod_rows.insert(*id, row_ty);
+                if let PatternIr::Binding(id) = &pat_ir {
+                    if let Some(row_ty) = self.mod_target_row(&val_ir) {
+                        self.local_mod_rows.insert(*id, row_ty);
+                    }
+                    if self.expr_is_locked(&val_ir) {
+                        self.locked_locals.insert(*id);
+                    }
                 }
                 self.insert_bindings(seen);
                 Some(StmtIr::Let {
@@ -3164,6 +3190,11 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         None => {
                             self.local_mod_rows.remove(id);
                         }
+                    }
+                    if self.expr_is_locked(&val_ir) {
+                        self.locked_locals.insert(*id);
+                    } else {
+                        self.locked_locals.remove(id);
                     }
                 }
                 Some(StmtIr::Assign {
@@ -5249,6 +5280,15 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         }
         let (bir, bty) = self.check_expr(base, None);
         let (bir, bty) = self.insert_auto_derefs(bir, bty, base.span);
+        let is_lock_op = matches!(
+            op,
+            ast::RelOpCall::Named { name, .. }
+                if matches!(name.node.as_str(), "lock_for_update" | "lock_for_share")
+        );
+        if !is_lock_op && self.expr_is_locked(&bir) {
+            self.error(span, "row locking must be the final operation on a query");
+            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        }
         match op {
             ast::RelOpCall::GroupBy { keys, proj, .. } => {
                 let Some(row_fields) = self.expect_rel_record(&bty, base.span, "group_by") else {
@@ -6027,6 +6067,136 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         span,
                     )
                 }
+                op_name @ ("lock_for_update" | "lock_for_share") => {
+                    let mode = if op_name == "lock_for_update" {
+                        RowLockMode::Update
+                    } else {
+                        RowLockMode::Share
+                    };
+                    if !self.in_query || !self.fn_captures.is_empty() {
+                        self.error(
+                            span,
+                            format!(
+                                "`.{op_name}(...)` can only be used directly inside a `query` (not in helper `fn`s, closures, `modify`, or tests)"
+                            ),
+                        );
+                    }
+                    let caps = self.dialect.capabilities();
+                    if !caps.row_locking {
+                        self.error(
+                            span,
+                            format!(
+                                "dialect `{}` does not support row locking (`.{op_name}`)",
+                                self.dialect.name()
+                            ),
+                        );
+                    }
+                    let wait = match args.as_slice() {
+                        [] => RowLockWait::Wait,
+                        [arg] => match &arg.kind {
+                            ast::ExprKind::Path(p) if p.is_single() => {
+                                match p.first().node.as_str() {
+                                    "nowait" => RowLockWait::NoWait,
+                                    "skip_locked" => RowLockWait::SkipLocked,
+                                    other => {
+                                        self.error(
+                                            arg.span,
+                                            format!(
+                                                "unknown `{op_name}` modifier `{other}` (expected `nowait` or `skip_locked`)"
+                                            ),
+                                        );
+                                        RowLockWait::Wait
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.error(
+                                    arg.span,
+                                    format!(
+                                        "`{op_name}` modifier must be `nowait` or `skip_locked`"
+                                    ),
+                                );
+                                RowLockWait::Wait
+                            }
+                        },
+                        _ => {
+                            self.error(
+                                span,
+                                format!(
+                                    "`{op_name}` expects at most 1 argument (`nowait` or `skip_locked`), found {}",
+                                    args.len()
+                                ),
+                            );
+                            RowLockWait::Wait
+                        }
+                    };
+                    if mode == RowLockMode::Share
+                        && wait != RowLockWait::Wait
+                        && caps.row_locking
+                        && !caps.row_lock_share_modifiers
+                    {
+                        let mod_name = match wait {
+                            RowLockWait::NoWait => "nowait",
+                            RowLockWait::SkipLocked => "skip_locked",
+                            RowLockWait::Wait => unreachable!(),
+                        };
+                        self.error(
+                            span,
+                            format!(
+                                "dialect `{}` does not support `{mod_name}` on `lock_for_share`",
+                                self.dialect.name()
+                            ),
+                        );
+                    }
+                    let resolved_b = self.tctx.resolve(&bty);
+                    match &resolved_b {
+                        InfType::Rel(_) | InfType::First(_) | InfType::One(_) => {}
+                        InfType::Error => {
+                            return self.make_expr(
+                                ExprIrKind::Literal(Literal::Unit),
+                                InfType::Error,
+                                span,
+                            );
+                        }
+                        other => {
+                            self.error(
+                                base.span,
+                                format!(
+                                    "`.{op_name}(...)` requires a `rel R`, `First<R>`, or `One<R>` receiver, found `{}`",
+                                    self.tctx.fmt(other)
+                                ),
+                            );
+                            return self.make_expr(
+                                ExprIrKind::Literal(Literal::Unit),
+                                InfType::Error,
+                                span,
+                            );
+                        }
+                    }
+                    if self.expr_is_locked(&bir) {
+                        self.error(span, "cannot apply row locking more than once on a query");
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    if let Some(bad_op) = self.unallowed_lock_op(&bir) {
+                        self.error(
+                            span,
+                            format!("cannot apply `.{op_name}(...)` to a query using `{bad_op}`"),
+                        );
+                    }
+                    self.current_query_uses_lock = true;
+                    self.make_expr(
+                        ExprIrKind::Lock {
+                            base: Box::new(bir),
+                            lock: RowLock { mode, wait },
+                        },
+                        bty,
+                        span,
+                    )
+                }
                 "returning" => {
                     if !self.dialect.capabilities().returning {
                         self.error(
@@ -6114,6 +6284,48 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 (self.tctx.deep_resolve(&a) == self.tctx.deep_resolve(&b)).then_some(a)
             }
             ExprIrKind::Local(id) => self.local_mod_rows.get(id).cloned(),
+            _ => None,
+        }
+    }
+
+    fn expr_is_locked(&self, expr: &ExprIr) -> bool {
+        match &expr.kind {
+            ExprIrKind::Lock { .. } => true,
+            ExprIrKind::Local(id) => self.locked_locals.contains(id),
+            ExprIrKind::Block(b) => b.tail.as_deref().is_some_and(|t| self.expr_is_locked(t)),
+            ExprIrKind::If {
+                then_block,
+                else_expr,
+                ..
+            } => {
+                then_block
+                    .tail
+                    .as_deref()
+                    .is_some_and(|t| self.expr_is_locked(t))
+                    || else_expr
+                        .as_deref()
+                        .is_some_and(|e| self.expr_is_locked(e))
+            }
+            ExprIrKind::Match { arms, .. } => arms.iter().any(|arm| self.expr_is_locked(&arm.body)),
+            _ => false,
+        }
+    }
+
+    fn unallowed_lock_op(&self, expr: &ExprIr) -> Option<&'static str> {
+        match &expr.kind {
+            ExprIrKind::First(base) | ExprIrKind::One(base) => self.unallowed_lock_op(base),
+            ExprIrKind::RelOp { base, op } => match op {
+                RelOpIr::Distinct => Some("distinct"),
+                RelOpIr::GroupBy { .. } => Some("group_by"),
+                RelOpIr::Aggregate { .. } => Some("aggregate"),
+                RelOpIr::Window { .. } => Some("window"),
+                RelOpIr::SetOp { .. } => Some("set operations"),
+                RelOpIr::Sort { .. } | RelOpIr::Limit { .. } | RelOpIr::Offset { .. } => {
+                    self.unallowed_lock_op(base)
+                }
+                _ => None,
+            },
+            ExprIrKind::Block(b) => b.tail.as_deref().and_then(|t| self.unallowed_lock_op(t)),
             _ => None,
         }
     }

@@ -766,3 +766,89 @@ query find_item() {
     let lowered = lower_query(&cat, src, "find_item", vec![]);
     assert!(lowered.sql.contains("CAST(") && lowered.sql.contains("AS NUMERIC)"), "{}", lowered.sql);
 }
+
+#[test]
+fn row_locking_lowers_clauses_emits_volatile_wrappers_and_enforces_placement() {
+    let ddl = "CREATE TABLE jobs (id BIGINT PRIMARY KEY, status TEXT NOT NULL);";
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+import schema::jobs;
+
+query read_only() {
+    jobs.map(\j -> { id: j.id })
+}
+
+query claim_batch() {
+    jobs.filter(\j -> j.status == "queued").map(\j -> { id: j.id }).sort(:id asc).limit(5).lock_for_update(skip_locked)
+}
+
+query lock_one(id: int) -> First<{ status: text }> {
+    jobs.filter(\j -> j.id == id).map(\j -> { status: j.status }).first().lock_for_update(nowait)
+}
+
+query share_read() {
+    jobs.map(\j -> { id: j.id }).lock_for_share()
+}
+"#;
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+    let wrappers = emit_sql_wrappers("app", &compiled.module).unwrap();
+
+    // Non-locking query stays STABLE + _exec.
+    let ro_start = wrappers.find("rpcql.\"read_only\"").unwrap();
+    let ro_end = wrappers.find("rpcql.\"claim_batch\"").unwrap();
+    assert!(wrappers[ro_start..ro_end].contains("STABLE"), "{}", &wrappers[ro_start..ro_end]);
+    assert!(wrappers[ro_start..ro_end].contains("rpcql._exec("), "{}", &wrappers[ro_start..ro_end]);
+
+    // Locking queries emit VOLATILE + _exec_volatile / _exec_value_volatile.
+    let cb_end = wrappers.find("rpcql.\"lock_one\"").unwrap();
+    assert!(wrappers[ro_end..cb_end].contains("VOLATILE"), "{}", &wrappers[ro_end..cb_end]);
+    assert!(wrappers[ro_end..cb_end].contains("rpcql._exec_volatile("), "{}", &wrappers[ro_end..cb_end]);
+
+    let lo_end = wrappers.find("rpcql.\"share_read\"").unwrap();
+    assert!(wrappers[cb_end..lo_end].contains("VOLATILE"), "{}", &wrappers[cb_end..lo_end]);
+    assert!(
+        wrappers[cb_end..lo_end].contains("rpcql._exec_value_volatile("),
+        "{}",
+        &wrappers[cb_end..lo_end]
+    );
+
+    // SQL clauses match.
+    let cb_sql = lower_query(&cat, src, "claim_batch", vec![]).sql;
+    assert!(cb_sql.ends_with("FOR UPDATE SKIP LOCKED"), "{cb_sql}");
+    let sr_sql = lower_query(&cat, src, "share_read", vec![]).sql;
+    assert!(sr_sql.ends_with("FOR SHARE"), "{sr_sql}");
+
+    // Reject inside helper fn, chaining after lock, double-locking, and aggregate/distinct.
+    for (bad, needle) in [
+        (
+            "fn h() -> rel { id: int, status: text } { schema::jobs.lock_for_update() }",
+            "directly inside a `query`",
+        ),
+        (
+            "query q() { schema::jobs.lock_for_update().filter(\\j -> j.id == 1) }",
+            "final operation",
+        ),
+        (
+            "query q() { let x = schema::jobs.lock_for_update(); x.first() }",
+            "final operation",
+        ),
+        (
+            "query q() { schema::jobs.lock_for_update().lock_for_share() }",
+            "more than once",
+        ),
+        (
+            "query q() { schema::jobs.distinct().limit(1).lock_for_update() }",
+            "distinct",
+        ),
+        (
+            "query q() { schema::jobs.group_by(:status, \\g -> { s: g.status, c: count() }).lock_for_update() }",
+            "group_by",
+        ),
+    ] {
+        let errs = compile(bad, &cat, &PgDialect).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains(needle)),
+            "expected `{needle}` for `{bad}`, got: {errs:?}"
+        );
+    }
+}

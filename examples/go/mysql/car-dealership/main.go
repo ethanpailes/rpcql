@@ -191,7 +191,7 @@ func handleBookTestDrive(rpcCtx Context, db *sql.DB, req BookTestDriveRequest) (
 	}
 	defer tx.Rollback()
 
-	vehicle, err := inventory.NewClient(tx).GetVehicle(rpcCtx, req.VehicleID)
+	vehicle, err := inventory.NewClient(tx).LockVehicleStatus(rpcCtx, req.VehicleID)
 	if err != nil {
 		return BookTestDriveResponse{}, err
 	}

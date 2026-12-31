@@ -25,7 +25,7 @@ impl LanguageBackend for GoBackend {
         match dialect {
             "postgres" => Ok("pgx"),
             "sqlite" => Ok("rpcql-sqlite"),
-            "mysql" => Ok("database-sql"),
+            "mysql" | "mariadb" => Ok("database-sql"),
             other => Err(format!(
                 "unsupported dialect `{other}` for Go backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
@@ -40,7 +40,8 @@ impl LanguageBackend for GoBackend {
         let partition = partition_modules(ctx.interface);
         let mut files = BTreeMap::new();
 
-        let uses_module_json = matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql");
+        let uses_module_json =
+            matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql" | "mariadb");
         let use_shared_module = uses_module_json
             && ctx.module_json.is_some()
             && ctx.go_import_prefix.is_some()
@@ -211,7 +212,7 @@ fn generate_file(ctx: &GenContext<'_>, emit_client: bool) -> Result<String, Stri
             "sqlite" => {
                 sqlite::emit_client(&mut body, &client_name, ctx, &mut imports, &mut helpers)?
             }
-            "mysql" => {
+            "mysql" | "mariadb" => {
                 mysql::emit_client(&mut body, &client_name, ctx, &mut imports, &mut helpers)?
             }
             other => return Err(format!("unsupported dialect `{other}` for Go backend")),
@@ -467,7 +468,7 @@ pub(super) fn format_go_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.go_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.go_sqlite_scalar(name)?.to_string(),
-                "mysql" => ctx.config.go_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx.config.go_mysql_scalar(name).to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             split_import_type(&raw, imports)
@@ -847,7 +848,7 @@ fn is_custom_scalar(name: &str, ctx: &GenContext<'_>) -> Option<&'static str> {
                 None
             }
         }
-        "mysql" => {
+        "mysql" | "mariadb" => {
             if name == "bool" && ctx.config.go_mysql_scalar(name) == "bool" {
                 Some("bool")
             } else {

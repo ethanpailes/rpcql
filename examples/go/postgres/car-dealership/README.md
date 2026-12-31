@@ -28,7 +28,7 @@ Backend car-dealership RPC microservice example backed by PostgreSQL (`github.co
 - `ListLocations` — all locations with available vehicle counts
 - `UpdateVehicle` — partial update using `VehiclePatch` (`NOT_FOUND` when missing)
 - `ImportMakes` — bulk insert ignoring duplicate make names
-- `BookTestDrive` — transactional availability check, customer upsert, and test-drive insert
+- `BookTestDrive` — transactional `LockVehicleStatus` (`.lock_for_update()`), customer upsert, and test-drive insert
 - `CancelTestDrive` — deletes a test drive (`NOT_FOUND` when 0 rows affected)
 - `RecordSale` — transactional mark-sold, test-drive cancellation, customer upsert, and sale insert
 - `GetSalesDashboard` — salesperson leaderboard and recent sales

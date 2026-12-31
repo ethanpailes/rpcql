@@ -14,7 +14,7 @@ In [Main.java](./src/main/java/Main.java), RPC handlers are named `static` metho
 - `GetVehicle` — single vehicle via `getVehicle` (`First<R>`), throwing `NOT_FOUND` when empty
 - `UpdateVehicle` — partial update using `Patch<T>`, throwing `NOT_FOUND` when missing
 - `ImportMakes` — bulk insert with `on_conflict` duplicate handling
-- `BookTestDrive` — transactional `SELECT ... FOR UPDATE` lock, `upsertCustomer`, and `insertTestDrive`
+- `BookTestDrive` — transactional `lockVehicleStatus` (`.lock_for_update()`), `upsertCustomer`, and `insertTestDrive`
 - `CancelTestDrive` — delete test drive, throwing `NOT_FOUND` when 0 rows are affected
 - `RecordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` if unavailable), `cancelScheduledTestDrives`, `upsertCustomer`, and `recordSale`
 - `GetSalesDashboard` — salesperson leaderboard and recent sales from the inline `schema::` `sales` module

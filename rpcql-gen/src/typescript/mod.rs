@@ -25,7 +25,7 @@ impl LanguageBackend for TypeScriptBackend {
         match dialect {
             "postgres" => Ok("pg"),
             "sqlite" => Ok("rpcql-sqlite"),
-            "mysql" => Ok("mysql2"),
+            "mysql" | "mariadb" => Ok("mysql2"),
             other => Err(format!(
                 "unsupported dialect `{other}` for TypeScript backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
@@ -40,7 +40,8 @@ impl LanguageBackend for TypeScriptBackend {
         let part = partition_modules(ctx.interface);
         let mut files: BTreeMap<PathBuf, String> = BTreeMap::new();
 
-        let has_shared_module = if matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql")
+        let has_shared_module =
+            if matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql" | "mariadb")
             && let Some(json) = ctx.module_json
         {
             let lit = ts_string_literal(json);
@@ -176,7 +177,7 @@ fn generate_module(
                 &mut needs_json_helper,
                 &mut decoder,
             )?,
-            "mysql" => mysql::emit_client(
+            "mysql" | "mariadb" => mysql::emit_client(
                 &mut body,
                 &client_name,
                 ctx,
@@ -480,7 +481,7 @@ pub(super) fn format_ts_type(ty: &InterfaceType, ctx: &GenContext<'_>) -> Result
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.ts_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.ts_sqlite_scalar(name)?.to_string()),
-            "mysql" => Ok(ctx.config.ts_mysql_scalar(name).to_string()),
+            "mysql" | "mariadb" => Ok(ctx.config.ts_mysql_scalar(name).to_string()),
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Maybe { inner } => Ok(format!("{} | null", format_ts_type(inner, ctx)?)),
@@ -567,7 +568,7 @@ impl ValueDecoder {
                 let mapped = match ctx.interface.dialect.as_str() {
                     "postgres" => ctx.config.ts_pg_scalar(name),
                     "sqlite" => ctx.config.ts_sqlite_scalar(name)?,
-                    "mysql" => ctx.config.ts_mysql_scalar(name),
+                    "mysql" | "mariadb" => ctx.config.ts_mysql_scalar(name),
                     other => return Err(format!("unsupported dialect `{other}`")),
                 };
                 match (ctx.interface.dialect.as_str(), name.as_str(), mapped) {
@@ -575,7 +576,7 @@ impl ValueDecoder {
                         self.needs_base64 = true;
                         Ok(format!("_rpcqlDecodeBase64({expr} as string)"))
                     }
-                    ("mysql", "blob", "Uint8Array") => {
+                    ("mysql" | "mariadb", "blob", "Uint8Array") => {
                         self.needs_base64 = true;
                         self.needs_mysql_blob = true;
                         Ok(format!("_rpcqlDecodeBlob({expr})"))

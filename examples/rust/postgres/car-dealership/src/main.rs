@@ -188,14 +188,11 @@ async fn handle_book_test_drive(
 
     let tx = client.transaction().await.map_err(internal_err)?;
 
-    let available = tx
-        .query_opt(
-            "SELECT 1 FROM vehicles WHERE id = $1 AND status = 'available' FOR UPDATE",
-            &[&request.vehicle_id],
-        )
+    let locked = InventoryClient::new(&tx)
+        .lock_vehicle_status(request.vehicle_id)
         .await
         .map_err(internal_err)?;
-    if available.is_none() {
+    if locked.is_none_or(|row| row.status != "available") {
         return Err(Status::failed_precondition(format!(
             "vehicle {} is not available",
             request.vehicle_id

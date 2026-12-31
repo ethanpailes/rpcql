@@ -8,6 +8,12 @@ use std::fmt::Write;
 
 /// Lowers a callback-free `RelGraph` into parameterized SQLite SQL (`?1, ?2, ...`).
 pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, DialectError> {
+    if graph.row_lock.is_some() {
+        return Err(DialectError(
+            "SQLite does not support row-level locking (`lock_for_update` / `lock_for_share`); use `BEGIN IMMEDIATE` transactions instead"
+                .to_string(),
+        ));
+    }
     let mut ref_counts: HashMap<RelId, usize> = HashMap::new();
     let mut visited = HashSet::new();
     count_refs(graph, graph.root, &mut ref_counts, &mut visited);
@@ -75,6 +81,7 @@ pub fn lower_mod(
     let empty_graph = RelGraph {
         nodes: Vec::new(),
         root: RelId(0),
+        row_lock: None,
     };
     let table_sql = quote_ident(&plan.table);
     let mut emitter = Emitter {

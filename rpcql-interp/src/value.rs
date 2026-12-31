@@ -1,6 +1,6 @@
 use rpcql_core::{
     BuiltinFn, EnumId, ExprIr, FnId, LocalId, ModPlan, PatternIr, QueryParamIr, RelId,
-    RowCardinality, ScalarIr, StructId,
+    RowCardinality, RowLock, ScalarIr, StructId,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -42,6 +42,12 @@ pub enum Value<S> {
     Row {
         rel: RelId,
         cardinality: RowCardinality,
+    },
+    /// Terminal locked query (`r.lock_for_update(...)` / `r.first().lock_for_update(...)`).
+    Locked {
+        rel: RelId,
+        cardinality: RowCardinality,
+        lock: RowLock,
     },
     Mod(ModPlan),
     Fn(FnId),

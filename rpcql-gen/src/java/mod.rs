@@ -32,7 +32,7 @@ impl LanguageBackend for JavaBackend {
         match dialect {
             "postgres" => Ok("jdbc"),
             "sqlite" => Ok("rpcql-sqlite"),
-            "mysql" => Ok("jdbc"),
+            "mysql" | "mariadb" => Ok("jdbc"),
             other => Err(format!(
                 "unsupported dialect `{other}` for Java backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
@@ -88,7 +88,7 @@ impl LanguageBackend for JavaBackend {
         let any_entries = part.modules.values().any(has_entries);
         let shared_expr = if let Some(json) = ctx.module_json
             && any_entries
-            && matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql")
+            && matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql" | "mariadb")
         {
             files.insert(
                 PathBuf::from("RpcqlModule.java"),
@@ -204,7 +204,7 @@ fn generate_unit(
                 &mut imports,
                 &mut needs_json_writer,
             )?,
-            "mysql" => mysql::emit_client(
+            "mysql" | "mariadb" => mysql::emit_client(
                 &mut body,
                 &client_name,
                 ctx,
@@ -751,7 +751,7 @@ pub(super) fn format_decode_expr(
             let mapped = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.java_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.java_sqlite_scalar(name)?.to_string(),
-                "mysql" => ctx.config.java_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx.config.java_mysql_scalar(name).to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             let decoded = match (name.as_str(), mapped.as_str(), boxed) {
@@ -1533,7 +1533,7 @@ pub(super) fn format_java_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.java_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.java_sqlite_scalar(name)?.to_string(),
-                "mysql" => ctx.config.java_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx.config.java_mysql_scalar(name).to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             Ok(if boxed { box_primitive(&raw) } else { raw })

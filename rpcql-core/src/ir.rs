@@ -73,6 +73,10 @@ pub struct ScriptQuery {
     pub return_type: Type,
     pub body: BlockIr,
     pub locals: Vec<LocalDef>,
+    /// True if the query body contains any `.lock_for_update` or `.lock_for_share` call.
+    /// Used by PostgreSQL wrapper codegen to emit `VOLATILE` instead of `STABLE`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_row_locking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,6 +250,11 @@ pub enum ExprIrKind {
     First(Box<ExprIr>),
     /// Converts `rel R` into a staged `One<R>` (exactly 1 row, lowered with `LIMIT 2`).
     One(Box<ExprIr>),
+    /// Applies a terminal row-locking clause (`FOR UPDATE` / `FOR SHARE`) to `rel`, `First`, or `One`.
+    Lock {
+        base: Box<ExprIr>,
+        lock: RowLock,
+    },
     Insert {
         base: Box<ExprIr>,
         source: InsertSourceIr,
@@ -603,10 +612,33 @@ pub enum ScalarIrKind {
 }
 
 /// Final callback-free relational algebra DAG produced by `rpcql-interp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RowLockMode {
+    Update,
+    Share,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RowLockWait {
+    #[default]
+    Wait,
+    NoWait,
+    SkipLocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RowLock {
+    pub mode: RowLockMode,
+    #[serde(default)]
+    pub wait: RowLockWait,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelGraph {
     pub nodes: Vec<RelNode>,
     pub root: RelId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_lock: Option<RowLock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

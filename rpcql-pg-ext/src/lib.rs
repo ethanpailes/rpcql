@@ -147,7 +147,7 @@ mod rpcql {
         query_name: &str,
         args: pgrx::JsonB,
     ) -> pgrx::iter::SetOfIterator<'static, pgrx::JsonB> {
-        let rows = match crate::exec_inner(module_name, content_hash, query_name, args.0) {
+        let rows = match crate::exec_inner(module_name, content_hash, query_name, args.0, false) {
             Ok(rows) => rows,
             Err(msg) => pgrx::error!("rpcql: {msg}"),
         };
@@ -163,7 +163,36 @@ mod rpcql {
         query_name: &str,
         args: pgrx::JsonB,
     ) -> pgrx::JsonB {
-        match crate::exec_value_inner(module_name, content_hash, query_name, args.0) {
+        match crate::exec_value_inner(module_name, content_hash, query_name, args.0, false) {
+            Ok(val) => pgrx::JsonB(val),
+            Err(msg) => pgrx::error!("rpcql: {msg}"),
+        }
+    }
+
+    /// Volatile variant of `_exec` for queries using `.lock_for_update` / `.lock_for_share`.
+    #[pg_extern(name = "_exec_volatile", volatile)]
+    fn rpcql_exec_volatile(
+        module_name: &str,
+        content_hash: &str,
+        query_name: &str,
+        args: pgrx::JsonB,
+    ) -> pgrx::iter::SetOfIterator<'static, pgrx::JsonB> {
+        let rows = match crate::exec_inner(module_name, content_hash, query_name, args.0, true) {
+            Ok(rows) => rows,
+            Err(msg) => pgrx::error!("rpcql: {msg}"),
+        };
+        pgrx::iter::SetOfIterator::new(rows)
+    }
+
+    /// Volatile variant of `_exec_value` for composite/single-row queries using row locking.
+    #[pg_extern(name = "_exec_value_volatile", volatile)]
+    fn rpcql_exec_value_volatile(
+        module_name: &str,
+        content_hash: &str,
+        query_name: &str,
+        args: pgrx::JsonB,
+    ) -> pgrx::JsonB {
+        match crate::exec_value_inner(module_name, content_hash, query_name, args.0, true) {
             Ok(val) => pgrx::JsonB(val),
             Err(msg) => pgrx::error!("rpcql: {msg}"),
         }
@@ -271,6 +300,7 @@ fn exec_inner(
     content_hash: &str,
     query_name: &str,
     args_json: serde_json::Value,
+    volatile: bool,
 ) -> Result<Vec<pgrx::JsonB>, String> {
     let module = get_verified_module(module_name, content_hash)?;
 
@@ -296,22 +326,46 @@ fn exec_inner(
 
     let wrapped_sql = format!("SELECT row_to_json(_q)::jsonb FROM ({sql}) AS _q");
 
-    pgrx::Spi::connect(|client| {
-        let spi_args = build_spi_args(&eval_out.params, &param_bindings)?;
-        let table = client
-            .select(&wrapped_sql, None, &spi_args)
-            .map_err(|e| format!("SPI error: {e}"))?;
-        let mut out = Vec::new();
-        for row in table {
-            if let Some(jb) = row
-                .get::<pgrx::JsonB>(1)
-                .map_err(|e| format!("SPI row decode error: {e}"))?
-            {
-                out.push(jb);
-            }
+    let run_query = |params: &[rpcql_core::ParamValue<PgScalar>],
+                     bindings: &[ParamBinding]|
+     -> Result<Vec<pgrx::JsonB>, String> {
+        if volatile {
+            pgrx::Spi::connect_mut(|client| {
+                let spi_args = build_spi_args(params, bindings)?;
+                let table = client
+                    .update(&wrapped_sql, None, &spi_args)
+                    .map_err(|e| format!("SPI error: {e}"))?;
+                let mut out = Vec::new();
+                for row in table {
+                    if let Some(jb) = row
+                        .get::<pgrx::JsonB>(1)
+                        .map_err(|e| format!("SPI row decode error: {e}"))?
+                    {
+                        out.push(jb);
+                    }
+                }
+                Ok(out)
+            })
+        } else {
+            pgrx::Spi::connect(|client| {
+                let spi_args = build_spi_args(params, bindings)?;
+                let table = client
+                    .select(&wrapped_sql, None, &spi_args)
+                    .map_err(|e| format!("SPI error: {e}"))?;
+                let mut out = Vec::new();
+                for row in table {
+                    if let Some(jb) = row
+                        .get::<pgrx::JsonB>(1)
+                        .map_err(|e| format!("SPI row decode error: {e}"))?
+                    {
+                        out.push(jb);
+                    }
+                }
+                Ok(out)
+            })
         }
-        Ok(out)
-    })
+    };
+    run_query(&eval_out.params, &param_bindings)
 }
 
 fn exec_value_inner(
@@ -319,6 +373,7 @@ fn exec_value_inner(
     content_hash: &str,
     query_name: &str,
     args_json: serde_json::Value,
+    volatile: bool,
 ) -> Result<serde_json::Value, String> {
     let module = get_verified_module(module_name, content_hash)?;
     let query = module
@@ -345,23 +400,50 @@ fn exec_value_inner(
     let slot_results: Vec<serde_json::Value> = if lowered_slots.is_empty() {
         Vec::new()
     } else {
-        pgrx::Spi::connect(|client| {
-            let mut results = Vec::with_capacity(lowered_slots.len());
-            for (cardinality, SqlQuery { sql, param_bindings }) in &lowered_slots {
-                let wrapped_sql = format!("SELECT row_to_json(_q)::jsonb FROM ({sql}) AS _q");
-                let spi_args = build_spi_args(&eval_out.params, param_bindings)?;
-                let table = client
-                    .select(&wrapped_sql, None, &spi_args)
-                    .map_err(|e| format!("SPI error: {e}"))?;
-                let mut rows = Vec::new();
-                for row in table {
-                    if let Some(jb) = row
-                        .get::<pgrx::JsonB>(1)
-                        .map_err(|e| format!("SPI row decode error: {e}"))?
-                    {
-                        rows.push(jb.0);
+        let exec_slot = |wrapped_sql: &str,
+                         params: &[rpcql_core::ParamValue<PgScalar>],
+                         bindings: &[ParamBinding]|
+         -> Result<Vec<serde_json::Value>, String> {
+            if volatile {
+                pgrx::Spi::connect_mut(|client| {
+                    let spi_args = build_spi_args(params, bindings)?;
+                    let table = client
+                        .update(wrapped_sql, None, &spi_args)
+                        .map_err(|e| format!("SPI error: {e}"))?;
+                    let mut rows = Vec::new();
+                    for row in table {
+                        if let Some(jb) = row
+                            .get::<pgrx::JsonB>(1)
+                            .map_err(|e| format!("SPI row decode error: {e}"))?
+                        {
+                            rows.push(jb.0);
+                        }
                     }
-                }
+                    Ok(rows)
+                })
+            } else {
+                pgrx::Spi::connect(|client| {
+                    let spi_args = build_spi_args(params, bindings)?;
+                    let table = client
+                        .select(wrapped_sql, None, &spi_args)
+                        .map_err(|e| format!("SPI error: {e}"))?;
+                    let mut rows = Vec::new();
+                    for row in table {
+                        if let Some(jb) = row
+                            .get::<pgrx::JsonB>(1)
+                            .map_err(|e| format!("SPI row decode error: {e}"))?
+                        {
+                            rows.push(jb.0);
+                        }
+                    }
+                    Ok(rows)
+                })
+            }
+        };
+        let mut results = Vec::with_capacity(lowered_slots.len());
+        for (cardinality, SqlQuery { sql, param_bindings }) in &lowered_slots {
+            let wrapped_sql = format!("SELECT row_to_json(_q)::jsonb FROM ({sql}) AS _q");
+            let rows = exec_slot(&wrapped_sql, &eval_out.params, param_bindings)?;
                 let val = match cardinality {
                     RowCardinality::Many => serde_json::Value::Array(rows),
                     RowCardinality::Optional => rows.into_iter().next().unwrap_or(serde_json::Value::Null),
@@ -373,8 +455,7 @@ fn exec_value_inner(
                 };
                 results.push(val);
             }
-            Ok(results)
-        })?
+            results
     };
 
     render_pg_template(&eval_out.template, &slot_results)

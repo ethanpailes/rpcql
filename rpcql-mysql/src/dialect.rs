@@ -4,9 +4,20 @@ use rpcql_core::{
     Type,
 };
 
-/// Pure-Rust MySQL / MariaDB compile-time dialect (no live database or libmysqlclient dependency).
+/// Engine flavor shared by [`MysqlDialect`] (MySQL 8+) and [`MariadbDialect`] (MariaDB 10.6+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MysqlFlavor {
+    Mysql,
+    Mariadb,
+}
+
+/// Pure-Rust MySQL 8+ compile-time dialect (no live database or libmysqlclient dependency).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MysqlDialect;
+
+/// Pure-Rust MariaDB compile-time dialect sharing `rpcql-mysql`'s planner and DDL loader.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MariadbDialect;
 
 impl Dialect for MysqlDialect {
     fn name(&self) -> &str {
@@ -23,6 +34,8 @@ impl Dialect for MysqlDialect {
             full_outer_join: false,
             targeted_on_conflict: false,
             framed_ranking_windows: false,
+            row_locking: true,
+            row_lock_share_modifiers: true,
         }
     }
 
@@ -169,7 +182,7 @@ impl Dialect for MysqlDialect {
         graph: &RelGraph,
         param_shapes: &[ParamShape],
     ) -> Result<SqlQuery, DialectError> {
-        sql::lower(graph, param_shapes)
+        sql::lower_with_flavor(graph, param_shapes, MysqlFlavor::Mysql)
     }
 
     fn lower_mod_to_sql(
@@ -178,5 +191,82 @@ impl Dialect for MysqlDialect {
         param_shapes: &[ParamShape],
     ) -> Result<Option<SqlQuery>, DialectError> {
         sql::lower_mod(plan, param_shapes)
+    }
+}
+
+impl Dialect for MariadbDialect {
+    fn name(&self) -> &str {
+        "mariadb"
+    }
+
+    fn is_scalar(&self, name: &str) -> bool {
+        MysqlDialect.is_scalar(name)
+    }
+
+    fn capabilities(&self) -> rpcql_core::Capabilities {
+        rpcql_core::Capabilities {
+            returning: false,
+            full_outer_join: false,
+            targeted_on_conflict: false,
+            framed_ranking_windows: false,
+            row_locking: true,
+            row_lock_share_modifiers: false,
+        }
+    }
+
+    fn scalar_types(&self) -> Vec<&str> {
+        MysqlDialect.scalar_types()
+    }
+
+    fn is_numeric(&self, ty: &ScalarType) -> bool {
+        MysqlDialect.is_numeric(ty)
+    }
+
+    fn is_orderable(&self, ty: &ScalarType) -> bool {
+        MysqlDialect.is_orderable(ty)
+    }
+
+    fn is_equatable(&self, ty: &ScalarType) -> bool {
+        MysqlDialect.is_equatable(ty)
+    }
+
+    fn float_literal_type(&self) -> ScalarType {
+        MysqlDialect.float_literal_type()
+    }
+
+    fn string_literal_type(&self) -> ScalarType {
+        MysqlDialect.string_literal_type()
+    }
+
+    fn avg_return_type(&self, ty: &ScalarType) -> Option<ScalarType> {
+        MysqlDialect.avg_return_type(ty)
+    }
+
+    fn scalar_fn_sig(&self, name: &str) -> Option<FnSig> {
+        MysqlDialect.scalar_fn_sig(name)
+    }
+
+    fn scalar_fn_names(&self) -> Vec<&str> {
+        MysqlDialect.scalar_fn_names()
+    }
+
+    fn load_schema_ddl(&self, ddl: &str) -> Result<Catalog, DialectError> {
+        MysqlDialect.load_schema_ddl(ddl)
+    }
+
+    fn lower_to_sql(
+        &self,
+        graph: &RelGraph,
+        param_shapes: &[ParamShape],
+    ) -> Result<SqlQuery, DialectError> {
+        sql::lower_with_flavor(graph, param_shapes, MysqlFlavor::Mariadb)
+    }
+
+    fn lower_mod_to_sql(
+        &self,
+        plan: &ModPlan,
+        param_shapes: &[ParamShape],
+    ) -> Result<Option<SqlQuery>, DialectError> {
+        MysqlDialect.lower_mod_to_sql(plan, param_shapes)
     }
 }

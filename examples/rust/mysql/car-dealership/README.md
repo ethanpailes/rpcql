@@ -15,7 +15,7 @@ Every registered handler in `build_server()` in [src/main.rs](./src/main.rs) cal
 - `ListLocations` — dealership locations with available vehicle counts (`showroom::list_locations`)
 - `UpdateVehicle` — partial updates using `Patch<T>`, mapped to `NotFound` when 0 rows match (`inventory::update_vehicle`)
 - `ImportMakes` — bulk insert with `on_conflict` ignoring duplicate key conflicts (`inventory::import_makes`)
-- `BookTestDrive` — transaction with `SELECT ... FOR UPDATE` row lock, `upsert_customer` + `get_customer_by_email`, and `insert_test_drive`
+- `BookTestDrive` — transaction with `lock_vehicle_status` (`.lock_for_update()`), `upsert_customer` + `get_customer_by_email`, and `insert_test_drive`
 - `CancelTestDrive` — deletes a test drive, mapped to `NotFound` when 0 rows match (`showroom::delete_test_drive`)
 - `RecordSale` — transaction calling `mark_vehicle_sold` (`FailedPrecondition` if 0 rows), `cancel_scheduled_test_drives`, `upsert_customer` + `get_customer_by_email`, and `record_sale`
 - `GetSalesDashboard` — salesperson leaderboard and recent sales from `rpcql/sales.rpcql` using inline `schema::` table references

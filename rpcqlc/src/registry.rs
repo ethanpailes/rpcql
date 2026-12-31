@@ -3,7 +3,7 @@ use rpcql_core::{
     Backend, BackendRegistry, CompiledModule, CompiledTestPlan, Dialect, EmittedArtifact,
     ExplainRequest, TestSummary,
 };
-use rpcql_mysql::MysqlDialect;
+use rpcql_mysql::{MariadbDialect, MysqlDialect};
 use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
 use serde_json::Value as JsonValue;
@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 struct SqliteBackend;
 struct PgBackend;
-struct MysqlBackend;
+struct MysqlBackend {
+    mariadb: bool,
+}
 
 impl Backend for SqliteBackend {
     fn name(&self) -> &str {
@@ -89,11 +91,15 @@ impl Backend for PgBackend {
 
 impl Backend for MysqlBackend {
     fn name(&self) -> &str {
-        "mysql"
+        if self.mariadb { "mariadb" } else { "mysql" }
     }
 
     fn dialect(&self) -> &dyn Dialect {
-        &MysqlDialect
+        if self.mariadb {
+            &MariadbDialect
+        } else {
+            &MysqlDialect
+        }
     }
 
     fn run_tests(
@@ -111,7 +117,7 @@ impl Backend for MysqlBackend {
     }
 
     fn explain(&self, req: ExplainRequest<'_>) -> Result<String, String> {
-        explain::explain_mysql(req)
+        explain::explain_mysql(req, self.mariadb)
     }
 }
 
@@ -119,6 +125,7 @@ pub(crate) fn builtin_registry() -> BackendRegistry {
     let mut registry = BackendRegistry::new();
     registry.register(Arc::new(SqliteBackend));
     registry.register(Arc::new(PgBackend));
-    registry.register(Arc::new(MysqlBackend));
+    registry.register(Arc::new(MysqlBackend { mariadb: false }));
+    registry.register(Arc::new(MysqlBackend { mariadb: true }));
     registry
 }

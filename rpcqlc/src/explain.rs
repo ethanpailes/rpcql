@@ -6,7 +6,7 @@ use rpcql_core::{
     SqlQuery, Type,
 };
 use rpcql_interp::{Interpreter, Value};
-use rpcql_mysql::{MysqlDialect, MysqlRuntime, MysqlScalar};
+use rpcql_mysql::{MariadbDialect, MysqlDialect, MysqlRuntime, MysqlScalar};
 use rpcql_pg::{PgDialect, PgRuntime, PgScalar};
 use rpcql_sqlite::{SqliteDialect, SqliteRuntime, SqliteScalar};
 use std::collections::BTreeSet;
@@ -21,7 +21,7 @@ pub(crate) struct ExplainArgs {
     /// Qualified `query` or `modify` entry point name (e.g. `inventory::get_vehicle`).
     pub entry: String,
 
-    /// Target database dialect (built-in: `sqlite`, `postgres`, `mysql`, or any custom name with `--backend`).
+    /// Target database dialect (built-in: `sqlite`, `postgres`, `mysql`, `mariadb`, or any custom name with `--backend`).
     #[arg(long, default_value = "sqlite")]
     pub dialect: String,
 
@@ -192,13 +192,18 @@ pub(crate) fn explain_pg(req: ExplainRequest<'_>) -> Result<String, String> {
     Ok(format_plan(&plan, '$', explain_lines.as_deref()))
 }
 
-pub(crate) fn explain_mysql(req: ExplainRequest<'_>) -> Result<String, String> {
+pub(crate) fn explain_mysql(req: ExplainRequest<'_>, mariadb: bool) -> Result<String, String> {
+    let (dialect_name, dialect): (&str, &dyn Dialect) = if mariadb {
+        ("mariadb", &MariadbDialect)
+    } else {
+        ("mysql", &MysqlDialect)
+    };
     let plan = lower_entry(
         req.module,
         req.entry,
-        "mysql",
+        dialect_name,
         req.args,
-        &MysqlDialect,
+        dialect,
         &MysqlRuntime,
         |module, kind, name, named_params, json| {
             rpcql_mysql::runtime::decode_args_json(module, kind, name, named_params, json)
@@ -354,7 +359,7 @@ fn lower_entry<D, R, Decode>(
     fmt_scalar: fn(&R::Scalar) -> String,
 ) -> Result<ExplainPlan<R::Scalar>, String>
 where
-    D: Dialect,
+    D: Dialect + ?Sized,
     R: rpcql_core::HostRuntime,
     R::Scalar: Clone,
     Decode: FnOnce(

@@ -767,7 +767,9 @@ impl<'a> Analyzer<'a> {
                 };
                 AbsVal::Rel(self.eval_rel_op(base_rel, op, locals, escaped, return_val))
             }
-            ExprIrKind::First(base) | ExprIrKind::One(base) => {
+            ExprIrKind::First(base)
+            | ExprIrKind::One(base)
+            | ExprIrKind::Lock { base, .. } => {
                 self.eval_expr(base, locals, escaped, return_val)
             }
             ExprIrKind::Insert { base, source } => {

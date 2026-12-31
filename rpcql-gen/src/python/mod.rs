@@ -96,7 +96,7 @@ impl LanguageBackend for PythonBackend {
         match dialect {
             "postgres" => Ok("psycopg"),
             "sqlite" => Ok("rpcql-sqlite"),
-            "mysql" => Ok("dbapi"),
+            "mysql" | "mariadb" => Ok("dbapi"),
             other => Err(format!(
                 "unsupported dialect `{other}` for Python backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
@@ -111,7 +111,8 @@ impl LanguageBackend for PythonBackend {
         let part = partition_modules(ctx.interface);
         let mut files = BTreeMap::new();
 
-        let has_shared_module = matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql")
+        let has_shared_module =
+            matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql" | "mariadb")
             && ctx.module_json.is_some();
         if has_shared_module && let Some(json) = ctx.module_json {
             let lit = serde_json::to_string(json).expect("string serialization is infallible");
@@ -302,7 +303,7 @@ fn generate_module(
                 &mut needs_json_helper,
                 &mut decoders,
             )?,
-            "mysql" => mysql::emit_client(
+            "mysql" | "mariadb" => mysql::emit_client(
                 &mut body,
                 &client_name,
                 ctx,
@@ -761,7 +762,7 @@ pub(super) fn format_py_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.python_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.python_sqlite_scalar(name)?.to_string(),
-                "mysql" => ctx.config.python_mysql_scalar(name).to_string(),
+                "mysql" | "mariadb" => ctx.config.python_mysql_scalar(name).to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             Ok(split_import_type(&raw, imports))
@@ -835,7 +836,7 @@ fn python_scalar_type<'a>(name: &'a str, ctx: &'a GenContext<'_>) -> Result<&'a 
     match ctx.interface.dialect.as_str() {
         "postgres" => Ok(ctx.config.python_pg_scalar(name)),
         "sqlite" => ctx.config.python_sqlite_scalar(name),
-        "mysql" => Ok(ctx.config.python_mysql_scalar(name)),
+        "mysql" | "mariadb" => Ok(ctx.config.python_mysql_scalar(name)),
         other => Err(format!("unsupported dialect `{other}`")),
     }
 }

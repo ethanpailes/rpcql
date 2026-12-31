@@ -497,3 +497,12 @@ struct NewMake {
 modify import_makes(rows: List<NewMake>) {
     makes.insert(rows).on_conflict(:name)
 }
+
+/// Locks a single vehicle row for update within the caller's transaction and returns its status.
+query lock_vehicle_status(vehicle_id: uuid) {
+    vehicles
+        .filter(\vehicle -> vehicle.id == vehicle_id)
+        .map(\vehicle -> { status: vehicle.status })
+        .first()
+        .lock_for_update()
+}

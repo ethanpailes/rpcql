@@ -6,7 +6,7 @@ use rpcql_core::{
 use rpcql_interp::{
     EnumPayload, EnumTemplatePayload, Interpreter, ResultTemplate, TestDbHost, Value,
 };
-use rpcql_mysql::{MysqlDialect, MysqlRuntime, MysqlScalar};
+use rpcql_mysql::{MariadbDialect, MysqlDialect, MysqlRuntime, MysqlScalar};
 use rpcql_sqlite::{TestCaseOutcome, TestSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -285,12 +285,17 @@ impl TestDbHost<MysqlScalar> for MysqlTestHost<'_> {
             .map_err(|e| e.to_string())?;
         let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
 
+        let dialect: &dyn Dialect = if module.dialect == "mariadb" {
+            &MariadbDialect
+        } else {
+            &MysqlDialect
+        };
         let mut slot_results = Vec::with_capacity(eval_out.queries.len());
         for slot in &eval_out.queries {
             let SqlQuery {
                 sql,
                 param_bindings,
-            } = MysqlDialect
+            } = dialect
                 .lower_to_sql(&slot.graph, &shapes)
                 .map_err(|e| e.to_string())?;
             let params = bind_mysql_params(&eval_out.params, &param_bindings)?;
@@ -335,7 +340,12 @@ impl TestDbHost<MysqlScalar> for MysqlTestHost<'_> {
             .eval_modify(mod_name, args)
             .map_err(|e| e.to_string())?;
         let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
-        let lowered = MysqlDialect
+        let dialect: &dyn Dialect = if module.dialect == "mariadb" {
+            &MariadbDialect
+        } else {
+            &MysqlDialect
+        };
+        let lowered = dialect
             .lower_mod_to_sql(&eval_out.plan, &shapes)
             .map_err(|e| e.to_string())?;
         let Some(SqlQuery {
