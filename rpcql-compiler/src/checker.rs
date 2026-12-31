@@ -568,6 +568,8 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     .collect(),
             )),
             InfType::Rel(r) => Type::rel(self.encode_resolved(r, span)),
+            InfType::First(r) => Type::first(self.encode_resolved(r, span)),
+            InfType::One(r) => Type::one(self.encode_resolved(r, span)),
             InfType::Mod(t) => Type::mod_ty(self.encode_resolved(t, span)),
             InfType::Ptr(t) => Type::Ptr(Box::new(self.encode_resolved(t, span))),
             InfType::Fn { param, ret } => Type::Fn {
@@ -610,9 +612,12 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     *ty = inner_owned;
                 }
             }
-            Type::List(t) | Type::Rel(t) | Type::Mod(t) | Type::Ptr(t) => {
-                self.finalize_type(t, fallback_span)
-            }
+            Type::List(t)
+            | Type::Rel(t)
+            | Type::First(t)
+            | Type::One(t)
+            | Type::Mod(t)
+            | Type::Ptr(t) => self.finalize_type(t, fallback_span),
             Type::Tuple(ts) => {
                 for t in ts {
                     self.finalize_type(t, fallback_span);
@@ -806,7 +811,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.finalize_expr(base, span);
                 self.finalize_expr(updater, span);
             }
-            ExprIrKind::Delete { base } => {
+            ExprIrKind::Delete { base }
+            | ExprIrKind::First(base)
+            | ExprIrKind::One(base) => {
                 self.finalize_expr(base, span);
             }
             ExprIrKind::OnConflict { base, updater, .. } => {
@@ -1718,31 +1725,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
             self.finalize_block(&mut sq.body, *span);
 
-            // Verify query returns a concrete `rel R`.
+            // Verify query returns an RPC-serializable value (may contain `rel`, `First`, `One`).
             if self.errors.len() == initial_errors {
-                match &sq.return_type {
-                    Type::Rel(inner) => match inner.as_ref() {
-                        Type::Record(_) if !inner.has_type_params() => {}
-                        _ => {
-                            self.error(
-                                *span,
-                                format!(
-                                    "query `{}` must return a concrete relation type `rel {{...}}`, found `{}`",
-                                    sq.name, sq.return_type
-                                ),
-                            );
-                        }
-                    },
-                    _ => {
-                        self.error(
-                            *span,
-                            format!(
-                                "query `{}` must return a relation type `rel {{...}}`, found `{}`",
-                                sq.name, sq.return_type
-                            ),
-                        );
-                    }
-                }
+                let rty = sq.return_type.clone();
+                let mut visiting = HashSet::new();
+                self.check_query_return_type(&rty, *span, &sq.name, false, &mut visiting);
             }
         }
 
@@ -2087,6 +2074,108 @@ impl<'a, D: Dialect> Checker<'a, D> {
         self.check_rpc_serializable_inner(ty, span, &mut visiting);
     }
 
+    fn check_query_return_type(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        qname: &str,
+        in_rel: bool,
+        visiting: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Scalar(_) | Type::Unit => {}
+            Type::Maybe(inner) => {
+                self.check_query_return_type(inner, span, qname, in_rel, visiting);
+            }
+            Type::List(inner) if !in_rel => {
+                self.check_query_return_type(inner, span, qname, false, visiting);
+            }
+            Type::Tuple(ts) if !in_rel => {
+                for t in ts {
+                    self.check_query_return_type(t, span, qname, false, visiting);
+                }
+            }
+            Type::Struct { id, args, .. } if !in_rel => {
+                for a in args {
+                    self.check_query_return_type(a, span, qname, false, visiting);
+                }
+                if visiting.insert(format!("S:{}", id.0))
+                    && let Some(def) = self.structs.get(id).cloned()
+                {
+                    for f in &def.fields {
+                        let ft = f.ty.substitute(args);
+                        self.check_query_return_type(&ft, span, qname, false, visiting);
+                    }
+                }
+            }
+            Type::Enum { id, args, .. } if !in_rel => {
+                for a in args {
+                    self.check_query_return_type(a, span, qname, false, visiting);
+                }
+                if visiting.insert(format!("E:{}", id.0))
+                    && let Some(def) = self.enums.get(id).cloned()
+                {
+                    for v in &def.variants {
+                        match &v.kind {
+                            EnumVariantKind::Unit => {}
+                            EnumVariantKind::Tuple(ts) => {
+                                for t in ts {
+                                    let ft = t.substitute(args);
+                                    self.check_query_return_type(&ft, span, qname, false, visiting);
+                                }
+                            }
+                            EnumVariantKind::Struct(fs) => {
+                                for f in fs {
+                                    let ft = f.ty.substitute(args);
+                                    self.check_query_return_type(&ft, span, qname, false, visiting);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Type::Rel(inner) | Type::First(inner) | Type::One(inner) => {
+                if in_rel {
+                    self.error(
+                        span,
+                        format!("query `{qname}` cannot nest `{ty}` inside another relation"),
+                    );
+                    return;
+                }
+                match inner.as_ref() {
+                    Type::Record(r) if !inner.has_type_params() => {
+                        for col_ty in r.fields.values() {
+                            if !col_ty.is_column_type() {
+                                self.error(
+                                    span,
+                                    format!(
+                                        "query `{qname}` relation column must be a scalar or `Maybe<scalar>`, found `{col_ty}`"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            span,
+                            format!(
+                                "query `{qname}` relation/row return `{ty}` must contain a concrete record `{{...}}`"
+                            ),
+                        );
+                    }
+                }
+            }
+            other => {
+                self.error(
+                    span,
+                    format!(
+                        "query `{qname}` cannot return non-serializable type `{other}`"
+                    ),
+                );
+            }
+        }
+    }
+
     fn check_rpc_serializable_inner(
         &mut self,
         ty: &InfType,
@@ -2291,6 +2380,22 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         }
                         let inner = self.resolve_type_expr(&args[0]);
                         return InfType::list(inner);
+                    }
+                    if name.node == "First" {
+                        if args.len() != 1 {
+                            self.error(te.span, format!("`First` expects 1 type argument, found {}", args.len()));
+                            return InfType::Error;
+                        }
+                        let inner = self.resolve_type_expr(&args[0]);
+                        return InfType::first(inner);
+                    }
+                    if name.node == "One" {
+                        if args.len() != 1 {
+                            self.error(te.span, format!("`One` expects 1 type argument, found {}", args.len()));
+                            return InfType::Error;
+                        }
+                        let inner = self.resolve_type_expr(&args[0]);
+                        return InfType::one(inner);
                     }
                 }
                 if let Some(entry) = self.resolve_type_path(path) {
@@ -5380,6 +5485,34 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             base: Box::new(bir),
                         },
                         InfType::mod_ty(InfType::int()),
+                        span,
+                    )
+                }
+                "first" => {
+                    let Some(row_fields) = self.expect_rel_record(&bty, base.span, "first") else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    if !args.is_empty() {
+                        self.error(span, format!("`first` expects 0 arguments, found {}", args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    self.make_expr(
+                        ExprIrKind::First(Box::new(bir)),
+                        InfType::first(InfType::Record(row_fields)),
+                        span,
+                    )
+                }
+                "one" => {
+                    let Some(row_fields) = self.expect_rel_record(&bty, base.span, "one") else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    if !args.is_empty() {
+                        self.error(span, format!("`one` expects 0 arguments, found {}", args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    self.make_expr(
+                        ExprIrKind::One(Box::new(bir)),
+                        InfType::one(InfType::Record(row_fields)),
                         span,
                     )
                 }

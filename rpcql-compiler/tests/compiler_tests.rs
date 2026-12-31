@@ -248,12 +248,29 @@ query q(n: int) {
 }
 
 #[test]
-fn query_must_return_rel() {
+fn query_rejects_non_serializable_return_types() {
+    let scalar_out = ok("query answer() { 42 }");
+    assert_eq!(
+        scalar_out.interface.queries[0].return_type,
+        Some(InterfaceType::Scalar {
+            name: "int".to_string()
+        })
+    );
     assert_err_contains(
         r#"
-query bad() { 42 }
+fn helper(x: int) -> int { x }
+query bad() { helper }
 "#,
-        "must return a relation type",
+        "cannot return non-serializable type",
+    );
+    assert_err_contains(
+        r#"
+query bad() {
+    var x = 1;
+    &x
+}
+"#,
+        "cannot return non-serializable type",
     );
 }
 
@@ -1161,10 +1178,181 @@ modify dynamic_patch(target_id: int, maybe_name: Maybe<string>) {
     );
     check_err(
         "import schema::items;\nquery q() { items.insert({ name: \"a\" }) }",
-        "must return a relation type",
+        "cannot return non-serializable type",
     );
     check_err(
         "import schema::items;\nmodify m() { items.map(\\r -> { id: r.id }) }",
         "must return `mod int` or a concrete `mod rel {...}`",
+    );
+}
+
+#[test]
+fn composite_query_returns_first_one_and_validation() {
+    let out = ok(r#"
+import schema::users;
+import schema::orders;
+
+struct UserPage {
+    user: One<{ id: int, name: string }>,
+    latest_order: First<{ order_id: int }>,
+    orders: rel { order_id: int, amount: int },
+    label: string,
+}
+
+enum Lookup {
+    Empty,
+    Found(First<{ id: int }>),
+    Detailed { user: One<{ id: int }>, note: string },
+}
+
+query plain() {
+    users.map(\u -> { id: u.id })
+}
+
+query get_user(id: int) -> First<{ id: int, name: string }> {
+    users.filter(\u -> u.id == id).map(\u -> { id: u.id, name: u.name }).first()
+}
+
+query require_user(id: int) -> One<{ id: int }> {
+    users.filter(\u -> u.id == id).map(\u -> { id: u.id }).one()
+}
+
+query user_page(id: int) -> UserPage {
+    UserPage {
+        user: users.filter(\u -> u.id == id).map(\u -> { id: u.id, name: u.name }).one(),
+        latest_order: orders.filter(\o -> o.user_id == id).sort(:order_id desc).map(\o -> { order_id: o.order_id }).first(),
+        orders: orders.filter(\o -> o.user_id == id).map(\o -> { order_id: o.order_id, amount: o.amount }),
+        label: "ok",
+    }
+}
+
+query optional_orders(id: int, include: bool) {
+    if include {
+        orders.filter(\o -> o.user_id == id).map(\o -> { order_id: o.order_id })
+    } else {
+        unknown
+    }
+}
+
+query lookup(mode: int, id: int) -> Lookup {
+    if mode == 0 {
+        Lookup::Empty
+    } else if mode == 1 {
+        Lookup::Found(users.filter(\u -> u.id == id).map(\u -> { id: u.id }).first())
+    } else {
+        Lookup::Detailed {
+            user: users.filter(\u -> u.id == id).map(\u -> { id: u.id }).one(),
+            note: "detail",
+        }
+    }
+}
+
+query tuple_and_list() {
+    let a = users.map(\u -> { id: u.id });
+    let b = users.filter(\u -> u.active).map(\u -> { id: u.id });
+    (a.first(), [a, b], 7)
+}
+"#);
+
+    // Plain `rel R` keeps `return_type: None` and omits it from serialized JSON.
+    let plain = out.interface.queries.iter().find(|q| q.name == "plain").unwrap();
+    assert!(plain.return_type.is_none());
+    let plain_json = serde_json::to_value(plain).unwrap();
+    assert!(plain_json.get("return_type").is_none());
+
+    // `First<R>` and `One<R>` set `return_type` with matching cardinality.
+    let get_user = out.interface.queries.iter().find(|q| q.name == "get_user").unwrap();
+    assert_eq!(
+        get_user.return_type,
+        Some(InterfaceType::Rel {
+            row: BTreeMap::from([
+                ("id".to_string(), InterfaceType::Scalar { name: "int".to_string() }),
+                ("name".to_string(), InterfaceType::Scalar { name: "string".to_string() }),
+            ]),
+            cardinality: rpcql_core::RowCardinality::Optional,
+        })
+    );
+    let req_user = out.interface.queries.iter().find(|q| q.name == "require_user").unwrap();
+    assert!(matches!(
+        req_user.return_type,
+        Some(InterfaceType::Rel {
+            cardinality: rpcql_core::RowCardinality::One,
+            ..
+        })
+    ));
+
+    // Referenced schema tracks columns inside composite returns and omits unreferenced ones.
+    let ref_users = out.module.referenced_schema.get("users").unwrap();
+    assert!(ref_users.columns.contains_key("id"));
+    assert!(ref_users.columns.contains_key("name"));
+    assert!(ref_users.columns.contains_key("active"));
+    assert!(!ref_users.columns.contains_key("age"));
+    assert!(!ref_users.columns.contains_key("meta"));
+
+    // Implicit `SELECT *` is still rejected inside `first()`, structs, enums, tuples, lists, `append`, and `Maybe`.
+    assert_err_contains(
+        r#"
+import schema::users;
+query bad() { users.first() }
+"#,
+        "explicit",
+    );
+    assert_err_contains(
+        r#"
+import schema::users;
+struct Wrap { r: typeof(users) }
+query bad() { Wrap { r: users } }
+"#,
+        "explicit",
+    );
+    assert_err_contains(
+        r#"
+import schema::users;
+enum Wrap { One(typeof(users)) }
+query bad() { Wrap::One(users) }
+"#,
+        "explicit",
+    );
+    assert_err_contains(
+        r#"
+import schema::users;
+query bad() { (1, users) }
+"#,
+        "explicit",
+    );
+    assert_err_contains(
+        r#"
+import schema::users;
+query bad() { [users] }
+"#,
+        "explicit",
+    );
+    assert_err_contains(
+        r#"
+import schema::users;
+query bad(flag: bool) { if flag { users } else { unknown } }
+"#,
+        "explicit",
+    );
+
+    // `First` / `One` cannot have relational ops chained on them or be used as query params.
+    assert_err_contains(
+        r#"
+import schema::users;
+query bad() { users.map(\u -> { id: u.id }).first().filter(\u -> u.id == 1) }
+"#,
+        "",
+    );
+    assert_err_contains(
+        r#"
+query bad(r: First<{ id: int }>) { 1 }
+"#,
+        "",
+    );
+    assert_err_contains(
+        r#"
+query bad(r: One<{ id: int }>) { 1 }
+"#,
+        "",
     );
 }

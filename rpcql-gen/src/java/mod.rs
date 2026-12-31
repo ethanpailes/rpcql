@@ -752,6 +752,9 @@ pub(super) fn format_java_type(
             }
         }
         InterfaceType::TypeParam { name } => Ok(name.clone()),
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+        ),
     }
 }
 

@@ -153,10 +153,14 @@ query list_test_drives(location_id: Maybe<int>, status: Maybe<text>) {
         .sort(:scheduled_for asc)
 }
 
-/// Inserts a new customer record and returns its generated row ID.
-modify create_customer(id: uuid, full_name: text, email: text, phone: Maybe<text>) {
+/// Inserts a customer or updates their name and phone if the email already exists, returning the row ID.
+modify upsert_customer(id: uuid, full_name: text, email: text, phone: Maybe<text>) {
     customers
         .insert({ id: id, full_name: full_name, email: email, phone: phone })
+        .on_conflict(:email, \(existing, excluded) -> existing {
+            full_name: excluded.full_name,
+            phone: excluded.phone,
+        })
         .returning(\customer -> { id: customer.id })
 }
 
@@ -182,4 +186,11 @@ modify cancel_scheduled_test_drives(vehicle_id: uuid) {
     test_drives
         .filter(\drive -> drive.vehicle_id == vehicle_id && drive.status == "scheduled")
         .update(\drive -> drive { status: "cancelled" })
+}
+
+/// Deletes a single test drive by ID, returning the number of deleted rows (0 or 1).
+modify delete_test_drive(test_drive_id: uuid) {
+    test_drives
+        .filter(\drive -> drive.id == test_drive_id)
+        .delete()
 }

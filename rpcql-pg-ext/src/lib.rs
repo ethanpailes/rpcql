@@ -4,10 +4,10 @@
 //! or PostgreSQL development headers. See `TESTING.md` for setup and test commands.
 
 use rpcql_core::{
-    Catalog, CompiledModule, Dialect, ParamBinding, ParamShape, ParamValue, SqlQuery,
-    FORMAT_VERSION,
+    Catalog, CompiledModule, Dialect, ParamBinding, ParamShape, ParamValue, RowCardinality,
+    SqlQuery, FORMAT_VERSION,
 };
-use rpcql_interp::{Budgets, Interpreter};
+use rpcql_interp::{Budgets, EnumTemplatePayload, Interpreter, ResultTemplate};
 use rpcql_pg::{
     attach_full_schema_hint, decode_mod_args_json, decode_query_args_json,
     verify_module_pg_schema, PgColumnInfo, PgDialect, PgRuntime, PgScalar, PG_INTROSPECT_SQL,
@@ -77,6 +77,7 @@ fn current_budgets() -> Budgets {
         max_call_depth: GUC_MAX_CALL_DEPTH.get().max(1) as usize,
         max_ast_nodes: GUC_MAX_AST_NODES.get().max(1) as usize,
         max_arena_cells: GUC_MAX_ARENA_CELLS.get().max(1) as usize,
+        ..Budgets::default()
     }
 }
 
@@ -151,6 +152,21 @@ mod rpcql {
             Err(msg) => pgrx::error!("rpcql: {msg}"),
         };
         pgrx::iter::SetOfIterator::new(rows)
+    }
+
+    /// Executes a compiled `rpcql` query returning a composite or single-row value (`First<R>`,
+    /// `One<R>`, scalar, `Maybe`, struct, enum, tuple, list) as a single `JSONB` document.
+    #[pg_extern(name = "_exec_value", stable)]
+    fn rpcql_exec_value(
+        module_name: &str,
+        content_hash: &str,
+        query_name: &str,
+        args: pgrx::JsonB,
+    ) -> pgrx::JsonB {
+        match crate::exec_value_inner(module_name, content_hash, query_name, args.0) {
+            Ok(val) => pgrx::JsonB(val),
+            Err(msg) => pgrx::error!("rpcql: {msg}"),
+        }
     }
 
     /// Called by generated `modify` wrappers returning rows (`RETURNING ...`).
@@ -296,6 +312,157 @@ fn exec_inner(
         }
         Ok(out)
     })
+}
+
+fn exec_value_inner(
+    module_name: &str,
+    content_hash: &str,
+    query_name: &str,
+    args_json: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let module = get_verified_module(module_name, content_hash)?;
+    let query = module
+        .queries
+        .iter()
+        .find(|q| q.name == query_name)
+        .ok_or_else(|| format!("unknown query `{query_name}` in module `{module_name}`"))?;
+    let typed_args = decode_query_args_json(&module, query, &args_json)?;
+
+    let interp = Interpreter::new(&module, &PgRuntime).with_budgets(current_budgets());
+    let eval_out = interp
+        .eval_query_value(query_name, typed_args)
+        .map_err(|e| format!("script error: {e}"))?;
+
+    let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+    let mut lowered_slots = Vec::with_capacity(eval_out.queries.len());
+    for slot in &eval_out.queries {
+        let lowered = PgDialect
+            .lower_to_sql(&slot.graph, &shapes)
+            .map_err(|e| format!("SQL lowering error: {e}"))?;
+        lowered_slots.push((slot.cardinality, lowered));
+    }
+
+    let slot_results: Vec<serde_json::Value> = if lowered_slots.is_empty() {
+        Vec::new()
+    } else {
+        pgrx::Spi::connect(|client| {
+            let mut results = Vec::with_capacity(lowered_slots.len());
+            for (cardinality, SqlQuery { sql, param_bindings }) in &lowered_slots {
+                let wrapped_sql = format!("SELECT row_to_json(_q)::jsonb FROM ({sql}) AS _q");
+                let spi_args = build_spi_args(&eval_out.params, param_bindings)?;
+                let table = client
+                    .select(&wrapped_sql, None, &spi_args)
+                    .map_err(|e| format!("SPI error: {e}"))?;
+                let mut rows = Vec::new();
+                for row in table {
+                    if let Some(jb) = row
+                        .get::<pgrx::JsonB>(1)
+                        .map_err(|e| format!("SPI row decode error: {e}"))?
+                    {
+                        rows.push(jb.0);
+                    }
+                }
+                let val = match cardinality {
+                    RowCardinality::Many => serde_json::Value::Array(rows),
+                    RowCardinality::Optional => rows.into_iter().next().unwrap_or(serde_json::Value::Null),
+                    RowCardinality::One => match rows.len() {
+                        0 => return Err(format!("query `{query_name}`: `one()` expected exactly 1 row, got 0")),
+                        1 => rows.into_iter().next().unwrap(),
+                        _ => return Err(format!("query `{query_name}`: `one()` expected exactly 1 row, got more than 1")),
+                    },
+                };
+                results.push(val);
+            }
+            Ok(results)
+        })?
+    };
+
+    render_pg_template(&eval_out.template, &slot_results)
+}
+
+fn pg_scalar_to_json(scalar: &PgScalar) -> serde_json::Value {
+    match scalar {
+        PgScalar::Bool(b) => serde_json::Value::Bool(*b),
+        PgScalar::Int(i) => serde_json::Value::Number((*i).into()),
+        PgScalar::Float8(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        PgScalar::Bytea(bytes) => {
+            let mut hex = String::with_capacity(2 + bytes.len() * 2);
+            hex.push_str("\\x");
+            for b in bytes {
+                use std::fmt::Write;
+                let _ = write!(hex, "{b:02x}");
+            }
+            serde_json::Value::String(hex)
+        }
+        PgScalar::Json(s) | PgScalar::Jsonb(s) => {
+            serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+        }
+        PgScalar::Numeric(s)
+        | PgScalar::Text(s)
+        | PgScalar::Uuid(s)
+        | PgScalar::Timestamp(s)
+        | PgScalar::Timestamptz(s)
+        | PgScalar::Date(s)
+        | PgScalar::Time(s)
+        | PgScalar::Interval(s)
+        | PgScalar::Inet(s)
+        | PgScalar::Opaque { value: s, .. } => serde_json::Value::String(s.clone()),
+    }
+}
+
+fn render_pg_template(
+    tpl: &ResultTemplate<PgScalar>,
+    slots: &[serde_json::Value],
+) -> Result<serde_json::Value, String> {
+    match tpl {
+        ResultTemplate::Scalar(s) => Ok(pg_scalar_to_json(s)),
+        ResultTemplate::Unknown | ResultTemplate::Unit => Ok(serde_json::Value::Null),
+        ResultTemplate::Tuple(items) | ResultTemplate::List(items) => items
+            .iter()
+            .map(|it| render_pg_template(it, slots))
+            .collect::<Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        ResultTemplate::Struct { fields, .. } => {
+            let mut obj = serde_json::Map::with_capacity(fields.len());
+            for (k, v) in fields {
+                obj.insert(k.clone(), render_pg_template(v, slots)?);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        ResultTemplate::Enum { variant, payload, .. } => match payload {
+            EnumTemplatePayload::Unit => Ok(serde_json::Value::String(variant.clone())),
+            EnumTemplatePayload::Tuple(items) => {
+                let inner = if items.len() == 1 {
+                    render_pg_template(&items[0], slots)?
+                } else {
+                    serde_json::Value::Array(
+                        items
+                            .iter()
+                            .map(|it| render_pg_template(it, slots))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
+                };
+                let mut obj = serde_json::Map::new();
+                obj.insert(variant.clone(), inner);
+                Ok(serde_json::Value::Object(obj))
+            }
+            EnumTemplatePayload::Struct(fields) => {
+                let mut inner = serde_json::Map::with_capacity(fields.len());
+                for (k, v) in fields {
+                    inner.insert(k.clone(), render_pg_template(v, slots)?);
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert(variant.clone(), serde_json::Value::Object(inner));
+                Ok(serde_json::Value::Object(obj))
+            }
+        },
+        ResultTemplate::Query(idx) => slots
+            .get(*idx)
+            .cloned()
+            .ok_or_else(|| format!("missing materialized result for query slot {idx}")),
+    }
 }
 
 fn lower_mod_call(

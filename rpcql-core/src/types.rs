@@ -71,6 +71,19 @@ impl RecordType {
     }
 }
 
+/// Expected row cardinality of a staged relation query when materialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowCardinality {
+    /// Zero or more rows (`rel R`).
+    #[default]
+    Many,
+    /// Zero or one row (`r.first()`, type `First<R>`, lowered with `LIMIT 1`).
+    Optional,
+    /// Exactly one row (`r.one()`, type `One<R>`, lowered with `LIMIT 2`; errors on 0 or >1 rows).
+    One,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Type {
     Scalar(ScalarType),
@@ -91,6 +104,10 @@ pub enum Type {
     Ptr(Box<Type>),
     Record(RecordType),
     Rel(Box<Type>),
+    /// Staged 0-or-1 row query result (`r.first()`).
+    First(Box<Type>),
+    /// Staged exactly-1 row query result (`r.one()`).
+    One(Box<Type>),
     Mod(Box<Type>),
     Fn {
         param: Box<Type>,
@@ -136,6 +153,14 @@ impl Type {
         Type::Rel(Box::new(row))
     }
 
+    pub fn first(row: Type) -> Self {
+        Type::First(Box::new(row))
+    }
+
+    pub fn one(row: Type) -> Self {
+        Type::One(Box::new(row))
+    }
+
     pub fn mod_ty(inner: Type) -> Self {
         Type::Mod(Box::new(inner))
     }
@@ -172,9 +197,13 @@ impl Type {
         match self {
             Type::TypeParam { .. } => true,
             Type::Scalar(_) | Type::Unit => false,
-            Type::Maybe(t) | Type::List(t) | Type::Rel(t) | Type::Mod(t) | Type::Ptr(t) => {
-                t.has_type_params()
-            }
+            Type::Maybe(t)
+            | Type::List(t)
+            | Type::Rel(t)
+            | Type::First(t)
+            | Type::One(t)
+            | Type::Mod(t)
+            | Type::Ptr(t) => t.has_type_params(),
             Type::Tuple(ts) => ts.iter().any(Type::has_type_params),
             Type::Struct { args, .. } | Type::Enum { args, .. } => {
                 args.iter().any(Type::has_type_params)
@@ -196,6 +225,8 @@ impl Type {
             Type::Maybe(t) => Type::maybe(t.substitute(args)),
             Type::List(t) => Type::list(t.substitute(args)),
             Type::Rel(t) => Type::rel(t.substitute(args)),
+            Type::First(t) => Type::first(t.substitute(args)),
+            Type::One(t) => Type::one(t.substitute(args)),
             Type::Mod(t) => Type::mod_ty(t.substitute(args)),
             Type::Ptr(t) => Type::Ptr(Box::new(t.substitute(args))),
             Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| t.substitute(args)).collect()),
@@ -280,6 +311,8 @@ impl fmt::Display for Type {
                 write!(f, "}}")
             }
             Type::Rel(r) => write!(f, "rel {r}"),
+            Type::First(r) => write!(f, "First<{r}>"),
+            Type::One(r) => write!(f, "One<{r}>"),
             Type::Mod(t) => write!(f, "mod {t}"),
             Type::Ptr(t) => write!(f, "*{t}"),
             Type::Fn { param, ret } => write!(f, "fn({param}) -> {ret}"),

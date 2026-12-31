@@ -7,7 +7,8 @@ use rpcql_core::{
     LValueIr, Literal, LocalDef, LocalId, ModPlan, ModPlanKind, OnConflictAction, OnConflictClause,
     ParamValue, PathStep, PatternIr,
     QueryCallbackIr, QueryParamIr, RecordType, RelGraph, RelId, RelNode, RelNodeKind, RelOpIr,
-    ReturningClause, RowId, ScalarIr, ScalarIrKind, StmtIr, Type, UnOp,
+    ReturningClause, RowCardinality, RowId, ScalarIr, ScalarIrKind, StmtIr, StructId, Type, UnOp,
+    EnumId,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,6 +20,7 @@ pub struct Budgets {
     pub max_call_depth: usize,
     pub max_ast_nodes: usize,
     pub max_arena_cells: usize,
+    pub max_queries: usize,
 }
 
 impl Default for Budgets {
@@ -28,14 +30,62 @@ impl Default for Budgets {
             max_call_depth: 128,
             max_ast_nodes: 50_000,
             max_arena_cells: 10_000,
+            max_queries: 128,
         }
     }
 }
 
-/// Output of evaluating a `query` entry point.
+/// Output of evaluating a plain `rel R` `query` entry point.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalOutput<S> {
     pub graph: RelGraph,
+    pub params: Vec<ParamValue<S>>,
+    pub return_type: Type,
+}
+
+/// One staged relation/row query extracted from a `query` entry point's return value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuerySlot {
+    pub graph: RelGraph,
+    pub row_type: RecordType,
+    pub cardinality: RowCardinality,
+}
+
+/// Payload for an enum variant inside a [`ResultTemplate`], in declaration/tuple order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnumTemplatePayload<S> {
+    Unit,
+    Tuple(Vec<ResultTemplate<S>>),
+    Struct(Vec<(String, ResultTemplate<S>)>),
+}
+
+/// Script-phase return value with embedded `rel`/`First`/`One` values replaced by query slot
+/// indices (`0..queries.len()`), matching the strict declaration-order execution sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResultTemplate<S> {
+    Scalar(S),
+    Unknown,
+    Unit,
+    Tuple(Vec<ResultTemplate<S>>),
+    List(Vec<ResultTemplate<S>>),
+    Struct {
+        struct_id: StructId,
+        fields: Vec<(String, ResultTemplate<S>)>,
+    },
+    Enum {
+        enum_id: EnumId,
+        variant: String,
+        payload: EnumTemplatePayload<S>,
+    },
+    Query(usize),
+}
+
+/// Output of evaluating a `query` entry point that may return any RPC-serializable value containing
+/// zero or more `rel`, `First<R>`, or `One<R>` values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalValueOutput<S> {
+    pub queries: Vec<QuerySlot>,
+    pub template: ResultTemplate<S>,
     pub params: Vec<ParamValue<S>>,
     pub return_type: Type,
 }
@@ -117,6 +167,42 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
                 nodes: state.rel_nodes,
                 root,
             },
+            params: state.params,
+            return_type: query.return_type.clone(),
+        })
+    }
+
+    /// Evaluates a named `query` entry point that may return any RPC-serializable value containing
+    /// zero or more `rel`, `First<R>`, or `One<R>` values, extracting embedded queries in strict
+    /// declaration/index order.
+    pub fn eval_query_value(
+        &self,
+        name: &str,
+        args: Vec<Value<R::Scalar>>,
+    ) -> Result<EvalValueOutput<R::Scalar>, RuntimeError> {
+        let Some(query) = self.module.queries.iter().find(|q| q.name == name) else {
+            return Err(RuntimeError::UnknownQuery(name.to_string()));
+        };
+        if args.len() != query.named_params.len() {
+            return Err(RuntimeError::WrongArgumentCount {
+                expected: query.named_params.len(),
+                found: args.len(),
+            });
+        }
+        let packed = pack_args(args);
+        let mut state = ExecState::new(self.module, self.runtime, self.budgets);
+        let val = state.run_body(&query.param, packed, &query.body, &query.locals)?;
+        let mut queries = Vec::new();
+        let template = extract_template(
+            val,
+            self.module,
+            &state.rel_nodes,
+            self.budgets.max_queries,
+            &mut queries,
+        )?;
+        Ok(EvalValueOutput {
+            queries,
+            template,
             params: state.params,
             return_type: query.return_type.clone(),
         })
@@ -902,6 +988,10 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 Ok(Value::Unit)
             }
             ExprIrKind::RelOp { base, op } => self.eval_rel_op(base, op, &expr.ty),
+            ExprIrKind::First(base) => {
+                self.eval_row_cardinality(base, RowCardinality::Optional, 1)
+            }
+            ExprIrKind::One(base) => self.eval_row_cardinality(base, RowCardinality::One, 2),
             ExprIrKind::Insert { base, source } => self.eval_insert(base, source),
             ExprIrKind::Update { base, updater } => self.eval_update(base, updater),
             ExprIrKind::Delete { base } => self.eval_delete(base),
@@ -1283,6 +1373,26 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
     }
 
     // ---- Modification operations ----
+
+    fn eval_row_cardinality(
+        &mut self,
+        base: &ExprIr,
+        cardinality: RowCardinality,
+        limit: u64,
+    ) -> EvalResult<R::Scalar> {
+        let bv = self.eval_expr(base)?;
+        let Value::Rel(input) = bv else {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`first`/`one` receiver was not a relation".to_string(),
+            )));
+        };
+        let row_ty = self.rel_nodes[input.0 as usize].row_type.clone();
+        let limited = self.push_rel(RelNodeKind::Limit { input, count: limit }, &row_ty)?;
+        Ok(Value::Row {
+            rel: limited,
+            cardinality,
+        })
+    }
 
     fn eval_insert(&mut self, base: &ExprIr, source: &InsertSourceIr) -> EvalResult<R::Scalar> {
         let bv = self.eval_expr(base)?;
@@ -1999,5 +2109,182 @@ fn collect_update_assignments(
         _ => Err(RuntimeError::InternalTypeError(format!(
             "`{op_name}` callback did not reduce to a chain of record updates on the target row"
         ))),
+    }
+}
+
+fn push_query_slot(
+    root: RelId,
+    cardinality: RowCardinality,
+    rel_nodes: &[RelNode],
+    max_queries: usize,
+    queries: &mut Vec<QuerySlot>,
+) -> Result<usize, RuntimeError> {
+    if queries.len() >= max_queries {
+        return Err(RuntimeError::QueryBudgetExceeded(max_queries));
+    }
+    let row_type = match &rel_nodes[root.0 as usize].row_type {
+        Type::Record(rec) => rec.clone(),
+        _ => RecordType::empty(),
+    };
+    let idx = queries.len();
+    queries.push(QuerySlot {
+        graph: RelGraph {
+            nodes: rel_nodes.to_vec(),
+            root,
+        },
+        row_type,
+        cardinality,
+    });
+    Ok(idx)
+}
+
+fn extract_template<S>(
+    val: Value<S>,
+    module: &CompiledModule,
+    rel_nodes: &[RelNode],
+    max_queries: usize,
+    queries: &mut Vec<QuerySlot>,
+) -> Result<ResultTemplate<S>, RuntimeError> {
+    match val {
+        Value::Scalar(s) => Ok(ResultTemplate::Scalar(s)),
+        Value::Unknown => Ok(ResultTemplate::Unknown),
+        Value::Unit => Ok(ResultTemplate::Unit),
+        Value::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(extract_template(item, module, rel_nodes, max_queries, queries)?);
+            }
+            Ok(ResultTemplate::Tuple(out))
+        }
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(extract_template(item, module, rel_nodes, max_queries, queries)?);
+            }
+            Ok(ResultTemplate::List(out))
+        }
+        Value::Struct {
+            struct_id,
+            mut fields,
+        } => {
+            let def = module
+                .structs
+                .iter()
+                .find(|s| s.id == struct_id)
+                .ok_or_else(|| {
+                    RuntimeError::InternalTypeError(format!("unknown StructId {}", struct_id.0))
+                })?;
+            let mut ordered = Vec::with_capacity(def.fields.len());
+            for fdef in &def.fields {
+                let fval = fields.remove(&fdef.name).ok_or_else(|| {
+                    RuntimeError::InternalTypeError(format!(
+                        "struct `{}` missing field `{}`",
+                        def.name, fdef.name
+                    ))
+                })?;
+                ordered.push((
+                    fdef.name.clone(),
+                    extract_template(fval, module, rel_nodes, max_queries, queries)?,
+                ));
+            }
+            Ok(ResultTemplate::Struct {
+                struct_id,
+                fields: ordered,
+            })
+        }
+        Value::Enum {
+            enum_id,
+            variant,
+            payload,
+        } => {
+            let tpl_payload = match payload {
+                EnumPayload::Unit => EnumTemplatePayload::Unit,
+                EnumPayload::Tuple(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(extract_template(
+                            item,
+                            module,
+                            rel_nodes,
+                            max_queries,
+                            queries,
+                        )?);
+                    }
+                    EnumTemplatePayload::Tuple(out)
+                }
+                EnumPayload::Struct(mut fields) => {
+                    let def = module
+                        .enums
+                        .iter()
+                        .find(|e| e.id == enum_id)
+                        .ok_or_else(|| {
+                            RuntimeError::InternalTypeError(format!(
+                                "unknown EnumId {}",
+                                enum_id.0
+                            ))
+                        })?;
+                    let vdef = def
+                        .variants
+                        .iter()
+                        .find(|v| v.name == variant)
+                        .ok_or_else(|| {
+                            RuntimeError::InternalTypeError(format!(
+                                "enum `{}` missing variant `{variant}`",
+                                def.name
+                            ))
+                        })?;
+                    let mut ordered = Vec::new();
+                    if let EnumVariantKind::Struct(fdefs) = &vdef.kind {
+                        for fdef in fdefs {
+                            let fval = fields.remove(&fdef.name).ok_or_else(|| {
+                                RuntimeError::InternalTypeError(format!(
+                                    "variant `{}::{variant}` missing field `{}`",
+                                    def.name, fdef.name
+                                ))
+                            })?;
+                            ordered.push((
+                                fdef.name.clone(),
+                                extract_template(
+                                    fval,
+                                    module,
+                                    rel_nodes,
+                                    max_queries,
+                                    queries,
+                                )?,
+                            ));
+                        }
+                    }
+                    EnumTemplatePayload::Struct(ordered)
+                }
+            };
+            Ok(ResultTemplate::Enum {
+                enum_id,
+                variant,
+                payload: tpl_payload,
+            })
+        }
+        Value::Rel(root) => {
+            let idx = push_query_slot(
+                root,
+                RowCardinality::Many,
+                rel_nodes,
+                max_queries,
+                queries,
+            )?;
+            Ok(ResultTemplate::Query(idx))
+        }
+        Value::Row { rel, cardinality } => {
+            let idx = push_query_slot(rel, cardinality, rel_nodes, max_queries, queries)?;
+            Ok(ResultTemplate::Query(idx))
+        }
+        Value::Ptr(_)
+        | Value::Mod(_)
+        | Value::Fn(_)
+        | Value::Builtin(_)
+        | Value::EnumTupleCtor { .. }
+        | Value::Closure(_)
+        | Value::Callback(_) => Err(RuntimeError::InternalTypeError(
+            "query returned a non-serializable value".to_string(),
+        )),
     }
 }

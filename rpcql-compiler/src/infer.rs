@@ -23,6 +23,8 @@ pub enum InfType {
     },
     Record(BTreeMap<String, InfType>),
     Rel(Box<InfType>),
+    First(Box<InfType>),
+    One(Box<InfType>),
     Mod(Box<InfType>),
     Ptr(Box<InfType>),
     Fn {
@@ -68,6 +70,14 @@ impl InfType {
         InfType::Rel(Box::new(inner))
     }
 
+    pub fn first(inner: InfType) -> Self {
+        InfType::First(Box::new(inner))
+    }
+
+    pub fn one(inner: InfType) -> Self {
+        InfType::One(Box::new(inner))
+    }
+
     pub fn mod_ty(inner: InfType) -> Self {
         InfType::Mod(Box::new(inner))
     }
@@ -96,6 +106,8 @@ impl InfType {
                     .collect(),
             ),
             Type::Rel(r) => InfType::rel(Self::from_core(r)),
+            Type::First(r) => InfType::first(Self::from_core(r)),
+            Type::One(r) => InfType::one(Self::from_core(r)),
             Type::Mod(t) => InfType::mod_ty(Self::from_core(t)),
             Type::Ptr(t) => InfType::Ptr(Box::new(Self::from_core(t))),
             Type::Fn { param, ret } => InfType::Fn {
@@ -123,6 +135,8 @@ impl InfType {
             InfType::Maybe(t) => InfType::maybe(t.substitute_params(args)),
             InfType::List(t) => InfType::list(t.substitute_params(args)),
             InfType::Rel(t) => InfType::rel(t.substitute_params(args)),
+            InfType::First(t) => InfType::first(t.substitute_params(args)),
+            InfType::One(t) => InfType::one(t.substitute_params(args)),
             InfType::Mod(t) => InfType::mod_ty(t.substitute_params(args)),
             InfType::Ptr(t) => InfType::Ptr(Box::new(t.substitute_params(args))),
             InfType::Tuple(ts) => {
@@ -201,6 +215,8 @@ impl TypeCtx {
             InfType::Maybe(t) => InfType::maybe(self.deep_resolve(&t)),
             InfType::List(t) => InfType::list(self.deep_resolve(&t)),
             InfType::Rel(t) => InfType::rel(self.deep_resolve(&t)),
+            InfType::First(t) => InfType::first(self.deep_resolve(&t)),
+            InfType::One(t) => InfType::one(self.deep_resolve(&t)),
             InfType::Mod(t) => InfType::mod_ty(self.deep_resolve(&t)),
             InfType::Ptr(t) => InfType::Ptr(Box::new(self.deep_resolve(&t))),
             InfType::Tuple(ts) => {
@@ -240,6 +256,8 @@ impl TypeCtx {
             InfType::Maybe(t)
             | InfType::List(t)
             | InfType::Rel(t)
+            | InfType::First(t)
+            | InfType::One(t)
             | InfType::Mod(t)
             | InfType::Ptr(t) => self.occurs(var, &t),
             InfType::Tuple(ts) => ts.iter().any(|t| self.occurs(var, t)),
@@ -280,6 +298,8 @@ impl TypeCtx {
             (InfType::Maybe(x), InfType::Maybe(y)) => self.unify(&x, &y),
             (InfType::List(x), InfType::List(y)) => self.unify(&x, &y),
             (InfType::Rel(x), InfType::Rel(y)) => self.unify(&x, &y),
+            (InfType::First(x), InfType::First(y)) => self.unify(&x, &y),
+            (InfType::One(x), InfType::One(y)) => self.unify(&x, &y),
             (InfType::Mod(x), InfType::Mod(y)) => self.unify(&x, &y),
             (InfType::Ptr(x), InfType::Ptr(y)) => self.unify(&x, &y),
             (InfType::Tuple(xs), InfType::Tuple(ys)) if xs.len() == ys.len() => {
@@ -492,6 +512,8 @@ impl TypeCtx {
                 Ok(Type::Record(RecordType::new(fields)))
             }
             InfType::Rel(r) => Ok(Type::rel(self.to_core_inner(r)?)),
+            InfType::First(r) => Ok(Type::first(self.to_core_inner(r)?)),
+            InfType::One(r) => Ok(Type::one(self.to_core_inner(r)?)),
             InfType::Mod(t) => Ok(Type::mod_ty(self.to_core_inner(t)?)),
             InfType::Ptr(t) => Ok(Type::Ptr(Box::new(self.to_core_inner(t)?))),
             InfType::Fn { param, ret } => Ok(Type::Fn {
@@ -518,6 +540,8 @@ impl TypeCtx {
             InfType::Maybe(t) => InfType::maybe(self.peek_deep_resolve(t)),
             InfType::List(t) => InfType::list(self.peek_deep_resolve(t)),
             InfType::Rel(t) => InfType::rel(self.peek_deep_resolve(t)),
+            InfType::First(t) => InfType::first(self.peek_deep_resolve(t)),
+            InfType::One(t) => InfType::one(self.peek_deep_resolve(t)),
             InfType::Mod(t) => InfType::mod_ty(self.peek_deep_resolve(t)),
             InfType::Ptr(t) => InfType::Ptr(Box::new(self.peek_deep_resolve(t))),
             InfType::Tuple(ts) => {
@@ -602,6 +626,8 @@ impl fmt::Display for InfType {
                 write!(f, "}}")
             }
             InfType::Rel(r) => write!(f, "rel {r}"),
+            InfType::First(r) => write!(f, "First<{r}>"),
+            InfType::One(r) => write!(f, "One<{r}>"),
             InfType::Mod(t) => write!(f, "mod {t}"),
             InfType::Ptr(t) => write!(f, "*{t}"),
             InfType::Fn { param, ret } => write!(f, "fn({param}) -> {ret}"),

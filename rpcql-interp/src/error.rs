@@ -10,6 +10,7 @@ pub enum RuntimeError {
     CallDepthExceeded(usize),
     AstNodeBudgetExceeded(usize),
     ArenaBudgetExceeded(usize),
+    QueryBudgetExceeded(usize),
     DivisionByZero,
     NonExhaustiveMatch,
     HostError(String),
@@ -36,6 +37,9 @@ impl fmt::Display for RuntimeError {
             }
             Self::ArenaBudgetExceeded(max) => {
                 write!(f, "script pointer arena budget exceeded (limit: {max})")
+            }
+            Self::QueryBudgetExceeded(max) => {
+                write!(f, "query count budget exceeded (limit: {max})")
             }
             Self::DivisionByZero => write!(f, "division by zero"),
             Self::NonExhaustiveMatch => write!(f, "no match arm matched (internal error)"),

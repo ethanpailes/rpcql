@@ -5,6 +5,9 @@ pub mod subst;
 pub mod value;
 
 pub use error::RuntimeError;
-pub use eval::{Budgets, EvalModOutput, EvalOutput, Interpreter};
+pub use eval::{
+    Budgets, EnumTemplatePayload, EvalModOutput, EvalOutput, EvalValueOutput, Interpreter,
+    QuerySlot, ResultTemplate,
+};
 pub use mock::{MockRuntime, MockScalar};
 pub use value::{CallbackValue, CellId, Closure, EnumPayload, Ptr, Value};

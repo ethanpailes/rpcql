@@ -3,6 +3,7 @@ import com.sun.net.httpserver.HttpServer
 import rpcql.InventoryClient
 import rpcql.InventoryClient.InventoryFilter
 import rpcql.InventoryClient.InventorySort
+import rpcql.InventoryClient.NewMake
 import rpcql.InventoryClient.Patch
 import rpcql.InventoryClient.VehiclePatch
 import rpcql.SalesClient
@@ -112,16 +113,23 @@ private fun dispatch(exchange: HttpExchange, conn: Connection) {
                 val rawBody = String(exchange.requestBody.readAllBytes(), StandardCharsets.UTF_8)
                 val form = parseQuery(rawBody)
                 val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
-                if (parts.size == 3 && parts[0] == "vehicles") {
-                    val vehicleId = decodeComponent(parts[1])
-                    when (parts[2]) {
-                        "patch" -> handlePatch(exchange, conn, vehicleId, form)
-                        "test-drives" -> handleBookTestDrive(exchange, conn, vehicleId, form)
-                        "sell" -> handleSell(exchange, conn, vehicleId, form)
-                        else -> sendText(exchange, 404, "not found")
+                when {
+                    parts.size == 3 && parts[0] == "vehicles" -> {
+                        val vehicleId = decodeComponent(parts[1])
+                        when (parts[2]) {
+                            "patch" -> handlePatch(exchange, conn, vehicleId, form)
+                            "test-drives" -> handleBookTestDrive(exchange, conn, vehicleId, form)
+                            "sell" -> handleSell(exchange, conn, vehicleId, form)
+                            else -> sendText(exchange, 404, "not found")
+                        }
                     }
-                } else {
-                    sendText(exchange, 404, "not found")
+                    parts.size == 3 && parts[0] == "test-drives" && parts[2] == "delete" -> {
+                        handleDeleteTestDrive(exchange, conn, decodeComponent(parts[1]))
+                    }
+                    parts.size == 2 && parts[0] == "makes" && parts[1] == "import" -> {
+                        handleImportMakes(exchange, conn, form)
+                    }
+                    else -> sendText(exchange, 404, "not found")
                 }
             }
             else -> sendText(exchange, 405, "method not allowed")
@@ -329,14 +337,15 @@ private fun handleBookTestDrive(
             sendText(exchange, 409, "vehicle is not available")
             return@inTransaction false
         }
-        val customerId = UUID.randomUUID().toString()
+        val email = form["email"].orEmpty()
         val showroomClient = ShowroomClient(conn)
-        showroomClient.createCustomer(
-            customerId,
+        showroomClient.upsertCustomer(
+            UUID.randomUUID().toString(),
             form["name"].orEmpty(),
-            form["email"].orEmpty(),
+            email,
             phone,
         )
+        val customerId = showroomClient.getCustomerByEmail(email).first().id
         showroomClient.insertTestDrive(
             UUID.randomUUID().toString(),
             vehicleId,
@@ -376,14 +385,15 @@ private fun handleSell(
             sendText(exchange, 409, "vehicle is not available")
             return@inTransaction false
         }
-        val customerId = UUID.randomUUID().toString()
+        val email = form["email"].orEmpty()
         val showroomClient = ShowroomClient(conn)
-        showroomClient.createCustomer(
-            customerId,
+        showroomClient.upsertCustomer(
+            UUID.randomUUID().toString(),
             form["name"].orEmpty(),
-            form["email"].orEmpty(),
+            email,
             null,
         )
+        val customerId = showroomClient.getCustomerByEmail(email).first().id
         SalesClient(conn).recordSale(
             UUID.randomUUID().toString(),
             vehicleId,
@@ -398,6 +408,42 @@ private fun handleSell(
     if (sold) {
         sendRedirect(exchange, "/staff")
     }
+}
+
+private fun handleDeleteTestDrive(
+    exchange: HttpExchange,
+    conn: Connection,
+    testDriveId: String,
+) {
+    ShowroomClient(conn).deleteTestDrive(testDriveId)
+    sendRedirect(exchange, "/staff")
+}
+
+private fun handleImportMakes(
+    exchange: HttpExchange,
+    conn: Connection,
+    form: Map<String, String>,
+) {
+    val makes = ArrayList<NewMake>()
+    for (rawLine in form["rows"].orEmpty().lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty()) continue
+        val fields = line.split(',')
+        if (fields.size != 3) {
+            sendText(exchange, 400, "invalid make row: $line")
+            return
+        }
+        val makeId = fields[0].trim().toLongOrNull()
+        val name = fields[1].trim()
+        val country = fields[2].trim()
+        if (makeId == null || name.isEmpty() || country.isEmpty()) {
+            sendText(exchange, 400, "invalid make row: $line")
+            return
+        }
+        makes.add(NewMake(makeId, name, country))
+    }
+    InventoryClient(conn).importMakes(makes)
+    sendRedirect(exchange, "/staff")
 }
 
 private fun handleStaff(exchange: HttpExchange, conn: Connection, query: Map<String, String>) {
@@ -415,9 +461,9 @@ private fun handleStaff(exchange: HttpExchange, conn: Connection, query: Map<Str
 
     val body = buildString {
         append("<h1>Staff Dashboard</h1><h2>Scheduled Test Drives</h2>")
-        append("<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th></tr>")
+        append("<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th><th>Action</th></tr>")
         if (drives.isEmpty()) {
-            append("""<tr><td colspan="5">No scheduled test drives.</td></tr>""")
+            append("""<tr><td colspan="6">No scheduled test drives.</td></tr>""")
         } else {
             for (drive in drives) {
                 append(
@@ -425,7 +471,8 @@ private fun handleStaff(exchange: HttpExchange, conn: Connection, query: Map<Str
                         """<td><a href="/vehicles/${escape(drive.vehicleId)}">${drive.vehicleYear} ${escape(drive.make)} ${escape(drive.model)}</a></td>""" +
                         "<td>${escape(drive.customerName)} (${escape(drive.customerEmail)})</td>" +
                         "<td>${escape(drive.locationName)}</td>" +
-                        "<td>${escape(drive.salespersonName ?: "unassigned")}</td></tr>"
+                        "<td>${escape(drive.salespersonName ?: "unassigned")}</td>" +
+                        """<td><form method="post" action="/test-drives/${escape(drive.id)}/delete"><button type="submit">Delete</button></form></td></tr>"""
                 )
             }
         }
@@ -455,7 +502,10 @@ private fun handleStaff(exchange: HttpExchange, conn: Connection, query: Map<Str
                 )
             }
         }
-        append("</table>")
+        append(
+            """</table><h2>Import Makes</h2>""" +
+                """<form method="post" action="/makes/import"><textarea name="rows" rows="3" cols="32" placeholder="100,Rivian,USA&#10;101,Lucid,USA"></textarea><br><button type="submit">Import</button></form>"""
+        )
     }
     sendHtml(exchange, 200, renderPage("Staff Dashboard", body))
 }

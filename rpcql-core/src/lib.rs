@@ -35,5 +35,5 @@ pub use prune::{compute_needed_cols, expand_record};
 pub use span::{LineIndex, Span, Spanned};
 pub use types::{
     EnumDef, EnumId, EnumVariantDef, EnumVariantKind, FnId, LocalId, ModId, QueryId, RecordType,
-    RelId, RowId, ScalarType, StructDef, StructFieldDef, StructId, Type,
+    RelId, RowCardinality, RowId, ScalarType, StructDef, StructFieldDef, StructId, Type,
 };

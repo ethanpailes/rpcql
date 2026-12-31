@@ -80,6 +80,8 @@ pub struct InterfaceQuery {
     #[serde(default)]
     pub params: Vec<InterfaceField>,
     pub returns: InterfaceRecordType,
+    #[serde(default)]
+    pub return_type: Option<InterfaceType>,
 }
 
 impl InterfaceQuery {
@@ -146,6 +148,15 @@ pub struct InterfaceRecordType {
     pub fields: BTreeMap<String, InterfaceType>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowCardinality {
+    #[default]
+    Many,
+    Optional,
+    One,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InterfaceType {
@@ -178,6 +189,16 @@ pub enum InterfaceType {
     },
     TypeParam {
         name: String,
+    },
+    Record {
+        #[serde(default)]
+        fields: BTreeMap<String, InterfaceType>,
+    },
+    Rel {
+        #[serde(default)]
+        row: BTreeMap<String, InterfaceType>,
+        #[serde(default)]
+        cardinality: RowCardinality,
     },
 }
 

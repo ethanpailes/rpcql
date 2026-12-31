@@ -1,6 +1,6 @@
 use rpcql_core::{
-    BuiltinFn, EnumId, ExprIr, FnId, LocalId, ModPlan, PatternIr, QueryParamIr, RelId, ScalarIr,
-    StructId,
+    BuiltinFn, EnumId, ExprIr, FnId, LocalId, ModPlan, PatternIr, QueryParamIr, RelId,
+    RowCardinality, ScalarIr, StructId,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -36,6 +36,11 @@ pub enum Value<S> {
     },
     Ptr(Ptr),
     Rel(RelId),
+    /// Staged single-row query (`r.first()` or `r.one()`).
+    Row {
+        rel: RelId,
+        cardinality: RowCardinality,
+    },
     Mod(ModPlan),
     Fn(FnId),
     Builtin(BuiltinFn),

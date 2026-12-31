@@ -8,6 +8,7 @@ import {
   InventoryClient,
   InventorySort,
   type InventoryFilter,
+  type NewMake,
   type Patch,
   type Queryable,
 } from "./rpcql/inventory.ts";
@@ -343,18 +344,20 @@ async function handleBookTestDrive(
     if (lockRes.rows.length === 0) {
       return false;
     }
-    const customerId = randomUUID();
     const showroomClient = new ShowroomClient(client);
-    await showroomClient.createCustomer(
-      customerId,
+    const [upserted] = await showroomClient.upsertCustomer(
+      randomUUID(),
       form.get("name") ?? "",
       form.get("email") ?? "",
       phone,
     );
+    if (!upserted) {
+      throw new Error("upsertCustomer returned no row");
+    }
     await showroomClient.insertTestDrive(
       randomUUID(),
       vehicleId,
-      customerId,
+      upserted.id,
       null,
       form.get("scheduled_for") ?? "",
     );
@@ -390,18 +393,20 @@ async function handleSell(
     if (updated === 0) {
       return false;
     }
-    const customerId = randomUUID();
     const showroomClient = new ShowroomClient(client);
-    await showroomClient.createCustomer(
-      customerId,
+    const [upserted] = await showroomClient.upsertCustomer(
+      randomUUID(),
       form.get("name") ?? "",
       form.get("email") ?? "",
       null,
     );
+    if (!upserted) {
+      throw new Error("upsertCustomer returned no row");
+    }
     await new SalesClient(client).recordSale(
       randomUUID(),
       vehicleId,
-      customerId,
+      upserted.id,
       salespersonId,
       saleDollars * 100,
     );
@@ -413,6 +418,45 @@ async function handleSell(
     sendText(res, 409, "vehicle is not available");
     return;
   }
+  sendRedirect(res, "/staff");
+}
+
+async function handleDeleteTestDrive(
+  res: ServerResponse,
+  pool: PoolLike,
+  testDriveId: string,
+): Promise<void> {
+  await new ShowroomClient(pool).deleteTestDrive(testDriveId);
+  sendRedirect(res, "/staff");
+}
+
+async function handleImportMakes(
+  res: ServerResponse,
+  pool: PoolLike,
+  form: URLSearchParams,
+): Promise<void> {
+  const rawRows = form.get("rows") ?? "";
+  const makes: NewMake[] = [];
+  for (const line of rawRows.split(/\r?\n/)) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine) {
+      continue;
+    }
+    const fields = trimmedLine.split(",");
+    if (fields.length !== 3) {
+      sendText(res, 400, `invalid make row: ${trimmedLine}`);
+      return;
+    }
+    const makeId = parseOptionalInt(fields[0]!);
+    const makeName = fields[1]!.trim();
+    const country = fields[2]!.trim();
+    if (makeId === null || !makeName || !country) {
+      sendText(res, 400, `invalid make row: ${trimmedLine}`);
+      return;
+    }
+    makes.push({ id: makeId, name: makeName, country });
+  }
+  await new InventoryClient(pool).importMakes(makes);
   sendRedirect(res, "/staff");
 }
 
@@ -440,7 +484,7 @@ async function handleStaff(
 
   const driveRows =
     drives.length === 0
-      ? `<tr><td colspan="5">No scheduled test drives.</td></tr>`
+      ? `<tr><td colspan="6">No scheduled test drives.</td></tr>`
       : drives
           .map(
             (drive) =>
@@ -448,7 +492,8 @@ async function handleStaff(
               `<td><a href="/vehicles/${escapeHtml(drive.vehicle_id)}">${drive.vehicle_year} ${escapeHtml(drive.make)} ${escapeHtml(drive.model)}</a></td>` +
               `<td>${escapeHtml(drive.customer_name)} (${escapeHtml(drive.customer_email)})</td>` +
               `<td>${escapeHtml(drive.location_name)}</td>` +
-              `<td>${escapeHtml(drive.salesperson_name ?? "unassigned")}</td></tr>`,
+              `<td>${escapeHtml(drive.salesperson_name ?? "unassigned")}</td>` +
+              `<td><form method="post" action="/test-drives/${escapeHtml(drive.id)}/delete"><button type="submit">Delete</button></form></td></tr>`,
           )
           .join("");
 
@@ -477,12 +522,14 @@ async function handleStaff(
 
   const body =
     `<h1>Staff Dashboard</h1><h2>Scheduled Test Drives</h2>` +
-    `<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th></tr>${driveRows}</table>` +
+    `<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th><th>Action</th></tr>${driveRows}</table>` +
     `<h2>Salesperson Leaderboard</h2>` +
     `<p>Sort: <a href="/staff?sort=revenue">Revenue</a> | <a href="/staff?sort=deals">Deals</a> | <a href="/staff?sort=name">Name</a> | ${toggleLink}</p>` +
     `<table><tr><th>Name</th><th>Location</th><th>Deals</th><th>Revenue</th></tr>${boardRows}</table>` +
     `<h2>Recent Sales</h2>` +
-    `<table><tr><th>Sold At</th><th>Vehicle</th><th>Buyer</th><th>Salesperson</th><th>Price</th></tr>${saleRows}</table>`;
+    `<table><tr><th>Sold At</th><th>Vehicle</th><th>Buyer</th><th>Salesperson</th><th>Price</th></tr>${saleRows}</table>` +
+    `<h2>Import Makes</h2>` +
+    `<form method="post" action="/makes/import"><textarea name="rows" rows="3" cols="32" placeholder="100,Rivian,USA&#10;101,Lucid,USA"></textarea><br><button type="submit">Import</button></form>`;
   sendHtml(res, 200, renderPage("Staff Dashboard", body));
 }
 
@@ -521,6 +568,10 @@ export function createServer(pool: PoolLike): Server {
           } else {
             sendText(res, 404, "not found");
           }
+        } else if (parts.length === 3 && parts[0] === "test-drives" && parts[2] === "delete") {
+          await handleDeleteTestDrive(res, pool, decodeURIComponent(parts[1]!));
+        } else if (parts.length === 2 && parts[0] === "makes" && parts[1] === "import") {
+          await handleImportMakes(res, pool, form);
         } else {
           sendText(res, 404, "not found");
         }

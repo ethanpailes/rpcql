@@ -735,6 +735,9 @@ pub(super) fn format_py_type(
             }
         }
         InterfaceType::TypeParam { name } => Ok(name.clone()),
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+        ),
     }
 }
 
@@ -771,6 +774,11 @@ fn collect_type_params(ty: &InterfaceType, out: &mut BTreeSet<String>) {
             }
         }
         InterfaceType::Scalar { .. } | InterfaceType::Unit => {}
+        InterfaceType::Record { fields } | InterfaceType::Rel { row: fields, .. } => {
+            for f in fields.values() {
+                collect_type_params(f, out);
+            }
+        }
     }
 }
 

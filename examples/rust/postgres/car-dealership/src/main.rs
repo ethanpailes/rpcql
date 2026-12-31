@@ -2,7 +2,9 @@ mod http;
 mod rpcql;
 
 use http::{Request, Response, escape_html, read_request, write_response};
-use rpcql::inventory::{InventoryClient, InventoryFilter, InventorySort, Patch, VehiclePatch};
+use rpcql::inventory::{
+    InventoryClient, InventoryFilter, InventorySort, NewMake, Patch, VehiclePatch,
+};
 use rpcql::sales::{LeaderboardSort, SalesClient};
 use rpcql::showroom::ShowroomClient;
 use std::env;
@@ -110,6 +112,8 @@ async fn route(client: &mut tokio_postgres::Client, req: &Request) -> Result<Res
         ("POST", ["vehicles", id, "patch"]) => handle_patch(client, id, req).await,
         ("POST", ["vehicles", id, "test-drives"]) => handle_book_test_drive(client, id, req).await,
         ("POST", ["vehicles", id, "sell"]) => handle_sell(client, id, req).await,
+        ("POST", ["test-drives", id, "delete"]) => handle_delete_test_drive(client, id).await,
+        ("POST", ["makes", "import"]) => handle_import_makes(client, req).await,
         _ => Ok(Response::text(404, "Not Found", "not found")),
     }
 }
@@ -394,14 +398,18 @@ async fn handle_book_test_drive(
         return Ok(Response::text(409, "Conflict", "vehicle is not available"));
     }
 
-    let customer_id = Uuid::new_v4();
     let showroom_client = ShowroomClient::new(&tx);
-    if let Err(err) = showroom_client
-        .create_customer(customer_id, name, email, phone)
+    let mut customer_rows = match showroom_client
+        .upsert_customer(Uuid::new_v4(), name, email, phone)
         .await
     {
-        return Ok(Response::text(400, "Bad Request", err.to_string()));
-    }
+        Ok(rows) => rows,
+        Err(err) => return Ok(Response::text(400, "Bad Request", err.to_string())),
+    };
+    let customer_id = customer_rows
+        .pop()
+        .ok_or_else(|| "upsert_customer returned no row".to_string())?
+        .id;
     showroom_client
         .insert_test_drive(Uuid::new_v4(), vehicle_id, customer_id, None, scheduled_for)
         .await
@@ -448,14 +456,18 @@ async fn handle_sell(
         return Ok(Response::text(409, "Conflict", "vehicle is not available"));
     }
 
-    let customer_id = Uuid::new_v4();
     let showroom_client = ShowroomClient::new(&tx);
-    if let Err(err) = showroom_client
-        .create_customer(customer_id, name, email, None)
+    let mut customer_rows = match showroom_client
+        .upsert_customer(Uuid::new_v4(), name, email, None)
         .await
     {
-        return Ok(Response::text(400, "Bad Request", err.to_string()));
-    }
+        Ok(rows) => rows,
+        Err(err) => return Ok(Response::text(400, "Bad Request", err.to_string())),
+    };
+    let customer_id = customer_rows
+        .pop()
+        .ok_or_else(|| "upsert_customer returned no row".to_string())?
+        .id;
     SalesClient::new(&tx)
         .record_sale(
             Uuid::new_v4(),
@@ -471,6 +483,58 @@ async fn handle_sell(
         .await
         .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(Response::redirect("/staff"))
+}
+
+async fn handle_delete_test_drive(
+    client: &tokio_postgres::Client,
+    id: &str,
+) -> Result<Response, String> {
+    let Ok(test_drive_id) = Uuid::parse_str(id) else {
+        return Ok(Response::text(400, "Bad Request", "invalid test drive id"));
+    };
+    ShowroomClient::new(client)
+        .delete_test_drive(test_drive_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(Response::redirect("/staff"))
+}
+
+async fn handle_import_makes(
+    client: &tokio_postgres::Client,
+    req: &Request,
+) -> Result<Response, String> {
+    let raw_rows = req.form.get("rows").map(String::as_str).unwrap_or("");
+    let mut makes = Vec::new();
+    for line in raw_rows.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',');
+        let (Some(raw_id), Some(raw_name), Some(raw_country), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(Response::text(400, "Bad Request", "invalid make row"));
+        };
+        let Ok(make_id) = raw_id.trim().parse::<i64>() else {
+            return Ok(Response::text(400, "Bad Request", "invalid make id"));
+        };
+        let name = raw_name.trim();
+        let country = raw_country.trim();
+        if name.is_empty() || country.is_empty() {
+            return Ok(Response::text(400, "Bad Request", "invalid make row"));
+        }
+        makes.push(NewMake {
+            id: make_id,
+            name: name.to_string(),
+            country: country.to_string(),
+        });
+    }
+    InventoryClient::new(client)
+        .import_makes(makes)
+        .await
+        .map_err(|err| err.to_string())?;
     Ok(Response::redirect("/staff"))
 }
 
@@ -499,15 +563,15 @@ async fn handle_staff(client: &tokio_postgres::Client, req: &Request) -> Result<
 
     let mut body = String::from(
         "<h1>Staff Dashboard</h1><h2>Scheduled Test Drives</h2>\
-<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th></tr>",
+<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th><th>Action</th></tr>",
     );
     if drives.is_empty() {
-        body.push_str("<tr><td colspan=\"5\">No scheduled test drives.</td></tr>");
+        body.push_str("<tr><td colspan=\"6\">No scheduled test drives.</td></tr>");
     }
     for drive in &drives {
         let _ = write!(
             body,
-            "<tr><td>{}</td><td><a href=\"/vehicles/{}\">{} {} {}</a></td><td>{} ({})</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td><a href=\"/vehicles/{}\">{} {} {}</a></td><td>{} ({})</td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/test-drives/{}/delete\"><button type=\"submit\">Delete</button></form></td></tr>",
             escape_html(&drive.scheduled_for),
             drive.vehicle_id,
             drive.vehicle_year,
@@ -517,6 +581,7 @@ async fn handle_staff(client: &tokio_postgres::Client, req: &Request) -> Result<
             escape_html(&drive.customer_email),
             escape_html(&drive.location_name),
             escape_html(drive.salesperson_name.as_deref().unwrap_or("unassigned")),
+            drive.id,
         );
     }
     let toggle = if show_all {
@@ -560,6 +625,11 @@ async fn handle_staff(client: &tokio_postgres::Client, req: &Request) -> Result<
             format_dollars(sale.sale_price_cents),
         );
     }
-    body.push_str("</table>");
+    body.push_str(
+        "</table><h2>Import Makes</h2>\
+<form method=\"post\" action=\"/makes/import\">\
+<textarea name=\"rows\" rows=\"3\" cols=\"32\" placeholder=\"100,Rivian,USA&#10;101,Lucid,USA\"></textarea>\
+<br><button type=\"submit\">Import</button></form>",
+    );
     Ok(Response::html(page("Staff Dashboard", &body)))
 }

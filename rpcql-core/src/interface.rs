@@ -1,5 +1,10 @@
+use crate::types::RowCardinality;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+fn is_many(c: &RowCardinality) -> bool {
+    *c == RowCardinality::Many
+}
 
 /// Resolved public RPC interface emitted by `rpcqlc` for downstream code generators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +78,11 @@ pub struct InterfaceQuery {
     pub doc: Option<String>,
     pub params: Vec<InterfaceField>,
     pub returns: InterfaceRecordType,
+    /// Full materialized RPC return type for non-`rel` or single-row queries (e.g. `First<R>`,
+    /// `One<R>`, structs, enums, tuples, scalars, `Maybe`, `List`). Omitted (`None`) for plain
+    /// `rel R` queries, which use `returns` directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_type: Option<InterfaceType>,
 }
 
 impl InterfaceQuery {
@@ -164,5 +174,15 @@ pub enum InterfaceType {
     },
     TypeParam {
         name: String,
+    },
+    /// Anonymous record type (used inside composite query return types).
+    Record {
+        fields: BTreeMap<String, InterfaceType>,
+    },
+    /// Staged relation / single-row query embedded in a query return type or struct/enum field.
+    Rel {
+        row: BTreeMap<String, InterfaceType>,
+        #[serde(default, skip_serializing_if = "is_many")]
+        cardinality: RowCardinality,
     },
 }

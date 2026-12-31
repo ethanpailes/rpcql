@@ -104,65 +104,69 @@ pub fn emit_sql_wrappers_with_schema(
             .map(|(pname, _)| format!("to_jsonb({})", quote_ident(pname)))
             .collect();
 
-        let ret_fields = match &q.return_type {
-            Type::Rel(inner) => match inner.as_ref() {
-                Type::Record(r) => &r.fields,
-                _ => {
-                    return Err(DialectError(format!(
-                        "query `{}` return type is not a record",
-                        q.name
-                    )));
-                }
-            },
-            _ => {
-                return Err(DialectError(format!(
-                    "query `{}` return type is not a relation",
-                    q.name
-                )));
-            }
-        };
-
-        let ret_cols: Vec<String> = ret_fields
-            .iter()
-            .map(|(cname, cty)| format!("{} {}", quote_ident(cname), pg_sql_type(cty)))
-            .collect();
-        let extract_cols: Vec<String> = ret_fields
-            .iter()
-            .map(|(cname, cty)| {
-                let key_lit = format!("'{}'", cname.replace('\'', "''"));
-                let base = cty.unwrap_maybe();
-                if matches!(base, Type::Scalar(s) if s.as_str() == "jsonb") {
-                    format!("(_row->{key_lit}) AS {}", quote_ident(cname))
-                } else {
-                    format!(
-                        "(_row->>{key_lit})::{} AS {}",
-                        pg_sql_type(cty),
-                        quote_ident(cname)
-                    )
-                }
-            })
-            .collect();
-
         let q_lit = format!("'{}'", q.name.replace('\'', "''"));
         let args_array = format!("jsonb_build_array({})", arg_exprs.join(", "));
-        let _ = writeln!(
-            out,
-            "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
-             RETURNS TABLE ({})\n\
-             LANGUAGE sql\n\
-             STABLE\n\
-             AS $$\n    \
-                 SELECT {}\n    \
-                 FROM rpcql._exec({mod_lit}, {hash_lit}, {q_lit}, {args_array}) AS _row;\n\
-             $$;\n",
-            params_sql.join(", "),
-            ret_cols.join(", "),
-            if extract_cols.is_empty() {
-                "1 AS \"__empty\"".to_string()
-            } else {
-                extract_cols.join(", ")
+
+        match &q.return_type {
+            Type::Rel(inner) if matches!(inner.as_ref(), Type::Record(_)) => {
+                let Type::Record(r) = inner.as_ref() else {
+                    unreachable!()
+                };
+                let ret_fields = &r.fields;
+                let ret_cols: Vec<String> = ret_fields
+                    .iter()
+                    .map(|(cname, cty)| format!("{} {}", quote_ident(cname), pg_sql_type(cty)))
+                    .collect();
+                let extract_cols: Vec<String> = ret_fields
+                    .iter()
+                    .map(|(cname, cty)| {
+                        let key_lit = format!("'{}'", cname.replace('\'', "''"));
+                        let base = cty.unwrap_maybe();
+                        if matches!(base, Type::Scalar(s) if s.as_str() == "jsonb") {
+                            format!("(_row->{key_lit}) AS {}", quote_ident(cname))
+                        } else {
+                            format!(
+                                "(_row->>{key_lit})::{} AS {}",
+                                pg_sql_type(cty),
+                                quote_ident(cname)
+                            )
+                        }
+                    })
+                    .collect();
+
+                let _ = writeln!(
+                    out,
+                    "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
+                     RETURNS TABLE ({})\n\
+                     LANGUAGE sql\n\
+                     STABLE\n\
+                     AS $$\n    \
+                         SELECT {}\n    \
+                         FROM rpcql._exec({mod_lit}, {hash_lit}, {q_lit}, {args_array}) AS _row;\n\
+                     $$;\n",
+                    params_sql.join(", "),
+                    ret_cols.join(", "),
+                    if extract_cols.is_empty() {
+                        "1 AS \"__empty\"".to_string()
+                    } else {
+                        extract_cols.join(", ")
+                    }
+                );
             }
-        );
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "CREATE OR REPLACE FUNCTION {fn_name}({})\n\
+                     RETURNS JSONB\n\
+                     LANGUAGE sql\n\
+                     STABLE\n\
+                     AS $$\n    \
+                         SELECT rpcql._exec_value({mod_lit}, {hash_lit}, {q_lit}, {args_array});\n\
+                     $$;\n",
+                    params_sql.join(", "),
+                );
+            }
+        }
     }
 
     for m in &module.modifications {

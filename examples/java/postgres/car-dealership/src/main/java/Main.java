@@ -14,6 +14,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -132,6 +133,15 @@ public final class Main {
                         case "sell" -> handleSell(exchange, conn, vehicleId, form);
                         default -> sendText(exchange, 404, "not found");
                     }
+                } else if (parts.length == 3 && "test-drives".equals(parts[0]) && "delete".equals(parts[2])) {
+                    String testDriveId = decodeComponent(parts[1]);
+                    if (testDriveId.isEmpty()) {
+                        sendText(exchange, 404, "not found");
+                    } else {
+                        handleDeleteTestDrive(exchange, conn, testDriveId);
+                    }
+                } else if (parts.length == 2 && "makes".equals(parts[0]) && "import".equals(parts[1])) {
+                    handleImportMakes(exchange, conn, form);
                 } else {
                     sendText(exchange, 404, "not found");
                 }
@@ -371,13 +381,12 @@ public final class Main {
                     }
                 }
             }
-            String customerId = UUID.randomUUID().toString();
             ShowroomClient showroomClient = new ShowroomClient(conn);
-            showroomClient.createCustomer(
-                    customerId,
+            String customerId = showroomClient.upsertCustomer(
+                    UUID.randomUUID().toString(),
                     form.getOrDefault("name", ""),
                     form.getOrDefault("email", ""),
-                    phone);
+                    phone).getFirst().id();
             showroomClient.insertTestDrive(
                     UUID.randomUUID().toString(),
                     vehicleId,
@@ -417,13 +426,12 @@ public final class Main {
                 sendText(exchange, 409, "vehicle is not available");
                 return;
             }
-            String customerId = UUID.randomUUID().toString();
             ShowroomClient showroomClient = new ShowroomClient(conn);
-            showroomClient.createCustomer(
-                    customerId,
+            String customerId = showroomClient.upsertCustomer(
+                    UUID.randomUUID().toString(),
                     form.getOrDefault("name", ""),
                     form.getOrDefault("email", ""),
-                    null);
+                    null).getFirst().id();
             new SalesClient(conn).recordSale(
                     UUID.randomUUID().toString(),
                     vehicleId,
@@ -439,6 +447,54 @@ public final class Main {
             }
             conn.setAutoCommit(true);
         }
+        sendRedirect(exchange, "/staff");
+    }
+
+    private static void handleDeleteTestDrive(
+            HttpExchange exchange, Connection conn, String testDriveId)
+            throws IOException, SQLException {
+        UUID parsedId;
+        try {
+            parsedId = UUID.fromString(testDriveId);
+        } catch (IllegalArgumentException ignored) {
+            sendText(exchange, 400, "invalid test drive id");
+            return;
+        }
+        new ShowroomClient(conn).deleteTestDrive(parsedId.toString());
+        sendRedirect(exchange, "/staff");
+    }
+
+    private static void handleImportMakes(
+            HttpExchange exchange, Connection conn, Map<String, String> form)
+            throws IOException, SQLException {
+        String rawRows = form.getOrDefault("rows", "");
+        List<InventoryClient.NewMake> makes = new ArrayList<>();
+        for (String rawLine : rawRows.split("\\r?\\n")) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            String[] fields = line.split(",", -1);
+            if (fields.length != 3) {
+                sendText(exchange, 400, "invalid make row: expected id,name,country");
+                return;
+            }
+            long makeId;
+            try {
+                makeId = Long.parseLong(fields[0].trim());
+            } catch (NumberFormatException ignored) {
+                sendText(exchange, 400, "invalid make id");
+                return;
+            }
+            String makeName = fields[1].trim();
+            String country = fields[2].trim();
+            if (makeName.isEmpty() || country.isEmpty()) {
+                sendText(exchange, 400, "invalid make row: name and country must be non-empty");
+                return;
+            }
+            makes.add(new InventoryClient.NewMake(makeId, makeName, country));
+        }
+        new InventoryClient(conn).importMakes(makes);
         sendRedirect(exchange, "/staff");
     }
 
@@ -464,9 +520,9 @@ public final class Main {
         StringBuilder body = new StringBuilder();
         body.append("<h1>Staff Dashboard</h1><h2>Scheduled Test Drives</h2>")
                 .append("<table><tr><th>When</th><th>Vehicle</th><th>Customer</th>")
-                .append("<th>Location</th><th>Salesperson</th></tr>");
+                .append("<th>Location</th><th>Salesperson</th><th>Action</th></tr>");
         if (drives.isEmpty()) {
-            body.append("<tr><td colspan=\"5\">No scheduled test drives.</td></tr>");
+            body.append("<tr><td colspan=\"6\">No scheduled test drives.</td></tr>");
         } else {
             for (ListTestDrivesRow drive : drives) {
                 body.append("<tr><td>").append(escape(drive.scheduledFor()))
@@ -477,6 +533,9 @@ public final class Main {
                         .append(" (").append(escape(drive.customerEmail())).append(")")
                         .append("</td><td>").append(escape(drive.locationName()))
                         .append("</td><td>").append(escape(drive.salespersonName() != null ? drive.salespersonName() : "unassigned"))
+                        .append("</td><td><form method=\"post\" action=\"/test-drives/")
+                        .append(escape(drive.id()))
+                        .append("/delete\"><button type=\"submit\">Delete</button></form>")
                         .append("</td></tr>");
             }
         }
@@ -511,7 +570,10 @@ public final class Main {
                         .append("</td></tr>");
             }
         }
-        body.append("</table>");
+        body.append("</table><h2>Import Makes</h2>")
+                .append("<form method=\"post\" action=\"/makes/import\">")
+                .append("<textarea name=\"rows\" rows=\"3\" cols=\"32\" placeholder=\"100,Rivian,USA&#10;101,Lucid,USA\"></textarea>")
+                .append("<br><button type=\"submit\">Import</button></form>");
         sendHtml(exchange, 200, renderPage("Staff Dashboard", body.toString()));
     }
 

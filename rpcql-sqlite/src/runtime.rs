@@ -1,9 +1,11 @@
 use crate::dialect::{introspect_connection, SqliteDialect};
 use rpcql_core::{
     BinOp, CompiledModule, Dialect, DialectError, HostRuntime, Literal, ParamBinding, ParamShape,
-    ParamValue, SchemaMismatchError, SqlQuery, Type, UnOp, FORMAT_VERSION,
+    ParamValue, RowCardinality, SchemaMismatchError, SqlQuery, Type, UnOp, FORMAT_VERSION,
 };
-use rpcql_interp::{Budgets, Interpreter, RuntimeError, Value};
+use rpcql_interp::{
+    Budgets, EnumTemplatePayload, Interpreter, ResultTemplate, RuntimeError, Value,
+};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
@@ -321,6 +323,56 @@ impl<'a> SqliteRunner<'a> {
         Ok(QueryExecution { sql, rows })
     }
 
+    /// Executes any `query` entry point (including `First<R>`, `One<R>`, scalars, `Maybe`,
+    /// structs, enums, tuples, and lists) by running embedded queries in declaration/index order
+    /// and materializing the result as JSON.
+    pub fn execute_value(
+        &self,
+        module: &CompiledModule,
+        query: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<serde_json::Value, SqliteError> {
+        Ok(self.execute_value_with_sql(module, query, args)?.1)
+    }
+
+    /// Same as [`Self::execute_value`], also returning the SQL strings executed in order.
+    pub fn execute_value_with_sql(
+        &self,
+        module: &CompiledModule,
+        query: &str,
+        args: Vec<Value<SqliteScalar>>,
+    ) -> Result<(Vec<String>, serde_json::Value), SqliteError> {
+        self.ensure_verified(module)?;
+        let interp = Interpreter::new(module, &SqliteRuntime).with_budgets(self.budgets);
+        let eval_out = interp.eval_query_value(query, args)?;
+        let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+
+        let mut executed_sql = Vec::with_capacity(eval_out.queries.len());
+        let mut slot_results = Vec::with_capacity(eval_out.queries.len());
+        for slot in &eval_out.queries {
+            let SqlQuery {
+                sql,
+                param_bindings,
+            } = SqliteDialect.lower_to_sql(&slot.graph, &shapes)?;
+            let bound_vals = bind_params(&eval_out.params, &param_bindings)?;
+            let col_specs: Vec<(String, Type)> = slot
+                .row_type
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let rows = query_rows(self.conn, &sql, &bound_vals, &col_specs)?;
+            let json_rows: Vec<serde_json::Value> =
+                rows.into_iter().map(sqlite_row_to_json).collect();
+            let materialized = apply_cardinality(query, slot.cardinality, json_rows)?;
+            executed_sql.push(sql);
+            slot_results.push(materialized);
+        }
+
+        let value = render_sqlite_template(&eval_out.template, &slot_results)?;
+        Ok((executed_sql, value))
+    }
+
     /// Executes a `modify` entry point returning the affected-row count (`mod int`).
     pub fn execute_mod_count(
         &self,
@@ -516,4 +568,107 @@ fn decode_value(raw: rusqlite::types::Value, expected: &Type) -> Result<Value<Sq
         }
     };
     Ok(Value::Scalar(scalar))
+}
+
+fn sqlite_scalar_to_json(scalar: &SqliteScalar) -> serde_json::Value {
+    match scalar {
+        SqliteScalar::Bool(b) => serde_json::Value::Bool(*b),
+        SqliteScalar::Int(i) => serde_json::Value::Number((*i).into()),
+        SqliteScalar::Real(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        SqliteScalar::Text(t) => serde_json::Value::String(t.clone()),
+        SqliteScalar::Blob(b) => serde_json::Value::String(crate::ffi::encode_base64(b)),
+    }
+}
+
+fn sqlite_row_to_json(row: SqliteRow) -> serde_json::Value {
+    let mut obj = serde_json::Map::with_capacity(row.len());
+    for (k, v) in row {
+        let jv = match v {
+            Value::Scalar(s) => sqlite_scalar_to_json(&s),
+            _ => serde_json::Value::Null,
+        };
+        obj.insert(k, jv);
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn apply_cardinality(
+    query: &str,
+    cardinality: RowCardinality,
+    mut rows: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, SqliteError> {
+    match cardinality {
+        RowCardinality::Many => Ok(serde_json::Value::Array(rows)),
+        RowCardinality::Optional => Ok(if rows.is_empty() {
+            serde_json::Value::Null
+        } else {
+            rows.swap_remove(0)
+        }),
+        RowCardinality::One => match rows.len() {
+            0 => Err(SqliteError::Decode(format!(
+                "query `{query}`: `one()` expected exactly 1 row, got 0"
+            ))),
+            1 => Ok(rows.swap_remove(0)),
+            _ => Err(SqliteError::Decode(format!(
+                "query `{query}`: `one()` expected exactly 1 row, got more than 1"
+            ))),
+        },
+    }
+}
+
+fn render_sqlite_template(
+    tpl: &ResultTemplate<SqliteScalar>,
+    slots: &[serde_json::Value],
+) -> Result<serde_json::Value, SqliteError> {
+    match tpl {
+        ResultTemplate::Scalar(s) => Ok(sqlite_scalar_to_json(s)),
+        ResultTemplate::Unknown | ResultTemplate::Unit => Ok(serde_json::Value::Null),
+        ResultTemplate::Tuple(items) | ResultTemplate::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(render_sqlite_template(item, slots)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        ResultTemplate::Struct { fields, .. } => {
+            let mut obj = serde_json::Map::with_capacity(fields.len());
+            for (k, v) in fields {
+                obj.insert(k.clone(), render_sqlite_template(v, slots)?);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        ResultTemplate::Enum {
+            variant, payload, ..
+        } => match payload {
+            EnumTemplatePayload::Unit => Ok(serde_json::Value::String(variant.clone())),
+            EnumTemplatePayload::Tuple(items) => {
+                let inner = if items.len() == 1 {
+                    render_sqlite_template(&items[0], slots)?
+                } else {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(render_sqlite_template(item, slots)?);
+                    }
+                    serde_json::Value::Array(out)
+                };
+                let mut obj = serde_json::Map::new();
+                obj.insert(variant.clone(), inner);
+                Ok(serde_json::Value::Object(obj))
+            }
+            EnumTemplatePayload::Struct(fields) => {
+                let mut inner = serde_json::Map::with_capacity(fields.len());
+                for (k, v) in fields {
+                    inner.insert(k.clone(), render_sqlite_template(v, slots)?);
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert(variant.clone(), serde_json::Value::Object(inner));
+                Ok(serde_json::Value::Object(obj))
+            }
+        },
+        ResultTemplate::Query(idx) => slots.get(*idx).cloned().ok_or_else(|| {
+            SqliteError::Decode(format!("missing materialized result for query slot {idx}"))
+        }),
+    }
 }

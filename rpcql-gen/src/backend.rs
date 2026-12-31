@@ -181,6 +181,11 @@ pub fn collect_foreign_modules(
 fn visit_type_modules(ty: &InterfaceType, current: &[String], out: &mut BTreeSet<Vec<String>>) {
     match ty {
         InterfaceType::Scalar { .. } | InterfaceType::Unit | InterfaceType::TypeParam { .. } => {}
+        InterfaceType::Record { fields } | InterfaceType::Rel { row: fields, .. } => {
+            for f in fields.values() {
+                visit_type_modules(f, current, out);
+            }
+        }
         InterfaceType::Maybe { inner } | InterfaceType::List { inner } => {
             visit_type_modules(inner, current, out);
         }

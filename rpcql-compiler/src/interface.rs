@@ -1,7 +1,8 @@
 use rpcql_core::{
     CompiledModule, EnumId, EnumVariantKind, InterfaceEnum, InterfaceField, InterfaceMod,
     InterfaceModReturn, InterfaceQuery, InterfaceRecordType, InterfaceSchema, InterfaceStruct,
-    InterfaceType, InterfaceVariant, InterfaceVariantKind, StructId, Type, FORMAT_VERSION,
+    InterfaceType, InterfaceVariant, InterfaceVariantKind, RowCardinality, StructId, Type,
+    FORMAT_VERSION,
 };
 use std::collections::BTreeSet;
 
@@ -95,22 +96,28 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         .queries
         .iter()
         .map(|q| {
-            let returns = match &q.return_type {
-                Type::Rel(inner) => match inner.as_ref() {
-                    Type::Record(r) => InterfaceRecordType {
-                        fields: r
-                            .fields
-                            .iter()
-                            .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
-                            .collect(),
-                    },
-                    _ => InterfaceRecordType {
+            let (returns, return_type) = match &q.return_type {
+                Type::Rel(inner) if matches!(inner.as_ref(), Type::Record(_)) => {
+                    let Type::Record(r) = inner.as_ref() else {
+                        unreachable!()
+                    };
+                    (
+                        InterfaceRecordType {
+                            fields: r
+                                .fields
+                                .iter()
+                                .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
+                                .collect(),
+                        },
+                        None,
+                    )
+                }
+                other => (
+                    InterfaceRecordType {
                         fields: Default::default(),
                     },
-                },
-                _ => InterfaceRecordType {
-                    fields: Default::default(),
-                },
+                    Some(to_interface_type(other, module)),
+                ),
             };
             InterfaceQuery {
                 module: q.module.clone(),
@@ -126,6 +133,7 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
                     })
                     .collect(),
                 returns,
+                return_type,
             }
         })
         .collect();
@@ -193,7 +201,13 @@ fn collect_reachable(
 ) {
     match ty {
         Type::Scalar(_) | Type::Unit | Type::TypeParam { .. } => {}
-        Type::Maybe(t) | Type::List(t) | Type::Rel(t) | Type::Mod(t) | Type::Ptr(t) => {
+        Type::Maybe(t)
+        | Type::List(t)
+        | Type::Rel(t)
+        | Type::First(t)
+        | Type::One(t)
+        | Type::Mod(t)
+        | Type::Ptr(t) => {
             collect_reachable(t, module, structs, enums);
         }
         Type::Tuple(ts) => {
@@ -289,9 +303,35 @@ fn to_interface_type(ty: &Type, module: &CompiledModule) -> InterfaceType {
             }
         }
         Type::TypeParam { name, .. } => InterfaceType::TypeParam { name: name.clone() },
-        // Records, rels, fns, and callbacks do not appear inside RPC params/fields.
+        Type::Record(r) => InterfaceType::Record {
+            fields: r
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
+                .collect(),
+        },
+        Type::Rel(inner) => interface_rel(inner, RowCardinality::Many, module),
+        Type::First(inner) => interface_rel(inner, RowCardinality::Optional, module),
+        Type::One(inner) => interface_rel(inner, RowCardinality::One, module),
+        // Fns, callbacks, mods, and pointers do not appear inside RPC interfaces.
         other => InterfaceType::Scalar {
             name: other.to_string(),
         },
     }
+}
+
+fn interface_rel(
+    inner: &Type,
+    cardinality: RowCardinality,
+    module: &CompiledModule,
+) -> InterfaceType {
+    let row = match inner {
+        Type::Record(r) => r
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
+            .collect(),
+        _ => Default::default(),
+    };
+    InterfaceType::Rel { row, cardinality }
 }

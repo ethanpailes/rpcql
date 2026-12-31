@@ -165,7 +165,7 @@ label { display: inline-block; margin-right: 0.75rem; margin-bottom: 0.4rem; }
 
 <h2>Scheduled Test Drives</h2>
 <table>
-  <tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th></tr>
+  <tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th><th>Action</th></tr>
   {{range .Drives}}
   <tr>
     <td>{{.ScheduledFor}}</td>
@@ -173,9 +173,10 @@ label { display: inline-block; margin-right: 0.75rem; margin-bottom: 0.4rem; }
     <td>{{.CustomerName}} ({{.CustomerEmail}})</td>
     <td>{{.LocationName}}</td>
     <td>{{optStr .SalespersonName "unassigned"}}</td>
+    <td><form method="post" action="/test-drives/{{.Id}}/delete"><button type="submit">Delete</button></form></td>
   </tr>
   {{else}}
-  <tr><td colspan="5">No scheduled test drives.</td></tr>
+  <tr><td colspan="6">No scheduled test drives.</td></tr>
   {{end}}
 </table>
 
@@ -198,6 +199,9 @@ label { display: inline-block; margin-right: 0.75rem; margin-bottom: 0.4rem; }
   <tr><td colspan="5">No sales yet.</td></tr>
   {{end}}
 </table>
+
+<h2>Import Makes</h2>
+<form method="post" action="/makes/import"><textarea name="rows" rows="3" cols="32" placeholder="100,Rivian,USA&#10;101,Lucid,USA"></textarea><br><button type="submit">Import</button></form>
 </body></html>
 {{end}}
 `
@@ -378,12 +382,22 @@ func newMux(db *sql.DB) *http.ServeMux {
 			http.Error(writer, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		customerID := newUUID()
+		email := req.FormValue("email")
 		showroomClient := showroom.NewClient(tx)
-		if _, err := showroomClient.CreateCustomer(reqCtx, customerID, req.FormValue("name"), req.FormValue("email"), phone); err != nil {
+		if _, err := showroomClient.UpsertCustomer(reqCtx, newUUID(), req.FormValue("name"), email, phone); err != nil {
 			http.Error(writer, err.Error(), http.StatusBadRequest)
 			return
 		}
+		customers, err := showroomClient.GetCustomerByEmail(reqCtx, email)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if len(customers) == 0 {
+			http.Error(writer, "customer not found after upsert", http.StatusInternalServerError)
+			return
+		}
+		customerID := customers[0].Id
 		if _, err := showroomClient.InsertTestDrive(reqCtx, newUUID(), vehicleID, customerID, nil, req.FormValue("scheduled_for")); err != nil {
 			http.Error(writer, err.Error(), http.StatusInternalServerError)
 			return
@@ -429,12 +443,22 @@ func newMux(db *sql.DB) *http.ServeMux {
 			http.Error(writer, "vehicle is not available", http.StatusConflict)
 			return
 		}
-		customerID := newUUID()
+		email := req.FormValue("email")
 		showroomClient := showroom.NewClient(tx)
-		if _, err := showroomClient.CreateCustomer(reqCtx, customerID, req.FormValue("name"), req.FormValue("email"), nil); err != nil {
+		if _, err := showroomClient.UpsertCustomer(reqCtx, newUUID(), req.FormValue("name"), email, nil); err != nil {
 			http.Error(writer, err.Error(), http.StatusBadRequest)
 			return
 		}
+		customers, err := showroomClient.GetCustomerByEmail(reqCtx, email)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if len(customers) == 0 {
+			http.Error(writer, "customer not found after upsert", http.StatusInternalServerError)
+			return
+		}
+		customerID := customers[0].Id
 		if _, err := sales.NewClient(tx).RecordSale(reqCtx, newUUID(), vehicleID, customerID, salespersonID, saleDollars*100); err != nil {
 			http.Error(writer, err.Error(), http.StatusInternalServerError)
 			return
@@ -444,6 +468,50 @@ func newMux(db *sql.DB) *http.ServeMux {
 			return
 		}
 		if err := tx.Commit(); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(writer, req, "/staff", http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("POST /test-drives/{id}/delete", func(writer http.ResponseWriter, req *http.Request) {
+		if _, err := showroom.NewClient(db).DeleteTestDrive(req.Context(), req.PathValue("id")); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(writer, req, "/staff", http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("POST /makes/import", func(writer http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		rows := []inventory.NewMake{}
+		for _, rawLine := range strings.Split(req.FormValue("rows"), "\n") {
+			trimmed := strings.TrimSpace(rawLine)
+			if trimmed == "" {
+				continue
+			}
+			parts := strings.Split(trimmed, ",")
+			if len(parts) != 3 {
+				http.Error(writer, "invalid row: expected id,name,country", http.StatusBadRequest)
+				return
+			}
+			makeID, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+			if err != nil {
+				http.Error(writer, "invalid make id", http.StatusBadRequest)
+				return
+			}
+			name := strings.TrimSpace(parts[1])
+			country := strings.TrimSpace(parts[2])
+			if name == "" || country == "" {
+				http.Error(writer, "invalid row: name and country are required", http.StatusBadRequest)
+				return
+			}
+			rows = append(rows, inventory.NewMake{Id: makeID, Name: name, Country: country})
+		}
+		if _, err := inventory.NewClient(db).ImportMakes(req.Context(), rows); err != nil {
 			http.Error(writer, err.Error(), http.StatusInternalServerError)
 			return
 		}

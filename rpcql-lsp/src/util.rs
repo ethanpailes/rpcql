@@ -93,7 +93,7 @@ pub fn is_valid_ident(name: &str) -> bool {
 pub const KEYWORDS: &[&str] = &[
     "break", "continue", "else", "enum", "false", "fn", "for", "if", "import", "in", "let",
     "match", "mod", "modify", "query", "rel", "return", "schema", "struct", "true", "type",
-    "typeof", "unknown", "var", "while", "Maybe", "List",
+    "typeof", "unknown", "var", "while", "Maybe", "List", "First", "One",
 ];
 
 pub const REL_OPS: &[(&str, &str, &str)] = &[
@@ -135,6 +135,8 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
         "Order rows by one or more sort keys.",
     ),
     ("limit", "limit(n: int) -> rel R", "Return at most `n` rows."),
+    ("first", "first() -> First<R>", "Return at most 1 row (lowered with `LIMIT 1`)."),
+    ("one", "one() -> One<R>", "Return exactly 1 row (lowered with `LIMIT 2`; errors if 0 or >1 rows match)."),
     ("offset", "offset(n: int) -> rel R", "Skip the first `n` rows."),
     ("distinct", "distinct() -> rel R", "Deduplicate identical rows."),
     ("union", "union(rhs: rel R) -> rel R", "Set union (deduplicated) with `rhs`."),

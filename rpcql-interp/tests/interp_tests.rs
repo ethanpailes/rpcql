@@ -430,6 +430,7 @@ query blowup() {
         max_call_depth: 16,
         max_ast_nodes: 200,
         max_arena_cells: 100,
+        ..Budgets::default()
     });
 
     assert_eq!(interp.eval_query("neg_lim", vec![int(-1)]), Err(RuntimeError::NegativeLimit(-1)));
@@ -557,9 +558,75 @@ fn alloc_loop() {
         max_call_depth: 16,
         max_ast_nodes: 1000,
         max_arena_cells: 5,
+        ..Budgets::default()
     });
     assert_eq!(
         tight.eval_fn("alloc_loop", Value::Unit),
         Err(RuntimeError::ArenaBudgetExceeded(5))
+    );
+}
+
+#[test]
+fn eval_query_value_preserves_declaration_order_and_enforces_query_budget() {
+    let src = r#"
+import schema::users;
+import schema::orders;
+
+struct Ordered {
+    z_first: rel { order_id: int },
+    m_second: First<{ id: int }>,
+    a_third: One<{ id: int }>,
+}
+
+query ordered() -> Ordered {
+    Ordered {
+        a_third: users.filter(\u -> u.id == 1).map(\u -> { id: u.id }).one(),
+        m_second: users.map(\u -> { id: u.id }).first(),
+        z_first: orders.map(\o -> { order_id: o.order_id }),
+    }
+}
+"#;
+    let m = compile_mod(src);
+    let interp = Interpreter::new(&m, &MockRuntime);
+    let out = interp.eval_query_value("ordered", vec![]).unwrap();
+    assert_eq!(out.queries.len(), 3);
+    assert_eq!(out.queries[0].cardinality, rpcql_core::RowCardinality::Many);
+    assert_eq!(out.queries[1].cardinality, rpcql_core::RowCardinality::Optional);
+    assert_eq!(out.queries[2].cardinality, rpcql_core::RowCardinality::One);
+
+    // Slot 0 must be `orders` (`z_first`), slots 1 and 2 must be `users`.
+    let slot_table = |idx: usize| -> String {
+        let graph = &out.queries[idx].graph;
+        let mut cur = graph.root;
+        loop {
+            match &graph.nodes[cur.0 as usize].kind {
+                RelNodeKind::Scan { table } => return table.clone(),
+                RelNodeKind::Filter { input, .. }
+                | RelNodeKind::Map { input, .. }
+                | RelNodeKind::Limit { input, .. } => cur = *input,
+                other => panic!("unexpected node: {other:?}"),
+            }
+        }
+    };
+    assert_eq!(slot_table(0), "orders");
+    assert_eq!(slot_table(1), "users");
+    assert_eq!(slot_table(2), "users");
+
+    match &out.template {
+        rpcql_interp::ResultTemplate::Struct { fields, .. } => {
+            assert_eq!(fields[0], ("z_first".to_string(), rpcql_interp::ResultTemplate::Query(0)));
+            assert_eq!(fields[1], ("m_second".to_string(), rpcql_interp::ResultTemplate::Query(1)));
+            assert_eq!(fields[2], ("a_third".to_string(), rpcql_interp::ResultTemplate::Query(2)));
+        }
+        other => panic!("expected struct template, got {other:?}"),
+    }
+
+    let tight = Interpreter::new(&m, &MockRuntime).with_budgets(Budgets {
+        max_queries: 2,
+        ..Budgets::default()
+    });
+    assert_eq!(
+        tight.eval_query_value("ordered", vec![]),
+        Err(RuntimeError::QueryBudgetExceeded(2))
     );
 }

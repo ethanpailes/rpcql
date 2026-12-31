@@ -235,6 +235,10 @@ pub enum ExprIrKind {
         base: Box<ExprIr>,
         op: RelOpIr,
     },
+    /// Converts `rel R` into a staged `First<R>` (0 or 1 row, lowered with `LIMIT 1`).
+    First(Box<ExprIr>),
+    /// Converts `rel R` into a staged `One<R>` (exactly 1 row, lowered with `LIMIT 2`).
+    One(Box<ExprIr>),
     Insert {
         base: Box<ExprIr>,
         source: InsertSourceIr,

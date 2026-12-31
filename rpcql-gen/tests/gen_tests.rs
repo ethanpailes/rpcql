@@ -996,3 +996,40 @@ modify add_returning(id: text, name: text, count: int) {
         );
     }
 }
+
+#[test]
+fn rejects_composite_and_single_row_query_returns() {
+    let dir = TempDir::new("composite_unsupported");
+    let ddl = dir.0.join("schema.sql");
+    let first_src = dir.0.join("first.rpcql");
+    let struct_src = dir.0.join("struct.rpcql");
+
+    fs::write(&ddl, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);").unwrap();
+    fs::write(
+        &first_src,
+        "import schema::items;\nquery get_item(id: int) -> First<{ id: int }> { items.filter(\\i -> i.id == id).map(\\i -> { id: i.id }).first() }\n",
+    )
+    .unwrap();
+    fs::write(
+        &struct_src,
+        "import schema::items;\nstruct Page { items: rel { id: int }, label: text }\nquery page() -> Page { Page { items: items.map(\\i -> { id: i.id }), label: \"ok\" } }\n",
+    )
+    .unwrap();
+
+    for src in [&first_src, &struct_src] {
+        let out = Command::new(rpcql_gen_bin())
+            .arg(src)
+            .args(["--dialect", "sqlite", "--lang", "rust", "--ddl"])
+            .arg(&ddl)
+            .arg("--rpcqlc")
+            .arg(rpcqlc_bin())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for {}", src.display());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("composite or single-row") && stderr.contains("not yet supported"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+}

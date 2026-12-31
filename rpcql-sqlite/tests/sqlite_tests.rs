@@ -820,3 +820,125 @@ fn sqlite_bulk_insert_empty_on_conflict_and_returning() {
     assert_eq!(lit_rows[0]["note"], Value::Unknown);
     assert_eq!(lit_rows[1]["note"], Value::Scalar(SqliteScalar::Text("ok".into())));
 }
+
+#[test]
+fn execute_value_first_one_maybe_and_composite_struct() {
+    let (conn, cat) = setup_db();
+    let src = r#"
+import schema::users;
+import schema::orders;
+
+enum Tag {
+    None,
+    Count(int),
+    Pair(int, text),
+    Meta { label: text, active: bool },
+}
+
+struct Dashboard {
+    z_orders: rel { order_id: int, amount: int },
+    owner: One<{ user_id: int, name: text }>,
+    maybe_top: First<{ order_id: int }>,
+    tag: Tag,
+}
+
+query find_user(id: int) -> First<{ user_id: int, name: text }> {
+    users.filter(\u -> u.user_id == id).map(\u -> { user_id: u.user_id, name: u.name }).first()
+}
+
+query require_active(flag: bool) -> One<{ user_id: int }> {
+    users.filter(\u -> u.active == flag).map(\u -> { user_id: u.user_id }).one()
+}
+
+query maybe_users(load: bool) {
+    if load {
+        users.sort(:user_id asc).map(\u -> { user_id: u.user_id })
+    } else {
+        unknown
+    }
+}
+
+query dashboard(id: int, tag_kind: int) -> Dashboard {
+    let tag = if tag_kind == 0 {
+        Tag::None
+    } else if tag_kind == 1 {
+        Tag::Count(3)
+    } else if tag_kind == 2 {
+        Tag::Pair(1, "hi")
+    } else {
+        Tag::Meta { label: "ok", active: true }
+    };
+    Dashboard {
+        owner: users.filter(\u -> u.user_id == id).map(\u -> { user_id: u.user_id, name: u.name }).one(),
+        maybe_top: orders.filter(\o -> o.user_id == id).sort(:amount desc).map(\o -> { order_id: o.order_id }).first(),
+        z_orders: orders.filter(\o -> o.user_id == id).sort(:order_id asc).map(\o -> { order_id: o.order_id, amount: o.amount }),
+        tag,
+    }
+}
+"#;
+    let compiled = compile(src, &cat, &SqliteDialect).unwrap();
+    let runner = SqliteRunner::new(&conn);
+
+    // `first()`: 0 rows -> null, 1 row -> object.
+    assert_eq!(
+        runner.execute_value(&compiled.module, "find_user", vec![int(999)]).unwrap(),
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        runner.execute_value(&compiled.module, "find_user", vec![int(1)]).unwrap(),
+        serde_json::json!({ "user_id": 1, "name": "alice" })
+    );
+
+    // `one()`: 1 row -> object (carol is the only inactive user), 2 rows -> error (alice & bob).
+    assert_eq!(
+        runner.execute_value(&compiled.module, "require_active", vec![bool_v(false)]).unwrap(),
+        serde_json::json!({ "user_id": 3 })
+    );
+    let many_err = runner
+        .execute_value(&compiled.module, "require_active", vec![bool_v(true)])
+        .unwrap_err()
+        .to_string();
+    assert!(many_err.contains("one()"), "{many_err}");
+
+    // `Maybe<rel R>` returning `unknown` executes 0 SQL queries.
+    let (sqls_empty, val_empty) = runner
+        .execute_value_with_sql(&compiled.module, "maybe_users", vec![bool_v(false)])
+        .unwrap();
+    assert!(sqls_empty.is_empty(), "{sqls_empty:?}");
+    assert_eq!(val_empty, serde_json::Value::Null);
+
+    // Composite struct executes `z_orders` (orders) before `owner` (users) before `maybe_top` (orders).
+    let (sqls, dash) = runner
+        .execute_value_with_sql(&compiled.module, "dashboard", vec![int(1), int(3)])
+        .unwrap();
+    assert_eq!(sqls.len(), 3, "{sqls:?}");
+    assert!(sqls[0].contains("orders"), "{}", sqls[0]);
+    assert!(sqls[1].contains("users"), "{}", sqls[1]);
+    assert!(sqls[2].contains("orders"), "{}", sqls[2]);
+    assert_eq!(
+        dash,
+        serde_json::json!({
+            "z_orders": [
+                { "order_id": 10, "amount": 100 },
+                { "order_id": 11, "amount": 50 }
+            ],
+            "owner": { "user_id": 1, "name": "alice" },
+            "maybe_top": { "order_id": 10 },
+            "tag": { "Meta": { "label": "ok", "active": true } }
+        })
+    );
+
+    // Enum unit / 1-tuple / 2-tuple representations.
+    assert_eq!(
+        runner.execute_value(&compiled.module, "dashboard", vec![int(1), int(0)]).unwrap()["tag"],
+        serde_json::json!("None")
+    );
+    assert_eq!(
+        runner.execute_value(&compiled.module, "dashboard", vec![int(1), int(1)]).unwrap()["tag"],
+        serde_json::json!({ "Count": 3 })
+    );
+    assert_eq!(
+        runner.execute_value(&compiled.module, "dashboard", vec![int(1), int(2)]).unwrap()["tag"],
+        serde_json::json!({ "Pair": [1, "hi"] })
+    );
+}

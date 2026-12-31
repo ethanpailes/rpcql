@@ -685,3 +685,45 @@ fn lowers_bulk_insert_to_valid_postgres_sql() {
     let empty_res = interp.eval_modify("bulk", empty_args).unwrap();
     assert!(rpcql_pg::sql::lower_mod(&empty_res.plan, &[]).unwrap().is_none());
 }
+
+#[test]
+fn emit_sql_wrappers_uses_jsonb_for_composite_and_single_row_queries() {
+    let ddl = "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL);";
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+import schema::users;
+
+struct Summary {
+    user: First<{ id: int }>,
+    label: text,
+}
+
+query list_users() {
+    users.map(\u -> { id: u.id, name: u.name })
+}
+
+query get_user(id: int) -> First<{ id: int }> {
+    users.filter(\u -> u.id == id).map(\u -> { id: u.id }).first()
+}
+
+query user_summary(id: int) -> Summary {
+    Summary {
+        user: users.filter(\u -> u.id == id).map(\u -> { id: u.id }).first(),
+        label: "ok",
+    }
+}
+"#;
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+    let sql = emit_sql_wrappers("my_app", &compiled.module).unwrap();
+
+    // Plain `rel R` stays on `RETURNS TABLE` + `rpcql._exec`.
+    assert!(sql.contains("CREATE OR REPLACE FUNCTION rpcql.\"list_users\"()"), "{sql}");
+    assert!(sql.contains("RETURNS TABLE ("), "{sql}");
+    assert!(sql.contains("rpcql._exec("), "{sql}");
+
+    // `First<R>` and composite struct emit `RETURNS JSONB` + `rpcql._exec_value` + `STABLE`.
+    assert!(sql.contains("RETURNS JSONB"), "{sql}");
+    assert!(sql.contains("rpcql._exec_value('my_app'"), "{sql}");
+    let exec_value_count = sql.matches("rpcql._exec_value(").count();
+    assert_eq!(exec_value_count, 2, "{sql}");
+}

@@ -16,6 +16,7 @@ from rpcql.inventory import (
     InventoryClient,
     InventoryFilter,
     InventorySort,
+    NewMake,
     PatchKeep,
     PatchSet,
     VehiclePatch,
@@ -111,6 +112,16 @@ def make_handler(conn: Any) -> type[BaseHTTPRequestHandler]:
                     if action == "sell":
                         self._handle_sell(vehicle_id, form)
                         return
+                if (
+                    len(parts) == 3
+                    and parts[0] == "test-drives"
+                    and parts[2] == "delete"
+                ):
+                    self._handle_delete_test_drive(parts[1])
+                    return
+                if len(parts) == 2 and parts[0] == "makes" and parts[1] == "import":
+                    self._handle_import_makes(form)
+                    return
                 self._send_text(HTTPStatus.NOT_FOUND, "not found")
             except Exception as exc:
                 self._send_text(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
@@ -339,14 +350,15 @@ def make_handler(conn: Any) -> type[BaseHTTPRequestHandler]:
                         conn.rollback()
                         self._send_text(HTTPStatus.CONFLICT, "vehicle is not available")
                         return
-                customer_id = str(uuid.uuid4())
+                email = first_param(form, "email")
                 showroom_client = ShowroomClient(conn)
-                showroom_client.create_customer(
-                    customer_id,
+                showroom_client.upsert_customer(
+                    str(uuid.uuid4()),
                     first_param(form, "name"),
-                    first_param(form, "email"),
+                    email,
                     phone,
                 )
+                customer_id = showroom_client.get_customer_by_email(email)[0].id
                 showroom_client.insert_test_drive(
                     str(uuid.uuid4()),
                     vehicle_id,
@@ -377,14 +389,15 @@ def make_handler(conn: Any) -> type[BaseHTTPRequestHandler]:
                     conn.rollback()
                     self._send_text(HTTPStatus.CONFLICT, "vehicle is not available")
                     return
-                customer_id = str(uuid.uuid4())
+                email = first_param(form, "email")
                 showroom_client = ShowroomClient(conn)
-                showroom_client.create_customer(
-                    customer_id,
+                showroom_client.upsert_customer(
+                    str(uuid.uuid4()),
                     first_param(form, "name"),
-                    first_param(form, "email"),
+                    email,
                     None,
                 )
+                customer_id = showroom_client.get_customer_by_email(email)[0].id
                 SalesClient(conn).record_sale(
                     str(uuid.uuid4()),
                     vehicle_id,
@@ -397,6 +410,31 @@ def make_handler(conn: Any) -> type[BaseHTTPRequestHandler]:
             except Exception:
                 conn.rollback()
                 raise
+            self._send_redirect("/staff")
+
+        def _handle_delete_test_drive(self, test_drive_id: str) -> None:
+            ShowroomClient(conn).delete_test_drive(test_drive_id)
+            self._send_redirect("/staff")
+
+        def _handle_import_makes(self, form: dict[str, list[str]]) -> None:
+            raw_rows = first_param(form, "rows")
+            makes: list[NewMake] = []
+            for raw_line in raw_rows.split("\n"):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                fields = line.split(",")
+                if len(fields) != 3:
+                    self._send_text(HTTPStatus.BAD_REQUEST, f"invalid line: {line}")
+                    return
+                make_id = parse_optional_int(fields[0])
+                name = fields[1].strip()
+                country = fields[2].strip()
+                if make_id is None or not name or not country:
+                    self._send_text(HTTPStatus.BAD_REQUEST, f"invalid line: {line}")
+                    return
+                makes.append(NewMake(id=make_id, name=name, country=country))
+            InventoryClient(conn).import_makes(makes)
             self._send_redirect("/staff")
 
         def _handle_staff(self, query: dict[str, list[str]]) -> None:
@@ -424,11 +462,13 @@ def make_handler(conn: Any) -> type[BaseHTTPRequestHandler]:
                     f"<td>{escape(drive.customer_name)} ({escape(drive.customer_email)})</td>"
                     f"<td>{escape(drive.location_name)}</td>"
                     f"<td>{escape(drive.salesperson_name or 'unassigned')}</td>"
+                    f"<td><form method=\"post\" action=\"/test-drives/{escape(str(drive.id))}/delete\">"
+                    "<button type=\"submit\">Delete</button></form></td>"
                     "</tr>"
                     for drive in drives
                 )
             else:
-                drive_rows = "<tr><td colspan=\"5\">No scheduled test drives.</td></tr>"
+                drive_rows = "<tr><td colspan=\"6\">No scheduled test drives.</td></tr>"
 
             toggle_link = (
                 f"<a href=\"/staff?sort={sort_key}\">Active only</a>"
@@ -462,7 +502,7 @@ def make_handler(conn: Any) -> type[BaseHTTPRequestHandler]:
                 "<h1>Staff Dashboard</h1>"
                 "<h2>Scheduled Test Drives</h2>"
                 "<table><tr><th>When</th><th>Vehicle</th><th>Customer</th>"
-                f"<th>Location</th><th>Salesperson</th></tr>{drive_rows}</table>"
+                f"<th>Location</th><th>Salesperson</th><th>Action</th></tr>{drive_rows}</table>"
                 "<h2>Salesperson Leaderboard</h2>"
                 "<p>Sort: <a href=\"/staff?sort=revenue\">Revenue</a> | "
                 "<a href=\"/staff?sort=deals\">Deals</a> | "
@@ -472,6 +512,11 @@ def make_handler(conn: Any) -> type[BaseHTTPRequestHandler]:
                 "<h2>Recent Sales</h2>"
                 "<table><tr><th>Sold At</th><th>Vehicle</th><th>Buyer</th>"
                 f"<th>Salesperson</th><th>Price</th></tr>{sale_rows}</table>"
+                "<h2>Import Makes</h2>"
+                "<form method=\"post\" action=\"/makes/import\">"
+                "<textarea name=\"rows\" rows=\"3\" cols=\"32\" "
+                "placeholder=\"100,Rivian,USA&#10;101,Lucid,USA\"></textarea><br>"
+                "<button type=\"submit\">Import</button></form>"
             )
             self._send_html(HTTPStatus.OK, render_page("Staff Dashboard", body))
 

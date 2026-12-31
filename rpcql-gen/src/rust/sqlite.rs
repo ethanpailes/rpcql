@@ -441,6 +441,9 @@ fn encode_expr(
                 .ok_or_else(|| format!("unbound type parameter `{name}`"))?;
             Ok(format!("{fn_v}({module_expr}, {ref_expr})?"))
         }
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+        ),
     }
 }
 

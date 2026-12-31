@@ -328,3 +328,89 @@ fn plans_bulk_insert_and_empty_noop() {
     );
     assert_eq!(plan.params.len(), 6);
 }
+
+#[test]
+fn plan_query_value_and_materialize_splices_slots_and_checks_cardinality() {
+    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL);";
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+import schema::items;
+
+struct Bundle {
+    exact: One<{ id: int }>,
+    opt: First<{ id: int }>,
+    all: rel { id: int, name: text },
+    tag: text,
+}
+
+query bundle() -> Bundle {
+    Bundle {
+        exact: items.map(\i -> { id: i.id }).one(),
+        opt: items.map(\i -> { id: i.id }).first(),
+        all: items.map(\i -> { id: i.id, name: i.name }),
+        tag: "v1",
+    }
+}
+
+query maybe_none(flag: bool) {
+    if flag { items.map(\i -> { id: i.id }) } else { unknown }
+}
+"#;
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let planner = MysqlPlanner::new();
+
+    let planned = planner
+        .plan_query_value_json(&compiled.module, "bundle", &json!([]))
+        .unwrap();
+    assert_eq!(planned.queries.len(), 3);
+    assert_eq!(planned.queries[0].cardinality, rpcql_core::RowCardinality::One);
+    assert_eq!(planned.queries[1].cardinality, rpcql_core::RowCardinality::Optional);
+    assert_eq!(planned.queries[2].cardinality, rpcql_core::RowCardinality::Many);
+    assert_eq!(
+        planned.template,
+        json!({
+            "exact": { "$rpcql_rel": 0 },
+            "opt": { "$rpcql_rel": 1 },
+            "all": { "$rpcql_rel": 2 },
+            "tag": "v1"
+        })
+    );
+
+    let materialized = planned
+        .materialize(
+            "bundle",
+            vec![
+                vec![json!({ "id": 1 })],
+                vec![],
+                vec![json!({ "id": 1, "name": "a" }), json!({ "id": 2, "name": "b" })],
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        materialized,
+        json!({
+            "exact": { "id": 1 },
+            "opt": null,
+            "all": [{ "id": 1, "name": "a" }, { "id": 2, "name": "b" }],
+            "tag": "v1"
+        })
+    );
+
+    // `One` errors on 0 rows and >1 rows.
+    assert!(planned.materialize("bundle", vec![vec![], vec![], vec![]]).is_err());
+    assert!(
+        planned
+            .materialize(
+                "bundle",
+                vec![vec![json!({"id": 1}), json!({"id": 2})], vec![], vec![]]
+            )
+            .is_err()
+    );
+
+    // 0-query branch returns `queries: []`.
+    let empty_plan = planner
+        .plan_query_value_json(&compiled.module, "maybe_none", &json!([false]))
+        .unwrap();
+    assert!(empty_plan.queries.is_empty());
+    assert_eq!(empty_plan.materialize("maybe_none", vec![]).unwrap(), serde_json::Value::Null);
+}

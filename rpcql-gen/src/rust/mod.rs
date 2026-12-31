@@ -322,6 +322,9 @@ pub(super) fn format_rust_type(
             }
         }
         InterfaceType::TypeParam { name } => Ok(rust_ident(name)),
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+        ),
     }
 }
 
@@ -513,7 +516,9 @@ fn collect_direct_refs(ty: &InterfaceType, out: &mut HashSet<TypeKey>) {
         InterfaceType::List { .. }
         | InterfaceType::Scalar { .. }
         | InterfaceType::Unit
-        | InterfaceType::TypeParam { .. } => {}
+        | InterfaceType::TypeParam { .. }
+        | InterfaceType::Record { .. }
+        | InterfaceType::Rel { .. } => {}
     }
 }
 

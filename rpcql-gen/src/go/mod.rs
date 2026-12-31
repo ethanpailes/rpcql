@@ -451,6 +451,12 @@ pub(super) fn format_go_type(
             }
         }
         InterfaceType::TypeParam { name } => name.clone(),
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => {
+            return Err(
+                "composite/single-row relation types are not yet supported by `rpcql-gen`"
+                    .to_string(),
+            );
+        }
     };
     if wrap_ptr {
         Ok(format!("*{base}"))

@@ -1,7 +1,7 @@
 use crate::diag::Diagnostic;
 use rpcql_core::{
-    BlockIr, Catalog, CompiledModule, EnumVariantInitIr, EnumVariantPatternIr, ExprIr, ExprIrKind,
-    FnId, InsertSourceIr, LValueIr, LocalId, PatternIr, QueryCallbackIr, QueryParamIr, RelOpIr,
+    BlockIr, BuiltinFn, Catalog, CompiledModule, EnumVariantInitIr, EnumVariantPatternIr, ExprIr,
+    ExprIrKind, FnId, InsertSourceIr, LValueIr, Literal, LocalId, PatternIr, QueryCallbackIr, QueryParamIr, RelOpIr,
     RowId, ScalarIr, ScalarIrKind, ScriptFn, SetOpKind, Span, StmtIr, TableSchema, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -41,23 +41,7 @@ pub fn analyze_module(
             (None, None) => AbsVal::Other,
         };
 
-        if let AbsVal::Rel(info) = final_val {
-            // Any column surviving to the query output is referenced.
-            analyzer.mark_all(&info);
-            if info.shape == RelShape::Implicit {
-                let span = analyzer.current_span;
-                analyzer.errors.push(
-                    Diagnostic::error(
-                        span,
-                        format!(
-                            "top-level query `{}` must explicitly project its output columns (e.g. via `.map(\\r -> {{ ... }})`) rather than returning an unprojected table scan",
-                            q.name
-                        ),
-                    )
-                    .with_note("unprojected table scans are allowed in intermediate expressions and helper `fn`s, but top-level queries must return a fixed, explicit column list"),
-                );
-            }
-        }
+        analyzer.check_returned_val(&final_val, &q.name);
     }
 
     for m in &module.modifications {
@@ -219,6 +203,10 @@ enum AbsVal<'a> {
     Callback(CallbackSummary<'a>),
     Fn(FnId),
     Tuple(Vec<AbsVal<'a>>),
+    Struct(BTreeMap<String, AbsVal<'a>>),
+    /// Container (e.g. `List`, `Enum`, or mixed `if`/`match`) holding zero or more staged relations.
+    Composite(Vec<RelInfo>),
+    Unknown,
     Other,
 }
 
@@ -252,12 +240,64 @@ fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
                 .collect(),
         ),
         (AbsVal::Fn(f1), AbsVal::Fn(f2)) if f1 == f2 => AbsVal::Fn(f1),
-        (AbsVal::Rel(x), _) | (_, AbsVal::Rel(x)) => AbsVal::Rel(RelInfo {
-            cols: x.cols,
-            shape: RelShape::Implicit,
-            origin: RelOrigin::Derived,
-        }),
+        (AbsVal::Unknown, other) | (other, AbsVal::Unknown) => other,
+        (AbsVal::Struct(mut a), AbsVal::Struct(b)) => {
+            for (k, v) in b {
+                match a.remove(&k) {
+                    Some(prev) => {
+                        a.insert(k, merge_val(prev, v));
+                    }
+                    None => {
+                        a.insert(k, v);
+                    }
+                }
+            }
+            AbsVal::Struct(a)
+        }
+        (AbsVal::Rel(x), AbsVal::Other) | (AbsVal::Other, AbsVal::Rel(x)) => {
+            AbsVal::Rel(RelInfo {
+                cols: x.cols,
+                shape: RelShape::Implicit,
+                origin: RelOrigin::Derived,
+            })
+        }
+        (x, y) if x.has_rels() || y.has_rels() => {
+            let mut rels = Vec::new();
+            x.collect_rels(&mut rels);
+            y.collect_rels(&mut rels);
+            AbsVal::Composite(rels)
+        }
         _ => AbsVal::Other,
+    }
+}
+
+impl<'a> AbsVal<'a> {
+    fn has_rels(&self) -> bool {
+        match self {
+            AbsVal::Rel(_) => true,
+            AbsVal::Tuple(ts) => ts.iter().any(AbsVal::has_rels),
+            AbsVal::Struct(fs) => fs.values().any(AbsVal::has_rels),
+            AbsVal::Composite(rs) => !rs.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn collect_rels(&self, out: &mut Vec<RelInfo>) {
+        match self {
+            AbsVal::Rel(r) => out.push(r.clone()),
+            AbsVal::Tuple(ts) => {
+                for t in ts {
+                    t.collect_rels(out);
+                }
+            }
+            AbsVal::Struct(fs) => {
+                for v in fs.values() {
+                    v.collect_rels(out);
+                }
+            }
+            AbsVal::Composite(rs) => out.extend(rs.iter().cloned()),
+            _ => {}
+        }
     }
 }
 
@@ -296,15 +336,31 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn mark_all_val(&mut self, val: &AbsVal<'a>) {
-        match val {
-            AbsVal::Rel(r) => self.mark_all(r),
-            AbsVal::Tuple(ts) => {
-                for t in ts {
-                    self.mark_all_val(t);
-                }
+    fn check_returned_val(&mut self, val: &AbsVal<'a>, qname: &str) {
+        let mut rels = Vec::new();
+        val.collect_rels(&mut rels);
+        for info in &rels {
+            self.mark_all(info);
+            if info.shape == RelShape::Implicit {
+                let span = self.current_span;
+                self.errors.push(
+                    Diagnostic::error(
+                        span,
+                        format!(
+                            "top-level query `{qname}` must explicitly project its output columns (e.g. via `.map(\\r -> {{ ... }})`) rather than returning an unprojected table scan"
+                        ),
+                    )
+                    .with_note("unprojected table scans are allowed in intermediate expressions and helper `fn`s, but top-level queries (including relations inside structs, enums, tuples, or lists) must return a fixed, explicit column list"),
+                );
             }
-            AbsVal::Callback(_) | AbsVal::Fn(_) | AbsVal::Mod { .. } | AbsVal::Other => {}
+        }
+    }
+
+    fn mark_all_val(&mut self, val: &AbsVal<'a>) {
+        let mut rels = Vec::new();
+        val.collect_rels(&mut rels);
+        for r in &rels {
+            self.mark_all(r);
         }
     }
 
@@ -435,6 +491,7 @@ impl<'a> Analyzer<'a> {
         return_val: &mut Option<AbsVal<'a>>,
     ) -> AbsVal<'a> {
         match &expr.kind {
+            ExprIrKind::Literal(Literal::Unknown) => AbsVal::Unknown,
             ExprIrKind::Literal(_) | ExprIrKind::Builtin(_) | ExprIrKind::EnumTupleCtor { .. } => {
                 AbsVal::Other
             }
@@ -460,40 +517,61 @@ impl<'a> Analyzer<'a> {
                     .collect(),
             ),
             ExprIrKind::ListLit(items) => {
+                let mut rels = Vec::new();
                 for it in items {
                     let v = self.eval_expr(it, locals, escaped, return_val);
-                    self.mark_all_val(&v);
+                    v.collect_rels(&mut rels);
                 }
-                AbsVal::Other
+                if rels.is_empty() {
+                    AbsVal::Other
+                } else {
+                    AbsVal::Composite(rels)
+                }
             }
             ExprIrKind::StructLit { fields, .. } => {
-                for (_, e) in fields {
+                let mut map = BTreeMap::new();
+                for (name, e) in fields {
                     let v = self.eval_expr(e, locals, escaped, return_val);
-                    self.mark_all_val(&v);
+                    if v.has_rels() {
+                        map.insert(name.clone(), v);
+                    }
                 }
-                AbsVal::Other
+                if map.is_empty() {
+                    AbsVal::Other
+                } else {
+                    AbsVal::Struct(map)
+                }
             }
             ExprIrKind::EnumVariant { fields, .. } => {
+                let mut rels = Vec::new();
                 match fields {
                     EnumVariantInitIr::Unit => {}
                     EnumVariantInitIr::Tuple(es) => {
                         for e in es {
                             let v = self.eval_expr(e, locals, escaped, return_val);
-                            self.mark_all_val(&v);
+                            v.collect_rels(&mut rels);
                         }
                     }
                     EnumVariantInitIr::Struct(fs) => {
                         for (_, e) in fs {
                             let v = self.eval_expr(e, locals, escaped, return_val);
-                            self.mark_all_val(&v);
+                            v.collect_rels(&mut rels);
                         }
                     }
                 }
-                AbsVal::Other
+                if rels.is_empty() {
+                    AbsVal::Other
+                } else {
+                    AbsVal::Composite(rels)
+                }
             }
-            ExprIrKind::FieldAccess { base, .. } => {
-                let _ = self.eval_expr(base, locals, escaped, return_val);
-                AbsVal::Other
+            ExprIrKind::FieldAccess { base, field } => {
+                let b = self.eval_expr(base, locals, escaped, return_val);
+                if let AbsVal::Struct(mut map) = b {
+                    map.remove(field).unwrap_or(AbsVal::Other)
+                } else {
+                    AbsVal::Other
+                }
             }
             ExprIrKind::TupleAccess { base, index } => {
                 let b = self.eval_expr(base, locals, escaped, return_val);
@@ -665,7 +743,16 @@ impl<'a> Analyzer<'a> {
                     };
                 }
                 self.mark_all_val(&av);
-                if matches!(expr.ty, Type::Rel(_)) {
+                let preserves_rels = matches!(
+                    callee.kind,
+                    ExprIrKind::EnumTupleCtor { .. }
+                        | ExprIrKind::Builtin(BuiltinFn::Append | BuiltinFn::Concat)
+                );
+                if preserves_rels && av.has_rels() {
+                    let mut rels = Vec::new();
+                    av.collect_rels(&mut rels);
+                    AbsVal::Composite(rels)
+                } else if matches!(expr.ty, Type::Rel(_) | Type::First(_) | Type::One(_)) {
                     AbsVal::Rel(RelInfo::implicit_empty())
                 } else {
                     AbsVal::Other
@@ -678,6 +765,9 @@ impl<'a> Analyzer<'a> {
                     _ => RelInfo::implicit_empty(),
                 };
                 AbsVal::Rel(self.eval_rel_op(base_rel, op, locals, escaped, return_val))
+            }
+            ExprIrKind::First(base) | ExprIrKind::One(base) => {
+                self.eval_expr(base, locals, escaped, return_val)
             }
             ExprIrKind::Insert { base, source } => {
                 let bv = self.eval_expr(base, locals, escaped, return_val);

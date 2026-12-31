@@ -153,9 +153,21 @@ query list_test_drives(location_id: Maybe<int>, status: Maybe<text>) {
         .sort(:scheduled_for asc)
 }
 
-/// Inserts a new customer record.
-modify create_customer(id: text, full_name: text, email: text, phone: Maybe<text>) {
-    customers.insert({ id: id, full_name: full_name, email: email, phone: phone })
+/// Looks up a customer ID by unique email address (0 or 1 rows).
+query get_customer_by_email(email: text) {
+    customers
+        .filter(\customer -> customer.email == email)
+        .map(\customer -> { id: customer.id })
+}
+
+/// Inserts a customer or updates their name and phone on a duplicate key.
+modify upsert_customer(id: text, full_name: text, email: text, phone: Maybe<text>) {
+    customers
+        .insert({ id: id, full_name: full_name, email: email, phone: phone })
+        .on_conflict(\(existing, excluded) -> existing {
+            full_name: excluded.full_name,
+            phone: excluded.phone,
+        })
 }
 
 /// Inserts a new scheduled test drive (`status` uses the table default `'scheduled'`).
@@ -180,4 +192,11 @@ modify cancel_scheduled_test_drives(vehicle_id: text) {
     test_drives
         .filter(\drive -> drive.vehicle_id == vehicle_id && drive.status == "scheduled")
         .update(\drive -> drive { status: "cancelled" })
+}
+
+/// Deletes a single test drive by ID, returning the number of deleted rows (0 or 1).
+modify delete_test_drive(test_drive_id: text) {
+    test_drives
+        .filter(\drive -> drive.id == test_drive_id)
+        .delete()
 }

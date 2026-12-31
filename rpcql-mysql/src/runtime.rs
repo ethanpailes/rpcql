@@ -1,9 +1,12 @@
 use crate::dialect::MysqlDialect;
 use rpcql_core::{
     BinOp, CompiledModule, Dialect, DialectError, EnumVariantKind, FORMAT_VERSION, HostRuntime,
-    Literal, ParamBinding, ParamShape, ParamValue, SchemaMismatchError, SqlQuery, Type, UnOp,
+    Literal, ParamBinding, ParamShape, ParamValue, RowCardinality, SchemaMismatchError, SqlQuery,
+    Type, UnOp,
 };
-use rpcql_interp::{Budgets, EnumPayload, Interpreter, RuntimeError, Value};
+use rpcql_interp::{
+    Budgets, EnumPayload, EnumTemplatePayload, Interpreter, ResultTemplate, RuntimeError, Value,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -90,6 +93,118 @@ pub enum MysqlParamJson {
     Date { value: String },
     Time { value: String },
     Json { value: String },
+}
+
+/// Sentinel key used inside [`PlannedQueryValue::template`] to mark an embedded query slot.
+/// `$` is not a valid rpcql identifier character, so it never collides with user struct fields.
+pub const REL_SLOT_KEY: &str = "$rpcql_rel";
+
+/// One planned SQL query and its expected row cardinality inside a [`PlannedQueryValue`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedQuerySlot {
+    pub sql: PlannedSql,
+    pub cardinality: RowCardinality,
+}
+
+/// Planned execution for a composite or single-row `query` entry point: execute `queries[0..n]`
+/// in order against the host MySQL connection, then splice the resulting row arrays into
+/// `template` (where each slot appears as `{"$rpcql_rel": i}`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedQueryValue {
+    pub queries: Vec<PlannedQuerySlot>,
+    pub template: serde_json::Value,
+}
+
+/// JSON wire representation of [`PlannedQuerySlot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedQuerySlotJson {
+    pub sql: PlannedSqlJson,
+    pub cardinality: RowCardinality,
+}
+
+/// JSON wire representation of [`PlannedQueryValue`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedQueryValueJson {
+    pub queries: Vec<PlannedQuerySlotJson>,
+    pub template: serde_json::Value,
+}
+
+impl PlannedQueryValue {
+    pub fn to_json_wire(&self) -> Result<PlannedQueryValueJson, String> {
+        let mut queries = Vec::with_capacity(self.queries.len());
+        for slot in &self.queries {
+            queries.push(PlannedQuerySlotJson {
+                sql: slot.sql.to_json_wire()?,
+                cardinality: slot.cardinality,
+            });
+        }
+        Ok(PlannedQueryValueJson {
+            queries,
+            template: self.template.clone(),
+        })
+    }
+
+    /// Splices the raw row arrays returned by executing `self.queries` in order into
+    /// `self.template`, enforcing `Optional` (`First<R>`) and `One` (`One<R>`) cardinality.
+    pub fn materialize(
+        &self,
+        query_name: &str,
+        row_results: Vec<Vec<serde_json::Value>>,
+    ) -> Result<serde_json::Value, MysqlError> {
+        if row_results.len() != self.queries.len() {
+            return Err(MysqlError::Module(format!(
+                "query `{query_name}`: expected {} query result(s), got {}",
+                self.queries.len(),
+                row_results.len()
+            )));
+        }
+        let mut slots = Vec::with_capacity(self.queries.len());
+        for (slot, rows) in self.queries.iter().zip(row_results.into_iter()) {
+            let val = match slot.cardinality {
+                RowCardinality::Many => serde_json::Value::Array(rows),
+                RowCardinality::Optional => {
+                    rows.into_iter().next().unwrap_or(serde_json::Value::Null)
+                }
+                RowCardinality::One => match rows.len() {
+                    0 => {
+                        return Err(MysqlError::Module(format!(
+                            "query `{query_name}`: `one()` expected exactly 1 row, got 0"
+                        )));
+                    }
+                    1 => rows.into_iter().next().unwrap(),
+                    _ => {
+                        return Err(MysqlError::Module(format!(
+                            "query `{query_name}`: `one()` expected exactly 1 row, got more than 1"
+                        )));
+                    }
+                },
+            };
+            slots.push(val);
+        }
+        Ok(splice_template(&self.template, &slots))
+    }
+}
+
+fn splice_template(tpl: &serde_json::Value, slots: &[serde_json::Value]) -> serde_json::Value {
+    match tpl {
+        serde_json::Value::Object(map) => {
+            if map.len() == 1
+                && let Some(idx) = map.get(REL_SLOT_KEY).and_then(|v| v.as_u64())
+                && let Some(val) = slots.get(idx as usize)
+            {
+                return val.clone();
+            }
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), splice_template(v, slots));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|it| splice_template(it, slots)).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// JSON wire representation of [`PlannedSql`].
@@ -298,6 +413,51 @@ impl MysqlPlanner {
         let args = decode_args_json(module, "query", &q.name, &q.named_params, args_json)
             .map_err(MysqlError::Args)?;
         self.plan_query(module, query, args)
+    }
+
+    /// Plans any `query` entry point (including `First<R>`, `One<R>`, scalars, `Maybe`, structs,
+    /// enums, tuples, and lists) into an ordered list of SQL queries plus a JSON result template.
+    pub fn plan_query_value(
+        &self,
+        module: &CompiledModule,
+        query: &str,
+        args: Vec<Value<MysqlScalar>>,
+    ) -> Result<PlannedQueryValue, MysqlError> {
+        check_module_header(module)?;
+        let interp = Interpreter::new(module, &MysqlRuntime).with_budgets(self.budgets);
+        let eval_out = interp.eval_query_value(query, args)?;
+        let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
+        let mut queries = Vec::with_capacity(eval_out.queries.len());
+        for slot in &eval_out.queries {
+            let SqlQuery {
+                sql,
+                param_bindings,
+            } = MysqlDialect.lower_to_sql(&slot.graph, &shapes)?;
+            let params = flatten_bindings(&eval_out.params, &param_bindings)?;
+            queries.push(PlannedQuerySlot {
+                sql: PlannedSql { sql, params },
+                cardinality: slot.cardinality,
+            });
+        }
+        let template = render_mysql_template(&eval_out.template);
+        Ok(PlannedQueryValue { queries, template })
+    }
+
+    pub fn plan_query_value_json(
+        &self,
+        module: &CompiledModule,
+        query: &str,
+        args_json: &serde_json::Value,
+    ) -> Result<PlannedQueryValue, MysqlError> {
+        check_module_header(module)?;
+        let q = module
+            .queries
+            .iter()
+            .find(|item| item.name == query)
+            .ok_or_else(|| MysqlError::Module(format!("unknown query `{query}`")))?;
+        let args = decode_args_json(module, "query", &q.name, &q.named_params, args_json)
+            .map_err(MysqlError::Args)?;
+        self.plan_query_value(module, query, args)
     }
 
     pub fn plan_mod(
@@ -729,4 +889,73 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn mysql_scalar_to_json(scalar: &MysqlScalar) -> serde_json::Value {
+    match scalar {
+        MysqlScalar::Bool(b) => serde_json::Value::Bool(*b),
+        MysqlScalar::Int(i) => serde_json::Value::Number((*i).into()),
+        MysqlScalar::Float8(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        MysqlScalar::Blob(bytes) => serde_json::Value::String(encode_base64(bytes)),
+        MysqlScalar::Json(s) => {
+            serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+        }
+        MysqlScalar::Numeric(s)
+        | MysqlScalar::Text(s)
+        | MysqlScalar::Datetime(s)
+        | MysqlScalar::Timestamp(s)
+        | MysqlScalar::Date(s)
+        | MysqlScalar::Time(s) => serde_json::Value::String(s.clone()),
+    }
+}
+
+fn render_mysql_template(tpl: &ResultTemplate<MysqlScalar>) -> serde_json::Value {
+    match tpl {
+        ResultTemplate::Scalar(s) => mysql_scalar_to_json(s),
+        ResultTemplate::Unknown | ResultTemplate::Unit => serde_json::Value::Null,
+        ResultTemplate::Tuple(items) | ResultTemplate::List(items) => {
+            serde_json::Value::Array(items.iter().map(render_mysql_template).collect())
+        }
+        ResultTemplate::Struct { fields, .. } => {
+            let mut obj = serde_json::Map::with_capacity(fields.len());
+            for (k, v) in fields {
+                obj.insert(k.clone(), render_mysql_template(v));
+            }
+            serde_json::Value::Object(obj)
+        }
+        ResultTemplate::Enum {
+            variant, payload, ..
+        } => match payload {
+            EnumTemplatePayload::Unit => serde_json::Value::String(variant.clone()),
+            EnumTemplatePayload::Tuple(items) => {
+                let inner = if items.len() == 1 {
+                    render_mysql_template(&items[0])
+                } else {
+                    serde_json::Value::Array(items.iter().map(render_mysql_template).collect())
+                };
+                let mut obj = serde_json::Map::new();
+                obj.insert(variant.clone(), inner);
+                serde_json::Value::Object(obj)
+            }
+            EnumTemplatePayload::Struct(fields) => {
+                let mut inner = serde_json::Map::with_capacity(fields.len());
+                for (k, v) in fields {
+                    inner.insert(k.clone(), render_mysql_template(v));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert(variant.clone(), serde_json::Value::Object(inner));
+                serde_json::Value::Object(obj)
+            }
+        },
+        ResultTemplate::Query(idx) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                REL_SLOT_KEY.to_string(),
+                serde_json::Value::Number((*idx as u64).into()),
+            );
+            serde_json::Value::Object(obj)
+        }
+    }
 }

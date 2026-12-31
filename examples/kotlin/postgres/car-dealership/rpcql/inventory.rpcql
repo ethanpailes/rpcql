@@ -369,3 +369,15 @@ modify mark_vehicle_sold(vehicle_id: uuid) {
         )
         .update(\vehicle -> vehicle { status: "sold", featured: false })
 }
+
+/// Input row for bulk-importing vehicle makes.
+struct NewMake {
+    id: int,
+    name: text,
+    country: text,
+}
+
+/// Bulk-inserts vehicle makes, ignoring any whose name already exists.
+modify import_makes(rows: List<NewMake>) {
+    makes.insert(rows).on_conflict(:name)
+}
