@@ -1,15 +1,37 @@
 use crate::ast::*;
+use crate::diag::CompileResult;
+use crate::lexer::{self, Comment};
+use crate::parser;
 use rpcql_core::{BinOp, Literal, SortDir, Span, UnOp, UnknownsOrder};
 use std::fmt::Write;
 
 /// Pretty-prints a parsed or constructed AST `Program` into canonical rpcql source text.
 pub fn pretty_program(program: &Program) -> String {
+    pretty_program_with_comments(program, &[])
+}
+
+/// Pretty-prints `program` while re-inserting non-doc `comments` (from [`lexer::lex_lossy`])
+/// at the nearest preceding item, statement, or block boundary so comments are never dropped.
+pub fn pretty_program_with_comments(program: &Program, comments: &[Comment]) -> String {
     let mut p = Printer {
         out: String::new(),
         indent: 0,
+        comments,
+        next_comment: 0,
     };
     p.print_program(program);
+    p.flush_comments_before(usize::MAX);
     p.out
+}
+
+/// Formats valid `rpcql` source text while preserving both doc comments and non-doc comments.
+pub fn format_source(source: &str) -> CompileResult<String> {
+    let lex_out = lexer::lex_lossy(source);
+    if !lex_out.errors.is_empty() {
+        return Err(lex_out.errors);
+    }
+    let program = parser::parse(lex_out.tokens)?;
+    Ok(pretty_program_with_comments(&program, &lex_out.comments))
 }
 
 /// Returns a clone of `program` with all `Span`s zeroed and `-0.0` normalized to `0.0`
@@ -20,15 +42,35 @@ pub fn strip_spans(program: &Program) -> Program {
     p
 }
 
-struct Printer {
+struct Printer<'a> {
     out: String,
     indent: usize,
+    comments: &'a [Comment],
+    next_comment: usize,
 }
 
-impl Printer {
+impl Printer<'_> {
     fn write_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
+        }
+    }
+
+    fn has_comments_before(&self, pos: usize) -> bool {
+        self.comments
+            .get(self.next_comment)
+            .is_some_and(|c| c.span.start < pos)
+    }
+
+    fn flush_comments_before(&mut self, pos: usize) {
+        while let Some(comment) = self.comments.get(self.next_comment) {
+            if comment.span.start >= pos {
+                break;
+            }
+            self.write_indent();
+            self.out.push_str(&comment.text);
+            self.out.push('\n');
+            self.next_comment += 1;
         }
     }
 
@@ -52,6 +94,7 @@ impl Printer {
             if i > 0 {
                 self.out.push('\n');
             }
+            self.flush_comments_before(item.span().start);
             self.print_item(item);
         }
     }
@@ -440,22 +483,25 @@ impl Printer {
     }
 
     fn print_block(&mut self, block: &Block) {
-        if block.stmts.is_empty() && block.tail.is_none() {
+        if block.stmts.is_empty() && block.tail.is_none() && !self.has_comments_before(block.span.end) {
             self.out.push_str("{}");
             return;
         }
         self.out.push_str("{\n");
         self.indent += 1;
         for stmt in &block.stmts {
+            self.flush_comments_before(stmt.span().start);
             self.write_indent();
             self.print_stmt(stmt);
             self.out.push('\n');
         }
         if let Some(tail) = &block.tail {
+            self.flush_comments_before(tail.span.start);
             self.write_indent();
             self.print_expr(tail, false);
             self.out.push('\n');
         }
+        self.flush_comments_before(block.span.end);
         self.indent -= 1;
         self.write_indent();
         self.out.push('}');

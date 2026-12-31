@@ -2,6 +2,7 @@ use crate::ast::{self, Ident, Pattern, PatternKind, QExpr, QExprKind, QInRhs, QP
 use crate::diag::{CompileResult, Diagnostic};
 use crate::exhaust::is_exhaustive;
 use crate::infer::{InfType, TypeCtx};
+use crate::semantics::{SemanticIndex, Symbol, SymbolKind};
 use rpcql_core::{
     AggKind, BinOp, BlockIr, BuiltinFn, CaptureIr, CaptureKind, Catalog, CompiledModule, Dialect,
     EnumDef, EnumId, EnumVariantDef, EnumVariantInitIr, EnumVariantKind, EnumVariantPatternIr,
@@ -14,17 +15,71 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const VAR_PREFIX: &str = "\0var:";
 
+/// Output of [`check_and_analyze`], always including the collected [`SemanticIndex`] and any
+/// diagnostics, and `Some(CompiledModule)` when checking and schema analysis succeed cleanly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckOutput {
+    pub module: Option<CompiledModule>,
+    pub semantics: SemanticIndex,
+    pub errors: Vec<Diagnostic>,
+}
+
 pub fn check_and_lower<D: Dialect>(
     program: &ast::Program,
     catalog: &Catalog,
     dialect: &D,
 ) -> CompileResult<CompiledModule> {
-    let mut checker = Checker::new(catalog, dialect);
+    let mut checker = Checker::new(catalog, dialect, false);
     let mut module = checker.run(program);
     if !checker.errors.is_empty() {
         return Err(checker.errors);
     }
-    let query_spans: HashMap<&str, Span> = program
+    let query_spans = collect_entry_spans(program);
+    module.referenced_schema = crate::analysis::analyze_module(&module, catalog, &query_spans)?;
+    Ok(module)
+}
+
+/// Typechecks `program` while collecting an editor-oriented [`SemanticIndex`].
+/// Partial semantic information is preserved even when `errors` is non-empty.
+pub fn check_and_analyze<D: Dialect>(
+    program: &ast::Program,
+    catalog: &Catalog,
+    dialect: &D,
+) -> CheckOutput {
+    let mut checker = Checker::new(catalog, dialect, true);
+    let mut module = checker.run(program);
+    let semantics = checker.semantics.take().unwrap_or_default();
+    let mut errors = checker.errors;
+    if !errors.is_empty() {
+        return CheckOutput {
+            module: None,
+            semantics,
+            errors,
+        };
+    }
+    let query_spans = collect_entry_spans(program);
+    match crate::analysis::analyze_module(&module, catalog, &query_spans) {
+        Ok(ref_schema) => {
+            module.referenced_schema = ref_schema;
+            CheckOutput {
+                module: Some(module),
+                semantics,
+                errors,
+            }
+        }
+        Err(mut analysis_errs) => {
+            errors.append(&mut analysis_errs);
+            CheckOutput {
+                module: None,
+                semantics,
+                errors,
+            }
+        }
+    }
+}
+
+fn collect_entry_spans(program: &ast::Program) -> HashMap<&str, Span> {
+    program
         .items
         .iter()
         .filter_map(|item| match item {
@@ -32,9 +87,7 @@ pub fn check_and_lower<D: Dialect>(
             ast::Item::Modify(m) => Some((m.name.node.as_str(), m.span)),
             _ => None,
         })
-        .collect();
-    module.referenced_schema = crate::analysis::analyze_module(&module, catalog, &query_spans)?;
-    Ok(module)
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -136,10 +189,20 @@ struct Checker<'a, D: Dialect> {
     fn_captures: Vec<Vec<LocalId>>,
     /// Deferred record field accesses on still-unresolved `InfType::Var` row params.
     pending_field_checks: Vec<(InfType, Ident, InfType)>,
+
+    /// Optional semantic side-table (populated only by `check_and_analyze`).
+    semantics: Option<SemanticIndex>,
+    struct_spans: HashMap<StructId, Span>,
+    enum_spans: HashMap<EnumId, Span>,
+    fn_spans: HashMap<FnId, (Span, Option<String>)>,
+    local_spans: HashMap<LocalId, Span>,
+    row_spans: HashMap<RowId, Span>,
+    struct_field_spans: HashMap<(StructId, String), Span>,
+    enum_variant_spans: HashMap<(EnumId, String), Span>,
 }
 
 impl<'a, D: Dialect> Checker<'a, D> {
-    fn new(catalog: &'a Catalog, dialect: &'a D) -> Self {
+    fn new(catalog: &'a Catalog, dialect: &'a D, collect_semantics: bool) -> Self {
         Self {
             catalog,
             dialect,
@@ -169,6 +232,14 @@ impl<'a, D: Dialect> Checker<'a, D> {
             var_spans: HashMap::new(),
             fn_captures: Vec::new(),
             pending_field_checks: Vec::new(),
+            semantics: collect_semantics.then(SemanticIndex::default),
+            struct_spans: HashMap::new(),
+            enum_spans: HashMap::new(),
+            fn_spans: HashMap::new(),
+            local_spans: HashMap::new(),
+            row_spans: HashMap::new(),
+            struct_field_spans: HashMap::new(),
+            enum_variant_spans: HashMap::new(),
         }
     }
 
@@ -185,6 +256,20 @@ impl<'a, D: Dialect> Checker<'a, D> {
     fn alloc_local(&mut self, name: String, ty: InfType, mutable: bool, span: Span) -> LocalId {
         let id = LocalId(self.current_locals.len() as u32);
         let placeholder = self.encode_type(&ty, span);
+        if let Some(sem) = &mut self.semantics {
+            self.local_spans.insert(id, span);
+            sem.record_expr_type(span, ty.clone());
+            sem.record_definition(
+                span,
+                Symbol {
+                    name: name.clone(),
+                    kind: SymbolKind::Local,
+                    def_span: Some(span),
+                    owner: None,
+                    doc: None,
+                },
+            );
+        }
         self.current_locals.push(LocalDef {
             id,
             name,
@@ -561,6 +646,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     {
                         self.error(ta.name.span, format!("duplicate type `{}`", ta.name.node));
                     }
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_definition(
+                            ta.name.span,
+                            Symbol {
+                                name: ta.name.node.clone(),
+                                kind: SymbolKind::TypeAlias,
+                                def_span: Some(ta.name.span),
+                                owner: None,
+                                doc: ta.doc.clone(),
+                            },
+                        );
+                    }
                     self.type_aliases.push(ta.clone());
                 }
                 ast::Item::Struct(sd) => {
@@ -571,6 +668,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         .is_some()
                     {
                         self.error(sd.name.span, format!("duplicate type `{}`", sd.name.node));
+                    }
+                    if let Some(sem) = &mut self.semantics {
+                        self.struct_spans.insert(id, sd.name.span);
+                        sem.record_definition(
+                            sd.name.span,
+                            Symbol {
+                                name: sd.name.node.clone(),
+                                kind: SymbolKind::Struct,
+                                def_span: Some(sd.name.span),
+                                owner: None,
+                                doc: sd.doc.clone(),
+                            },
+                        );
                     }
                     self.struct_order.push(id);
                     struct_decls.push((id, sd.clone()));
@@ -584,6 +694,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     {
                         self.error(ed.name.span, format!("duplicate type `{}`", ed.name.node));
                     }
+                    if let Some(sem) = &mut self.semantics {
+                        self.enum_spans.insert(id, ed.name.span);
+                        sem.record_definition(
+                            ed.name.span,
+                            Symbol {
+                                name: ed.name.node.clone(),
+                                kind: SymbolKind::Enum,
+                                def_span: Some(ed.name.span),
+                                owner: None,
+                                doc: ed.doc.clone(),
+                            },
+                        );
+                    }
                     self.enum_order.push(id);
                     enum_decls.push((id, ed.clone()));
                 }
@@ -591,17 +714,55 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     if !top_values.insert(fd.name.node.clone()) {
                         self.error(fd.name.span, format!("duplicate function `{}`", fd.name.node));
                     }
+                    if let Some(sem) = &mut self.semantics {
+                        let fid = FnId(self.fn_decls.len() as u32);
+                        self.fn_spans.insert(fid, (fd.name.span, fd.doc.clone()));
+                        sem.record_definition(
+                            fd.name.span,
+                            Symbol {
+                                name: fd.name.node.clone(),
+                                kind: SymbolKind::Function,
+                                def_span: Some(fd.name.span),
+                                owner: None,
+                                doc: fd.doc.clone(),
+                            },
+                        );
+                    }
                     self.fn_decls.push(fd.clone());
                 }
                 ast::Item::Query(qd) => {
                     if !top_values.insert(qd.name.node.clone()) {
                         self.error(qd.name.span, format!("duplicate query `{}`", qd.name.node));
                     }
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_definition(
+                            qd.name.span,
+                            Symbol {
+                                name: qd.name.node.clone(),
+                                kind: SymbolKind::Query,
+                                def_span: Some(qd.name.span),
+                                owner: None,
+                                doc: qd.doc.clone(),
+                            },
+                        );
+                    }
                     self.query_decls.push(qd.clone());
                 }
                 ast::Item::Modify(md) => {
                     if !top_values.insert(md.name.node.clone()) {
                         self.error(md.name.span, format!("duplicate modify `{}`", md.name.node));
+                    }
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_definition(
+                            md.name.span,
+                            Symbol {
+                                name: md.name.node.clone(),
+                                kind: SymbolKind::Modify,
+                                def_span: Some(md.name.span),
+                                owner: None,
+                                doc: md.doc.clone(),
+                            },
+                        );
                     }
                     self.modify_decls.push(md.clone());
                 }
@@ -626,6 +787,21 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     self.error(f.name.span, format!("duplicate field `{}` in struct `{}`", f.name.node, sd.name.node));
                 }
                 let ty = self.resolve_type_expr(&f.ty);
+                if let Some(sem) = &mut self.semantics {
+                    self.struct_field_spans
+                        .insert((*id, f.name.node.clone()), f.name.span);
+                    sem.record_expr_type(f.name.span, ty.clone());
+                    sem.record_definition(
+                        f.name.span,
+                        Symbol {
+                            name: f.name.node.clone(),
+                            kind: SymbolKind::StructField,
+                            def_span: Some(f.name.span),
+                            owner: Some(sd.name.node.clone()),
+                            doc: f.doc.clone(),
+                        },
+                    );
+                }
                 let core_ty = self.tctx.to_core(&ty).unwrap_or(Type::Unit);
                 fields.push(StructFieldDef {
                     name: f.name.node.clone(),
@@ -661,6 +837,20 @@ impl<'a, D: Dialect> Checker<'a, D> {
             for v in &ed.variants {
                 if !seen_variants.insert(v.name.node.clone()) {
                     self.error(v.name.span, format!("duplicate variant `{}` in enum `{}`", v.name.node, ed.name.node));
+                }
+                if let Some(sem) = &mut self.semantics {
+                    self.enum_variant_spans
+                        .insert((*id, v.name.node.clone()), v.name.span);
+                    sem.record_definition(
+                        v.name.span,
+                        Symbol {
+                            name: v.name.node.clone(),
+                            kind: SymbolKind::EnumVariant,
+                            def_span: Some(v.name.span),
+                            owner: Some(ed.name.node.clone()),
+                            doc: v.doc.clone(),
+                        },
+                    );
                 }
                 let kind = match &v.kind {
                     ast::EnumVariantKind::Unit => EnumVariantKind::Unit,
@@ -1003,6 +1193,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
         }
 
+        if let Some(mut sem) = self.semantics.take() {
+            sem.resolve_all(&mut self.tctx);
+            self.semantics = Some(sem);
+        }
+
         CompiledModule {
             format_version: FORMAT_VERSION,
             dialect: self.dialect.name().to_string(),
@@ -1031,6 +1226,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     .insert(name.node.clone());
                 if !inserted {
                     self.error(*span, format!("duplicate import of table `{}` in this scope", name.node));
+                }
+                if let Some(sem) = &mut self.semantics {
+                    let doc = self.catalog.get(&name.node).and_then(|t| t.doc.clone());
+                    sem.record_resolution(
+                        name.span,
+                        Symbol {
+                            name: name.node.clone(),
+                            kind: SymbolKind::Table,
+                            def_span: None,
+                            owner: None,
+                            doc,
+                        },
+                    );
                 }
                 self.scopes
                     .last_mut()
@@ -1258,6 +1466,20 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                     ),
                                 );
                             }
+                            if let Some(sem) = &mut self.semantics {
+                                let def_span = self.struct_spans.get(&id).copied();
+                                let doc = self.structs.get(&id).and_then(|s| s.doc.clone());
+                                sem.record_resolution(
+                                    name.span,
+                                    Symbol {
+                                        name: name.node.clone(),
+                                        kind: SymbolKind::Struct,
+                                        def_span,
+                                        owner: None,
+                                        doc,
+                                    },
+                                );
+                            }
                             return InfType::Struct {
                                 id,
                                 name: name.node.clone(),
@@ -1278,6 +1500,20 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                         name.node,
                                         resolved_args.len()
                                     ),
+                                );
+                            }
+                            if let Some(sem) = &mut self.semantics {
+                                let def_span = self.enum_spans.get(&id).copied();
+                                let doc = self.enums.get(&id).and_then(|e| e.doc.clone());
+                                sem.record_resolution(
+                                    name.span,
+                                    Symbol {
+                                        name: name.node.clone(),
+                                        kind: SymbolKind::Enum,
+                                        def_span,
+                                        owner: None,
+                                        doc,
+                                    },
                                 );
                             }
                             return InfType::Enum {
@@ -1311,6 +1547,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             let body_ty = self.resolve_type_expr(&ta.ty);
                             self.current_type_params = saved_tp;
                             self.resolving_aliases.remove(&ta.name.node);
+                            if let Some(sem) = &mut self.semantics {
+                                sem.record_resolution(
+                                    name.span,
+                                    Symbol {
+                                        name: ta.name.node.clone(),
+                                        kind: SymbolKind::TypeAlias,
+                                        def_span: Some(ta.name.span),
+                                        owner: None,
+                                        doc: ta.doc.clone(),
+                                    },
+                                );
+                            }
                             return body_ty.substitute_params(&resolved_args);
                         }
                     }
@@ -1318,6 +1566,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if self.dialect.is_scalar(&name.node) {
                     if !args.is_empty() {
                         self.error(te.span, format!("scalar type `{}` cannot take type arguments", name.node));
+                    }
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_resolution(
+                            name.span,
+                            Symbol {
+                                name: name.node.clone(),
+                                kind: SymbolKind::ScalarType,
+                                def_span: None,
+                                owner: Some(self.dialect.name().to_string()),
+                                doc: None,
+                            },
+                        );
                     }
                     return InfType::scalar(&name.node);
                 }
@@ -1430,6 +1690,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
         self.current_locals.clear();
         self.current_local_types.clear();
+        self.local_spans.clear();
         self.local_mod_rows.clear();
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
@@ -1471,6 +1732,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
         self.current_locals.clear();
         self.current_local_types.clear();
+        self.local_spans.clear();
         self.local_mod_rows.clear();
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
@@ -1518,6 +1780,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
         self.current_locals.clear();
         self.current_local_types.clear();
+        self.local_spans.clear();
         self.local_mod_rows.clear();
         self.current_ret_ty = Some(sig.ret_ty.clone());
         self.loop_depth = 0;
@@ -2038,6 +2301,35 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         return PatternIr::Wildcard;
                     };
                     let def = self.structs[&sid].clone();
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_resolution(
+                            path.base.span,
+                            Symbol {
+                                name: def.name.clone(),
+                                kind: SymbolKind::Struct,
+                                def_span: self.struct_spans.get(&sid).copied(),
+                                owner: None,
+                                doc: def.doc.clone(),
+                            },
+                        );
+                        for lf in fields {
+                            if let Some(sf) = def.fields.iter().find(|f| f.name == lf.name.node) {
+                                sem.record_resolution(
+                                    lf.name.span,
+                                    Symbol {
+                                        name: sf.name.clone(),
+                                        kind: SymbolKind::StructField,
+                                        def_span: self
+                                            .struct_field_spans
+                                            .get(&(sid, sf.name.clone()))
+                                            .copied(),
+                                        owner: Some(def.name.clone()),
+                                        doc: sf.doc.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
                     let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
                     let sty = InfType::Struct {
                         id: sid,
@@ -2151,6 +2443,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
     fn make_expr(&mut self, kind: ExprIrKind, ty: InfType, span: Span) -> (ExprIr, InfType) {
         let encoded = self.encode_type(&ty, span);
+        if let Some(sem) = &mut self.semantics {
+            sem.record_expr_type(span, ty.clone());
+        }
         (ExprIr { kind, ty: encoded }, ty)
     }
 
@@ -2287,11 +2582,33 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
     fn resolve_struct_field(&mut self, ty: &InfType, field: &Ident) -> InfType {
         let r = self.tctx.resolve(ty);
+        if field.node.is_empty() {
+            if let Some(sem) = &mut self.semantics {
+                sem.record_dot_completion(field.span, r, false);
+            }
+            return InfType::Error;
+        }
         match r {
             InfType::Struct { id, args, name } => {
                 if let Some(def) = self.structs.get(&id).cloned() {
                     if let Some(sf) = def.fields.iter().find(|f| f.name == field.node) {
-                        return InfType::from_core(&sf.ty).substitute_params(&args);
+                        let fty = InfType::from_core(&sf.ty).substitute_params(&args);
+                        if let Some(sem) = &mut self.semantics {
+                            let def_span =
+                                self.struct_field_spans.get(&(id, sf.name.clone())).copied();
+                            sem.record_expr_type(field.span, fty.clone());
+                            sem.record_resolution(
+                                field.span,
+                                Symbol {
+                                    name: sf.name.clone(),
+                                    kind: SymbolKind::StructField,
+                                    def_span,
+                                    owner: Some(name),
+                                    doc: sf.doc.clone(),
+                                },
+                            );
+                        }
+                        return fty;
                     }
                 }
                 self.error(field.span, format!("unknown field `{}` on struct `{name}`", field.node));
@@ -2337,6 +2654,28 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     };
                     let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_resolution(
+                            path.base.span,
+                            Symbol {
+                                name: def.name.clone(),
+                                kind: SymbolKind::Enum,
+                                def_span: self.enum_spans.get(&eid).copied(),
+                                owner: None,
+                                doc: def.doc.clone(),
+                            },
+                        );
+                        sem.record_resolution(
+                            member.span,
+                            Symbol {
+                                name: var.name.clone(),
+                                kind: SymbolKind::EnumVariant,
+                                def_span: self.enum_variant_spans.get(&(eid, var.name.clone())).copied(),
+                                owner: Some(def.name.clone()),
+                                doc: var.doc.clone(),
+                            },
+                        );
+                    }
                     let ety = InfType::Enum {
                         id: eid,
                         name: def.name.clone(),
@@ -2381,11 +2720,37 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         match entry {
                             ValueEntry::Local { id, ty, .. } => {
                                 self.note_lambda_capture(sidx, id);
+                                if let Some(sem) = &mut self.semantics {
+                                    let def_span = self.local_spans.get(&id).copied();
+                                    sem.record_resolution(
+                                        path.base.span,
+                                        Symbol {
+                                            name: name.clone(),
+                                            kind: SymbolKind::Local,
+                                            def_span,
+                                            owner: None,
+                                            doc: None,
+                                        },
+                                    );
+                                }
                                 return self.make_expr(ExprIrKind::Local(id), ty, span);
                             }
                             ValueEntry::Table(tname) => {
-                                let row = self.catalog.get(&tname).unwrap().record_type();
+                                let ts = self.catalog.get(&tname).unwrap();
+                                let row = ts.record_type();
                                 let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
+                                if let Some(sem) = &mut self.semantics {
+                                    sem.record_resolution(
+                                        path.base.span,
+                                        Symbol {
+                                            name: tname.clone(),
+                                            kind: SymbolKind::Table,
+                                            def_span: None,
+                                            owner: None,
+                                            doc: ts.doc.clone(),
+                                        },
+                                    );
+                                }
                                 return self.make_expr(ExprIrKind::Table(tname), ty, span);
                             }
                         }
@@ -2396,15 +2761,57 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             param: Box::new(sig.param_ty.substitute_params(&args)),
                             ret: Box::new(sig.ret_ty.substitute_params(&args)),
                         };
+                        if let Some(sem) = &mut self.semantics {
+                            let (def_span, doc) = self
+                                .fn_spans
+                                .get(&sig.id)
+                                .cloned()
+                                .map(|(s, d)| (Some(s), d))
+                                .unwrap_or((None, None));
+                            sem.record_resolution(
+                                path.base.span,
+                                Symbol {
+                                    name: name.clone(),
+                                    kind: SymbolKind::Function,
+                                    def_span,
+                                    owner: None,
+                                    doc,
+                                },
+                            );
+                        }
                         return self.make_expr(ExprIrKind::FnRef(sig.id), ty, span);
                     }
                     if let Some((builtin, ty)) = self.lookup_builtin(name) {
+                        if let Some(sem) = &mut self.semantics {
+                            sem.record_resolution(
+                                path.base.span,
+                                Symbol {
+                                    name: name.clone(),
+                                    kind: SymbolKind::Builtin,
+                                    def_span: None,
+                                    owner: None,
+                                    doc: None,
+                                },
+                            );
+                        }
                         return self.make_expr(ExprIrKind::Builtin(builtin), ty, span);
                     }
                     if self.has_wildcard_schema() {
                         if let Some(ts) = self.catalog.get(name) {
                             let row = ts.record_type();
                             let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
+                            if let Some(sem) = &mut self.semantics {
+                                sem.record_resolution(
+                                    path.base.span,
+                                    Symbol {
+                                        name: name.clone(),
+                                        kind: SymbolKind::Table,
+                                        def_span: None,
+                                        owner: None,
+                                        doc: ts.doc.clone(),
+                                    },
+                                );
+                            }
                             return self.make_expr(ExprIrKind::Table(name.clone()), ty, span);
                         }
                     }
@@ -2455,6 +2862,35 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     };
                     let def = self.structs[&sid].clone();
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_resolution(
+                            path.base.span,
+                            Symbol {
+                                name: def.name.clone(),
+                                kind: SymbolKind::Struct,
+                                def_span: self.struct_spans.get(&sid).copied(),
+                                owner: None,
+                                doc: def.doc.clone(),
+                            },
+                        );
+                        for lf in fields {
+                            if let Some(sf) = def.fields.iter().find(|f| f.name == lf.name.node) {
+                                sem.record_resolution(
+                                    lf.name.span,
+                                    Symbol {
+                                        name: sf.name.clone(),
+                                        kind: SymbolKind::StructField,
+                                        def_span: self
+                                            .struct_field_spans
+                                            .get(&(sid, sf.name.clone()))
+                                            .copied(),
+                                        owner: Some(def.name.clone()),
+                                        doc: sf.doc.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
                     let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
                     let inits = self.check_struct_lit_fields(&def.name, &def.fields, &args, fields, span);
                     let sty = InfType::Struct {
@@ -4144,6 +4580,20 @@ impl<'a, D: Dialect> Checker<'a, D> {
             PatternKind::Wildcard | PatternKind::Literal(Literal::Unit) => QueryParamIr::Wildcard,
             PatternKind::Binding(ident) => {
                 let rid = self.fresh_row_id();
+                if let Some(sem) = &mut self.semantics {
+                    self.row_spans.insert(rid, ident.span);
+                    sem.record_expr_type(ident.span, r.clone());
+                    sem.record_definition(
+                        ident.span,
+                        Symbol {
+                            name: ident.node.clone(),
+                            kind: SymbolKind::RowParam,
+                            def_span: Some(ident.span),
+                            owner: None,
+                            doc: None,
+                        },
+                    );
+                }
                 qctx.rows.insert(ident.node.clone(), (rid, r));
                 QueryParamIr::Row(rid)
             }
@@ -4169,6 +4619,20 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     let rid = self.fresh_row_id();
                     match &e.kind {
                         PatternKind::Binding(ident) => {
+                            if let Some(sem) = &mut self.semantics {
+                                self.row_spans.insert(rid, ident.span);
+                                sem.record_expr_type(ident.span, et.clone());
+                                sem.record_definition(
+                                    ident.span,
+                                    Symbol {
+                                        name: ident.node.clone(),
+                                        kind: SymbolKind::RowParam,
+                                        def_span: Some(ident.span),
+                                        owner: None,
+                                        doc: None,
+                                    },
+                                );
+                            }
                             qctx.rows.insert(ident.node.clone(), (rid, et.clone()));
                         }
                         PatternKind::Wildcard => {}
@@ -4189,6 +4653,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
     fn make_scalar(&mut self, kind: ScalarIrKind, ty: InfType, span: Span) -> (ScalarIr, InfType) {
         let encoded = self.encode_type(&ty, span);
+        if let Some(sem) = &mut self.semantics {
+            sem.record_expr_type(span, ty.clone());
+        }
         (ScalarIr { kind, ty: encoded }, ty)
     }
 
@@ -4268,6 +4735,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
         let (local, mut cur_ty) = match entry {
             ValueEntry::Local { id, ty, .. } => {
                 self.note_lambda_capture(sidx, id);
+                if let Some(sem) = &mut self.semantics {
+                    sem.record_expr_type(base.span, ty.clone());
+                    sem.record_resolution(
+                        base.span,
+                        Symbol {
+                            name: base.node.clone(),
+                            kind: SymbolKind::Local,
+                            def_span: self.local_spans.get(&id).copied(),
+                            owner: None,
+                            doc: None,
+                        },
+                    );
+                }
                 (id, ty)
             }
             ValueEntry::Table(_) => {
@@ -4297,6 +4777,13 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     while let InfType::Ptr(inner) = self.tctx.resolve(&cur_ty) {
                         cur_ty = (*inner).clone();
                         path_steps.push(PathStep::Deref);
+                    }
+                    if f.node.is_empty() {
+                        if let Some(sem) = &mut self.semantics {
+                            let resolved = self.tctx.resolve(&cur_ty);
+                            sem.record_dot_completion(f.span, resolved, true);
+                        }
+                        return None;
                     }
                     cur_ty = self.resolve_struct_field(&cur_ty, f);
                     path_steps.push(PathStep::Field(f.node.clone()));
@@ -4380,6 +4867,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             }
                         }
                     }
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_resolution(
+                            ident.span,
+                            Symbol {
+                                name: ident.node.clone(),
+                                kind: SymbolKind::RowParam,
+                                def_span: self.row_spans.get(&rid).copied(),
+                                owner: None,
+                                doc: None,
+                            },
+                        );
+                    }
                     self.make_scalar(ScalarIrKind::Row(rid), ty, span)
                 } else {
                     self.error(ident.span, format!("unknown identifier `{}`", ident.node));
@@ -4389,10 +4888,48 @@ impl<'a, D: Dialect> Checker<'a, D> {
             QExprKind::FieldAccess { base, field } => {
                 if let QExprKind::Ident(rident) = &base.kind {
                     if let Some((rid, rty)) = qctx.rows.get(&rident.node).cloned() {
+                        if let Some(sem) = &mut self.semantics {
+                            sem.record_expr_type(rident.span, rty.clone());
+                            sem.record_resolution(
+                                rident.span,
+                                Symbol {
+                                    name: rident.node.clone(),
+                                    kind: SymbolKind::RowParam,
+                                    def_span: self.row_spans.get(&rid).copied(),
+                                    owner: None,
+                                    doc: None,
+                                },
+                            );
+                        }
                         let rr = self.tctx.deep_resolve(&rty);
+                        if field.node.is_empty() {
+                            if let Some(sem) = &mut self.semantics {
+                                sem.record_dot_completion(field.span, rr, true);
+                            }
+                            return self.make_scalar(
+                                ScalarIrKind::Literal(Literal::Unit),
+                                InfType::Error,
+                                span,
+                            );
+                        }
                         let fty = match rr {
                             InfType::Record(fs) => match fs.get(&field.node) {
-                                Some(t) => t.clone(),
+                                Some(t) => {
+                                    if let Some(sem) = &mut self.semantics {
+                                        sem.record_expr_type(field.span, t.clone());
+                                        sem.record_resolution(
+                                            field.span,
+                                            Symbol {
+                                                name: field.node.clone(),
+                                                kind: SymbolKind::Column,
+                                                def_span: None,
+                                                owner: None,
+                                                doc: None,
+                                            },
+                                        );
+                                    }
+                                    t.clone()
+                                }
                                 None => {
                                     self.error(field.span, format!("unknown field `{}` on record `{}`", field.node, rident.node));
                                     InfType::Error
@@ -4901,6 +5438,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
         // Host-engine scalar function.
         if let Some(sig) = self.dialect.scalar_fn_sig(fname) {
+            if let Some(sem) = &mut self.semantics {
+                sem.record_resolution(
+                    name.span,
+                    Symbol {
+                        name: fname.to_string(),
+                        kind: SymbolKind::DialectFn,
+                        def_span: None,
+                        owner: Some(self.dialect.name().to_string()),
+                        doc: None,
+                    },
+                );
+            }
             if args.len() != sig.params.len() {
                 self.error(span, format!("`{fname}` expects {} argument(s), found {}", sig.params.len(), args.len()));
             }
@@ -4941,7 +5490,7 @@ fn try_ast_lvalue(expr: &ast::Expr) -> Option<ast::LValue> {
     match &expr.kind {
         ast::ExprKind::Path(p) if p.member.is_none() => Some(ast::LValue::Local(p.base.clone())),
         ast::ExprKind::Deref(inner) => Some(ast::LValue::Deref(Box::new(try_ast_lvalue(inner)?))),
-        ast::ExprKind::FieldAccess { base, field } => Some(ast::LValue::Field {
+        ast::ExprKind::FieldAccess { base, field } if !field.node.is_empty() => Some(ast::LValue::Field {
             base: Box::new(try_ast_lvalue(base)?),
             field: field.clone(),
         }),

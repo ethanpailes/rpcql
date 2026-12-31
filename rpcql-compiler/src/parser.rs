@@ -3,7 +3,23 @@ use crate::diag::{CompileResult, Diagnostic};
 use crate::token::{Token, TokenKind};
 use rpcql_core::{BinOp, Literal, SortDir, Span, Spanned, UnOp, UnknownsOrder};
 
+/// Output of [`parse_lossy`], retaining the partially recovered AST even when syntax errors occur.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseOutput {
+    pub program: Program,
+    pub errors: Vec<Diagnostic>,
+}
+
 pub fn parse(tokens: Vec<Token>) -> CompileResult<Program> {
+    let out = parse_lossy(tokens);
+    if out.errors.is_empty() {
+        Ok(out.program)
+    } else {
+        Err(out.errors)
+    }
+}
+
+pub fn parse_lossy(tokens: Vec<Token>) -> ParseOutput {
     let mut parser = Parser {
         tokens,
         pos: 0,
@@ -11,10 +27,9 @@ pub fn parse(tokens: Vec<Token>) -> CompileResult<Program> {
         suppress_errors: false,
     };
     let program = parser.parse_program();
-    if parser.errors.is_empty() {
-        Ok(program)
-    } else {
-        Err(parser.errors)
+    ParseOutput {
+        program,
+        errors: parser.errors,
     }
 }
 
@@ -1504,7 +1519,7 @@ impl Parser {
                     },
                     span,
                 };
-            } else if self.eat(&TokenKind::Dot).is_some() {
+            } else if let Some(dot_tok) = self.eat(&TokenKind::Dot) {
                 match self.peek_kind().clone() {
                     TokenKind::IntLit(idx) if idx >= 0 => {
                         let tok = self.bump();
@@ -1558,7 +1573,16 @@ impl Parser {
                                 tok.kind.describe()
                             ),
                         );
-                        return None;
+                        // Preserve the receiver for IDE dot-completion and keep the enclosing node intact.
+                        let cursor = Span::new(dot_tok.span.end, dot_tok.span.end);
+                        expr = Expr {
+                            span: expr.span.merge(dot_tok.span),
+                            kind: ExprKind::FieldAccess {
+                                base: Box::new(expr),
+                                field: Spanned::new(String::new(), cursor),
+                            },
+                        };
+                        break;
                     }
                 }
             } else {
@@ -2116,7 +2140,7 @@ impl Parser {
     fn parse_q_postfix(&mut self, no_brace: bool) -> Option<QExpr> {
         let mut expr = self.parse_q_primary()?;
         loop {
-            if self.eat(&TokenKind::Dot).is_some() {
+            if let Some(dot_tok) = self.eat(&TokenKind::Dot) {
                 match self.peek_kind().clone() {
                     TokenKind::Ident(name) => {
                         let tok = self.bump();
@@ -2145,7 +2169,15 @@ impl Parser {
                     _ => {
                         let tok = self.peek().clone();
                         self.error(tok.span, "expected field name or tuple index after `.`");
-                        return None;
+                        let cursor = Span::new(dot_tok.span.end, dot_tok.span.end);
+                        expr = QExpr {
+                            span: expr.span.merge(dot_tok.span),
+                            kind: QExprKind::FieldAccess {
+                                base: Box::new(expr),
+                                field: Spanned::new(String::new(), cursor),
+                            },
+                        };
+                        break;
                     }
                 }
             } else if !no_brace && self.at(&TokenKind::LBrace) {
@@ -2323,7 +2355,7 @@ fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
     match &expr.kind {
         ExprKind::Path(path) if path.member.is_none() => Some(LValue::Local(path.base.clone())),
         ExprKind::Deref(inner) => Some(LValue::Deref(Box::new(expr_to_lvalue(inner)?))),
-        ExprKind::FieldAccess { base, field } => Some(LValue::Field {
+        ExprKind::FieldAccess { base, field } if !field.node.is_empty() => Some(LValue::Field {
             base: Box::new(expr_to_lvalue(base)?),
             field: field.clone(),
         }),

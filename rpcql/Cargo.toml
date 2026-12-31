@@ -3,12 +3,21 @@ name = "rpcql"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "rpcql"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rpcql"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
 
 # Thin project orchestrator: shells out to `rpcqlc` and `rpcql-gen` with zero `rpcql-*` deps.
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 serde.workspace = true
 toml = "0.8"

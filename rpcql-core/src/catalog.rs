@@ -1,7 +1,11 @@
+use crate::dialect::Dialect;
+use crate::span::Span;
 use crate::types::{RecordType, Type};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Current serialization format version for all rpcql artifacts.
 /// Version 0 is pre-release and may break without backwards compatibility.
@@ -206,3 +210,246 @@ impl fmt::Display for SchemaMismatchError {
 }
 
 impl std::error::Error for SchemaMismatchError {}
+
+
+/// Parses a canonical `schema.json` string and checks its `format_version`.
+pub fn load_catalog_from_json(raw: &str) -> Result<Catalog, String> {
+    let catalog = serde_json::from_str::<Catalog>(raw)
+        .map_err(|e| format!("failed to parse schema JSON: {e}"))?;
+    if catalog.format_version != FORMAT_VERSION {
+        return Err(format!(
+            "schema JSON has format_version {}, expected {FORMAT_VERSION}",
+            catalog.format_version
+        ));
+    }
+    Ok(catalog)
+}
+
+/// Reads and parses a canonical `schema.json` file, verifying `format_version`.
+pub fn load_catalog_from_json_file(path: &Path) -> Result<Catalog, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    load_catalog_from_json(&raw).map_err(|e| format!("schema JSON `{}`: {e}", path.display()))
+}
+
+/// Reads and concatenates one or more SQL DDL files and loads them with `dialect`.
+pub fn load_catalog_from_ddl_files(
+    paths: &[PathBuf],
+    dialect: &dyn Dialect,
+) -> Result<Catalog, String> {
+    let mut combined = String::new();
+    for path in paths {
+        let chunk = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read DDL `{}`: {e}", path.display()))?;
+        combined.push_str(&chunk);
+        combined.push('\n');
+    }
+    dialect
+        .load_schema_ddl(&combined)
+        .map_err(|e| format!("failed to load DDL: {e}"))
+}
+
+/// Lightweight, dialect-agnostic scanner that locates the byte [`Span`] of a `CREATE TABLE`
+/// declaration (or a column inside it) in raw SQL DDL text for editor go-to-definition.
+pub fn find_ddl_symbol_span(ddl: &str, table: &str, column: Option<&str>) -> Option<Span> {
+    let tokens = tokenize_ddl(ddl);
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if !tokens[idx].eq_kw("create") {
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        if idx < tokens.len() && (tokens[idx].eq_kw("temp") || tokens[idx].eq_kw("temporary")) {
+            idx += 1;
+        }
+        if idx >= tokens.len() || !tokens[idx].eq_kw("table") {
+            continue;
+        }
+        idx += 1;
+        if idx + 2 < tokens.len()
+            && tokens[idx].eq_kw("if")
+            && tokens[idx + 1].eq_kw("not")
+            && tokens[idx + 2].eq_kw("exists")
+        {
+            idx += 3;
+        }
+        if idx >= tokens.len() || !tokens[idx].is_ident {
+            continue;
+        }
+        let mut table_tok = &tokens[idx];
+        idx += 1;
+        // Skip optional `schema.` qualifier.
+        if idx + 1 < tokens.len() && tokens[idx].text == "." && tokens[idx + 1].is_ident {
+            table_tok = &tokens[idx + 1];
+            idx += 2;
+        }
+        if !table_tok.unquoted().eq_ignore_ascii_case(table) {
+            continue;
+        }
+        let Some(target_col) = column else {
+            return Some(table_tok.span);
+        };
+        if idx >= tokens.len() || tokens[idx].text != "(" {
+            continue;
+        }
+        idx += 1;
+        let mut depth = 1usize;
+        let mut at_item_start = true;
+        while idx < tokens.len() && depth > 0 {
+            let tok = &tokens[idx];
+            if tok.text == "(" {
+                depth += 1;
+                at_item_start = false;
+            } else if tok.text == ")" {
+                depth -= 1;
+                at_item_start = false;
+            } else if depth == 1 && tok.text == "," {
+                at_item_start = true;
+            } else if depth == 1 && at_item_start {
+                at_item_start = false;
+                if tok.is_ident
+                    && !is_ddl_constraint_kw(tok)
+                    && tok.unquoted().eq_ignore_ascii_case(target_col)
+                {
+                    return Some(tok.span);
+                }
+            }
+            idx += 1;
+        }
+    }
+    None
+}
+
+struct DdlTok<'a> {
+    text: &'a str,
+    span: Span,
+    is_ident: bool,
+    quoted: bool,
+}
+
+impl<'a> DdlTok<'a> {
+    fn eq_kw(&self, kw: &str) -> bool {
+        self.is_ident && !self.quoted && self.text.eq_ignore_ascii_case(kw)
+    }
+
+    fn unquoted(&self) -> &'a str {
+        if self.quoted && self.text.len() >= 2 {
+            &self.text[1..self.text.len() - 1]
+        } else {
+            self.text
+        }
+    }
+}
+
+fn is_ddl_constraint_kw(tok: &DdlTok<'_>) -> bool {
+    if tok.quoted {
+        return false;
+    }
+    matches!(
+        tok.text.to_ascii_lowercase().as_str(),
+        "primary" | "foreign" | "unique" | "check" | "constraint" | "index" | "key" | "fulltext"
+            | "spatial"
+    )
+}
+
+fn tokenize_ddl(ddl: &str) -> Vec<DdlTok<'_>> {
+    let bytes = ddl.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(DdlTok {
+                text: &ddl[start..i],
+                span: Span::new(start, i),
+                is_ident: true,
+                quoted: true,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(DdlTok {
+                text: &ddl[start..i],
+                span: Span::new(start, i),
+                is_ident: true,
+                quoted: false,
+            });
+            continue;
+        }
+        if matches!(b, b'(' | b')' | b',' | b'.' | b';') {
+            out.push(DdlTok {
+                text: &ddl[i..i + 1],
+                span: Span::new(i, i + 1),
+                is_ident: false,
+                quoted: false,
+            });
+        }
+        i += 1;
+    }
+    out
+}

@@ -1,3 +1,4 @@
+pub use rpcql_core::LineIndex;
 use rpcql_core::Span;
 use std::fmt;
 
@@ -48,16 +49,6 @@ impl std::error::Error for Diagnostic {}
 pub type CompileResult<T> = Result<T, Vec<Diagnostic>>;
 
 pub fn byte_offset_to_line_col(source: &str, offset: usize) -> (usize, usize) {
-    let clamped = offset.min(source.len());
-    let mut line = 1;
-    let mut col = 1;
-    for ch in source[..clamped].chars() {
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    (line, col)
+    let (line, col) = LineIndex::new(source).line_col_utf8(source, offset);
+    (line as usize + 1, col as usize + 1)
 }

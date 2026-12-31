@@ -2,11 +2,37 @@ use crate::diag::{CompileResult, Diagnostic};
 use crate::token::{Token, TokenKind};
 use rpcql_core::Span;
 
+/// A non-doc comment preserved by [`lex_lossy`] for formatting and editor tooling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub text: String,
+    pub span: Span,
+    pub is_block: bool,
+}
+
+/// Output of [`lex_lossy`], retaining tokens and comments even when lexical errors occur.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LexOutput {
+    pub tokens: Vec<Token>,
+    pub comments: Vec<Comment>,
+    pub errors: Vec<Diagnostic>,
+}
+
 pub fn lex(source: &str) -> CompileResult<Vec<Token>> {
+    let out = lex_lossy(source);
+    if out.errors.is_empty() {
+        Ok(out.tokens)
+    } else {
+        Err(out.errors)
+    }
+}
+
+pub fn lex_lossy(source: &str) -> LexOutput {
     let mut lexer = Lexer {
         source,
         pos: 0,
         prev_was_dot: false,
+        comments: Vec::new(),
         errors: Vec::new(),
     };
     let mut tokens = Vec::new();
@@ -60,10 +86,10 @@ pub fn lex(source: &str) -> CompileResult<Vec<Token>> {
         }
     }
 
-    if lexer.errors.is_empty() {
-        Ok(tokens)
-    } else {
-        Err(lexer.errors)
+    LexOutput {
+        tokens,
+        comments: lexer.comments,
+        errors: lexer.errors,
     }
 }
 
@@ -71,6 +97,7 @@ struct Lexer<'a> {
     source: &'a str,
     pos: usize,
     prev_was_dot: bool,
+    comments: Vec<Comment>,
     errors: Vec<Diagnostic>,
 }
 
@@ -109,11 +136,19 @@ impl<'a> Lexer<'a> {
                 if self.rest().starts_with("///") && !self.rest().starts_with("////") {
                     break;
                 }
-                while let Some(c) = self.bump() {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
                     if c == '\n' {
                         break;
                     }
+                    self.bump();
                 }
+                let text = self.source[start..self.pos].trim_end_matches('\r').to_string();
+                self.comments.push(Comment {
+                    text,
+                    span: Span::new(start, self.pos),
+                    is_block: false,
+                });
                 continue;
             }
             if self.rest().starts_with("/*") {
@@ -134,6 +169,11 @@ impl<'a> Lexer<'a> {
                         "unterminated block comment",
                     ));
                 }
+                self.comments.push(Comment {
+                    text: self.source[start..self.pos].to_string(),
+                    span: Span::new(start, self.pos),
+                    is_block: true,
+                });
                 continue;
             }
             break;

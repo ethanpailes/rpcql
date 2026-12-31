@@ -33,10 +33,32 @@ pub enum Item {
     Modify(ModifyDecl),
 }
 
+impl Item {
+    pub fn span(&self) -> Span {
+        match self {
+            Item::Import(imp) => imp.span(),
+            Item::TypeAlias(ta) => ta.span,
+            Item::Struct(sd) => sd.span,
+            Item::Enum(ed) => ed.span,
+            Item::Fn(fd) => fd.span,
+            Item::Query(qd) => qd.span,
+            Item::Modify(md) => md.span,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportDecl {
     Table { name: Ident, span: Span },
     SchemaWildcard { span: Span },
+}
+
+impl ImportDecl {
+    pub fn span(&self) -> Span {
+        match self {
+            ImportDecl::Table { span, .. } | ImportDecl::SchemaWildcard { span } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -259,6 +281,22 @@ pub enum Stmt {
         has_semi: bool,
         span: Span,
     },
+}
+
+impl Stmt {
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::Empty(span)
+            | Stmt::Break(span)
+            | Stmt::Continue(span)
+            | Stmt::Let { span, .. }
+            | Stmt::LetElse { span, .. }
+            | Stmt::Assign { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::Expr { span, .. } => *span,
+            Stmt::Import(imp) => imp.span(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

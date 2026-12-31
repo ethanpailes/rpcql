@@ -1,7 +1,5 @@
-mod config;
-
 use clap::{Args, Parser, Subcommand};
-use config::{
+use rpcql::config::{
     CONFIG_FILE_NAME, Dialect, Lang, LoadedProject, load_project, render_init_template,
 };
 use std::collections::BTreeSet;

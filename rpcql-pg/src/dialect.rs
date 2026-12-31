@@ -14,24 +14,27 @@ impl Dialect for PgDialect {
     }
 
     fn is_scalar(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "bool"
-                | "int"
-                | "float8"
-                | "numeric"
-                | "text"
-                | "bytea"
-                | "uuid"
-                | "timestamp"
-                | "timestamptz"
-                | "date"
-                | "time"
-                | "interval"
-                | "json"
-                | "jsonb"
-                | "inet"
-        )
+        self.scalar_types().contains(&name)
+    }
+
+    fn scalar_types(&self) -> &[&str] {
+        &[
+            "bool",
+            "int",
+            "float8",
+            "numeric",
+            "text",
+            "bytea",
+            "uuid",
+            "timestamp",
+            "timestamptz",
+            "date",
+            "time",
+            "interval",
+            "json",
+            "jsonb",
+            "inet",
+        ]
     }
 
     fn is_numeric(&self, ty: &ScalarType) -> bool {
@@ -121,6 +124,35 @@ impl Dialect for PgDialect {
             }),
             _ => None,
         }
+    }
+
+    fn scalar_fn_names(&self) -> &[&str] {
+        &[
+            "lower",
+            "upper",
+            "trim",
+            "btrim",
+            "ltrim",
+            "rtrim",
+            "md5",
+            "length",
+            "char_length",
+            "octet_length",
+            "strpos",
+            "like",
+            "ilike",
+            "replace",
+            "substr",
+            "substring",
+            "abs",
+            "round",
+            "ceil",
+            "floor",
+            "now",
+            "current_date",
+            "date_trunc",
+            "gen_random_uuid",
+        ]
     }
 
     fn load_schema_ddl(&self, ddl: &str) -> Result<Catalog, DialectError> {

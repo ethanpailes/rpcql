@@ -59,6 +59,11 @@ pub trait Dialect {
     /// Returns true if `name` is a recognized scalar type for this engine.
     fn is_scalar(&self, name: &str) -> bool;
 
+    /// Returns all recognized scalar type names for this engine (for completions/introspection).
+    fn scalar_types(&self) -> &[&str] {
+        &[]
+    }
+
     fn is_numeric(&self, ty: &ScalarType) -> bool;
     fn is_orderable(&self, ty: &ScalarType) -> bool;
     fn is_equatable(&self, ty: &ScalarType) -> bool;
@@ -97,6 +102,19 @@ pub trait Dialect {
 
     /// Look up a host-engine scalar function callable inside `qexpr`.
     fn scalar_fn_sig(&self, name: &str) -> Option<FnSig>;
+
+    /// Returns all host-engine scalar function names callable inside `qexpr`.
+    fn scalar_fn_names(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Returns all host-engine scalar functions and their signatures.
+    fn scalar_fns(&self) -> Vec<(&str, FnSig)> {
+        self.scalar_fn_names()
+            .iter()
+            .filter_map(|&name| self.scalar_fn_sig(name).map(|sig| (name, sig)))
+            .collect()
+    }
 
     /// Look up a custom host-engine aggregate function callable in aggregate contexts.
     fn agg_fn_sig(&self, _name: &str) -> Option<FnSig> {
@@ -154,10 +172,20 @@ impl Dialect for MockDialect {
     }
 
     fn is_scalar(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "bool" | "int" | "int64" | "float64" | "string" | "timestamp" | "uuid" | "json"
-        )
+        self.scalar_types().contains(&name)
+    }
+
+    fn scalar_types(&self) -> &[&str] {
+        &[
+            "bool",
+            "int",
+            "int64",
+            "float64",
+            "string",
+            "timestamp",
+            "uuid",
+            "json",
+        ]
     }
 
     fn is_numeric(&self, ty: &ScalarType) -> bool {
@@ -203,6 +231,10 @@ impl Dialect for MockDialect {
             }),
             _ => None,
         }
+    }
+
+    fn scalar_fn_names(&self) -> &[&str] {
+        &["lower", "upper", "trim", "like", "abs", "now"]
     }
 
     fn load_schema_ddl(&self, _ddl: &str) -> Result<Catalog, DialectError> {

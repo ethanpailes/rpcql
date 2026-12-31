@@ -736,3 +736,24 @@ fn init_and_gen_mysql_projects() {
         );
     }
 }
+
+#[test]
+fn config_library_discovers_project_from_nested_file_or_dir() {
+    let dir = TempDir::new("config_from");
+    write_file(
+        &dir.path().join("rpcql.toml"),
+        "dialect = \"postgres\"\nschema = \"db/schema.sql\"\n",
+    );
+    let nested_file = dir.path().join("rpcql/queries/sub/users.rpcql");
+    write_file(&nested_file, "");
+
+    let found_from_file = rpcql::config::discover_config_from(&nested_file).unwrap();
+    let found_from_dir = rpcql::config::discover_config_from(nested_file.parent().unwrap()).unwrap();
+    assert_eq!(found_from_file, dir.path().join("rpcql.toml"));
+    assert_eq!(found_from_dir, dir.path().join("rpcql.toml"));
+
+    let loaded = rpcql::config::load_project_from(&nested_file).unwrap();
+    assert_eq!(loaded.root, dir.path());
+    assert_eq!(loaded.config.dialect, rpcql::config::Dialect::Postgres);
+    assert_eq!(loaded.resolve(&loaded.config.schema), dir.path().join("db/schema.sql"));
+}

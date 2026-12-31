@@ -8,7 +8,11 @@ pub mod prune;
 pub mod span;
 pub mod types;
 
-pub use catalog::{Catalog, SchemaMismatch, SchemaMismatchError, TableSchema, FORMAT_VERSION};
+pub use catalog::{
+    find_ddl_symbol_span, load_catalog_from_ddl_files, load_catalog_from_json,
+    load_catalog_from_json_file, Catalog, SchemaMismatch, SchemaMismatchError, TableSchema,
+    FORMAT_VERSION,
+};
 pub use hash::sha256_hex;
 pub use dialect::{
     Dialect, DialectError, FnSig, HostRuntime, MockDialect, ParamBinding, ParamShape, SqlQuery,
@@ -27,7 +31,7 @@ pub use ir::{
 };
 pub use ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
 pub use prune::{compute_needed_cols, expand_record};
-pub use span::{Span, Spanned};
+pub use span::{LineIndex, Span, Spanned};
 pub use types::{
     EnumDef, EnumId, EnumVariantDef, EnumVariantKind, FnId, LocalId, ModId, QueryId, RecordType,
     RelId, RowId, ScalarType, StructDef, StructFieldDef, StructId, Type,

@@ -15,7 +15,11 @@ impl Dialect for SqliteDialect {
     }
 
     fn is_scalar(&self, name: &str) -> bool {
-        matches!(name, "bool" | "int" | "real" | "text" | "blob")
+        self.scalar_types().contains(&name)
+    }
+
+    fn scalar_types(&self) -> &[&str] {
+        &["bool", "int", "real", "text", "blob"]
     }
 
     fn is_numeric(&self, ty: &ScalarType) -> bool {
@@ -86,6 +90,13 @@ impl Dialect for SqliteDialect {
             }),
             _ => None,
         }
+    }
+
+    fn scalar_fn_names(&self) -> &[&str] {
+        &[
+            "lower", "upper", "trim", "ltrim", "rtrim", "hex", "length", "unicode", "instr",
+            "like", "glob", "replace", "substr", "abs", "round",
+        ]
     }
 
     fn load_schema_ddl(&self, ddl: &str) -> Result<Catalog, DialectError> {

@@ -1,4 +1,3 @@
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -6,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "rpcql.toml";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "lowercase")]
 pub enum Dialect {
     Postgres,
@@ -24,7 +24,8 @@ impl Dialect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
     Rust,
@@ -32,7 +33,7 @@ pub enum Lang {
     Python,
     Java,
     Kotlin,
-    #[value(name = "typescript")]
+    #[cfg_attr(feature = "cli", value(name = "typescript"))]
     TypeScript,
 }
 
@@ -276,8 +277,18 @@ pub fn load_project(explicit_config: Option<&Path>) -> Result<LoadedProject, Str
         }
         None => discover_config()?,
     };
+    load_project_file(&config_path)
+}
 
-    let raw = fs::read_to_string(&config_path)
+/// Discovers `rpcql.toml` walking upward from `start` (a file or directory) and loads it.
+pub fn load_project_from(start: &Path) -> Result<LoadedProject, String> {
+    let config_path = discover_config_from(start)?;
+    load_project_file(&config_path)
+}
+
+/// Loads a `LoadedProject` directly from an `rpcql.toml` file path.
+pub fn load_project_file(config_path: &Path) -> Result<LoadedProject, String> {
+    let raw = fs::read_to_string(config_path)
         .map_err(|e| format!("failed to read `{}`: {e}", config_path.display()))?;
     let config: ProjectConfig = toml::from_str(&raw)
         .map_err(|e| format!("failed to parse `{}`: {e}", config_path.display()))?;
@@ -291,10 +302,14 @@ pub fn load_project(explicit_config: Option<&Path>) -> Result<LoadedProject, Str
     Ok(LoadedProject { root, config })
 }
 
-fn discover_config() -> Result<PathBuf, String> {
-    let start = std::env::current_dir()
-        .map_err(|e| format!("failed to determine current directory: {e}"))?;
-    for dir in start.ancestors() {
+/// Walks upward from `start` (a file or directory) to locate the nearest `rpcql.toml`.
+pub fn discover_config_from(start: &Path) -> Result<PathBuf, String> {
+    let base = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
+    for dir in base.ancestors() {
         let candidate = dir.join(CONFIG_FILE_NAME);
         if candidate.is_file() {
             return Ok(candidate);
@@ -302,8 +317,14 @@ fn discover_config() -> Result<PathBuf, String> {
     }
     Err(format!(
         "could not find `{CONFIG_FILE_NAME}` in `{}` or any parent directory (run `rpcql init` to create one)",
-        start.display()
+        base.display()
     ))
+}
+
+fn discover_config() -> Result<PathBuf, String> {
+    let start = std::env::current_dir()
+        .map_err(|e| format!("failed to determine current directory: {e}"))?;
+    discover_config_from(&start)
 }
 
 pub fn render_init_template(

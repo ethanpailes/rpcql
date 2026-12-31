@@ -1,5 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rpcql_core::{Catalog, Dialect, FORMAT_VERSION};
+use rpcql_core::{
+    Catalog, Dialect, load_catalog_from_ddl_files, load_catalog_from_json_file,
+};
 use rpcql_mysql::MysqlDialect;
 use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
@@ -81,29 +83,9 @@ fn main() -> ExitCode {
 
 fn load_catalog(args: &CompileArgs, dialect: &dyn Dialect) -> Result<Catalog, String> {
     if let Some(json_path) = &args.schema_json {
-        let raw = fs::read_to_string(json_path)
-            .map_err(|e| format!("failed to read `{}`: {e}", json_path.display()))?;
-        let catalog = serde_json::from_str::<Catalog>(&raw)
-            .map_err(|e| format!("failed to parse schema JSON `{}`: {e}", json_path.display()))?;
-        if catalog.format_version != FORMAT_VERSION {
-            return Err(format!(
-                "schema JSON `{}` has format_version {}, expected {FORMAT_VERSION}",
-                json_path.display(),
-                catalog.format_version
-            ));
-        }
-        Ok(catalog)
+        load_catalog_from_json_file(json_path)
     } else if !args.ddl.is_empty() {
-        let mut combined = String::new();
-        for p in &args.ddl {
-            let chunk = fs::read_to_string(p)
-                .map_err(|e| format!("failed to read DDL `{}`: {e}", p.display()))?;
-            combined.push_str(&chunk);
-            combined.push('\n');
-        }
-        dialect
-            .load_schema_ddl(&combined)
-            .map_err(|e| format!("failed to load DDL: {e}"))
+        load_catalog_from_ddl_files(&args.ddl, dialect)
     } else {
         Err("either `--ddl <file>` or `--schema-json <file>` must be provided".to_string())
     }

@@ -14,20 +14,23 @@ impl Dialect for MysqlDialect {
     }
 
     fn is_scalar(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "bool"
-                | "int"
-                | "float8"
-                | "numeric"
-                | "text"
-                | "blob"
-                | "datetime"
-                | "timestamp"
-                | "date"
-                | "time"
-                | "json"
-        )
+        self.scalar_types().contains(&name)
+    }
+
+    fn scalar_types(&self) -> &[&str] {
+        &[
+            "bool",
+            "int",
+            "float8",
+            "numeric",
+            "text",
+            "blob",
+            "datetime",
+            "timestamp",
+            "date",
+            "time",
+            "json",
+        ]
     }
 
     fn is_numeric(&self, ty: &ScalarType) -> bool {
@@ -116,6 +119,36 @@ impl Dialect for MysqlDialect {
             }),
             _ => None,
         }
+    }
+
+    fn scalar_fn_names(&self) -> &[&str] {
+        &[
+            "lower",
+            "upper",
+            "trim",
+            "ltrim",
+            "rtrim",
+            "md5",
+            "length",
+            "char_length",
+            "octet_length",
+            "instr",
+            "like",
+            "concat",
+            "replace",
+            "substr",
+            "substring",
+            "abs",
+            "round",
+            "ceil",
+            "ceiling",
+            "floor",
+            "now",
+            "current_timestamp",
+            "curdate",
+            "current_date",
+            "uuid",
+        ]
     }
 
     fn load_schema_ddl(&self, ddl: &str) -> Result<Catalog, DialectError> {
