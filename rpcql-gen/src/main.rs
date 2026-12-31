@@ -2,6 +2,7 @@ mod backend;
 mod config;
 mod go;
 mod interface;
+mod java;
 mod python;
 mod rust;
 
@@ -21,6 +22,7 @@ enum LangArg {
     Rust,
     Go,
     Python,
+    Java,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -64,7 +66,7 @@ struct Cli {
     #[arg(long, value_enum)]
     dialect: Option<DialectArg>,
 
-    /// Target database driver (e.g. `rusqlite`/`rpcql-sqlite`; `tokio-postgres`/`postgres`/`sqlx`; `pgx`/`database-sql`; `psycopg`/`psycopg-async`).
+    /// Target database driver (e.g. `rusqlite`/`rpcql-sqlite`; `tokio-postgres`/`postgres`/`sqlx`; `pgx`/`database-sql`; `psycopg`/`psycopg-async`; `jdbc`).
     #[arg(long)]
     driver: Option<String>,
 
@@ -88,7 +90,7 @@ struct Cli {
     #[arg(long = "client-name")]
     client_name: Option<String>,
 
-    /// Override the generated Go package name (defaults to sanitized module name).
+    /// Override the generated Go or Java package name.
     #[arg(long = "package-name")]
     package_name: Option<String>,
 
@@ -184,6 +186,7 @@ fn run(cli: Cli) -> Result<(), String> {
         LangArg::Rust => &rust::RustBackend,
         LangArg::Go => &go::GoBackend,
         LangArg::Python => &python::PythonBackend,
+        LangArg::Java => &java::JavaBackend,
     };
     let driver = match &cli.driver {
         Some(d) => d.as_str(),

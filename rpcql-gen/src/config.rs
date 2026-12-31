@@ -9,6 +9,16 @@ pub struct Config {
     pub rust: RustConfig,
     pub go: GoConfig,
     pub python: PythonConfig,
+    pub java: JavaConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JavaConfig {
+    pub client_name: Option<String>,
+    pub package_name: Option<String>,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -186,6 +196,45 @@ impl Config {
             "real" => Ok("float"),
             "text" => Ok("str"),
             "blob" => Ok("bytes"),
+            other => Err(format!("unsupported SQLite scalar type `{other}`")),
+        }
+    }
+
+    /// Resolves a PostgreSQL `rpcql` scalar type to its configured Java type name.
+    pub fn java_pg_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.java.postgres.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "boolean",
+            "int" => "long",
+            "float8" => "double",
+            "text" => "String",
+            "bytea" => "byte[]",
+            "uuid" => "String",
+            "numeric" => "String",
+            "timestamp" => "String",
+            "timestamptz" => "String",
+            "date" => "String",
+            "time" => "String",
+            "interval" => "String",
+            "json" | "jsonb" => "String",
+            "inet" => "String",
+            _ => "String",
+        }
+    }
+
+    /// Resolves a SQLite `rpcql` scalar type to its configured Java type name.
+    pub fn java_sqlite_scalar<'a>(&'a self, name: &'a str) -> Result<&'a str, String> {
+        if let Some(custom) = self.java.sqlite.types.get(name) {
+            return Ok(custom.as_str());
+        }
+        match name {
+            "bool" => Ok("boolean"),
+            "int" => Ok("long"),
+            "real" => Ok("double"),
+            "text" => Ok("String"),
+            "blob" => Ok("byte[]"),
             other => Err(format!("unsupported SQLite scalar type `{other}`")),
         }
     }

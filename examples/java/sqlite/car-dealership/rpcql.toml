@@ -1,0 +1,8 @@
+dialect = "sqlite"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "java"
+# driver = "rpcql-sqlite"      # default for java + sqlite
+# out = "src/main/java/rpcql"  # default for java

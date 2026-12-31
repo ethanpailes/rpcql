@@ -28,6 +28,7 @@ pub enum Lang {
     Rust,
     Go,
     Python,
+    Java,
 }
 
 impl Lang {
@@ -36,6 +37,7 @@ impl Lang {
             Self::Rust => "rust",
             Self::Go => "go",
             Self::Python => "python",
+            Self::Java => "java",
         }
     }
 
@@ -44,6 +46,7 @@ impl Lang {
             Self::Rust => "rs",
             Self::Go => "go",
             Self::Python => "py",
+            Self::Java => "java",
         }
     }
 
@@ -52,6 +55,7 @@ impl Lang {
             Self::Rust => "src/rpcql",
             Self::Go => "internal/rpcql",
             Self::Python => "src/rpcql",
+            Self::Java => "src/main/java/rpcql",
         }
     }
 }
@@ -95,6 +99,7 @@ pub struct CodegenConfig {
     pub rust: RustCodegenConfig,
     pub go: GoCodegenConfig,
     pub python: PythonCodegenConfig,
+    pub java: JavaCodegenConfig,
 }
 
 impl Default for CodegenConfig {
@@ -106,6 +111,7 @@ impl Default for CodegenConfig {
             rust: RustCodegenConfig::default(),
             go: GoCodegenConfig::default(),
             python: PythonCodegenConfig::default(),
+            java: JavaCodegenConfig::default(),
         }
     }
 }
@@ -149,6 +155,17 @@ pub struct PythonCodegenConfig {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct JavaCodegenConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DialectTypesConfig {
     pub types: BTreeMap<String, String>,
 }
@@ -159,6 +176,7 @@ struct GenToolConfig<'a> {
     rust: &'a RustCodegenConfig,
     go: &'a GoCodegenConfig,
     python: &'a PythonCodegenConfig,
+    java: &'a JavaCodegenConfig,
 }
 
 impl ProjectConfig {
@@ -167,6 +185,7 @@ impl ProjectConfig {
             rust: &self.codegen.rust,
             go: &self.codegen.go,
             python: &self.codegen.python,
+            java: &self.codegen.java,
         };
         toml::to_string(&cfg)
             .map_err(|e| format!("failed to serialize codegen config: {e}"))
@@ -264,6 +283,8 @@ pub fn render_init_template(
                 "# driver = \"psycopg\" # options: psycopg, psycopg-async".to_string()
             }
             (Lang::Python, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
+            (Lang::Java, Dialect::Postgres) => "# driver = \"jdbc\"".to_string(),
+            (Lang::Java, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
         },
     };
     let postgres_section = match dialect {
@@ -283,6 +304,8 @@ versioned = true
         (Lang::Go, Dialect::Sqlite) => "text = \"string\"",
         (Lang::Python, Dialect::Postgres) => "uuid = \"uuid.UUID\"",
         (Lang::Python, Dialect::Sqlite) => "text = \"str\"",
+        (Lang::Java, Dialect::Postgres) => "uuid = \"java.util.UUID\"",
+        (Lang::Java, Dialect::Sqlite) => "text = \"String\"",
     };
 
     format!(

@@ -227,6 +227,28 @@ fn run_gen(
                 validate_py_mod_stem(&q.stem, &q.path)?;
             }
         }
+        Lang::Java => {
+            if project.config.codegen.java.client_name.is_some() && queries.len() > 1 {
+                return Err(
+                    "`codegen.java.client_name` cannot be set when generating multiple `.rpcql` modules into one package"
+                        .to_string(),
+                );
+            }
+            let mut seen_classes = BTreeSet::new();
+            for q in &queries {
+                validate_java_mod_stem(&q.stem, &q.path)?;
+                let class_name = java_client_class_name(
+                    &q.stem,
+                    project.config.codegen.java.client_name.as_deref(),
+                );
+                if !seen_classes.insert(class_name.clone()) {
+                    return Err(format!(
+                        "query file `{}` collides with another module producing `{class_name}.java`",
+                        q.path.display()
+                    ));
+                }
+            }
+        }
     }
 
     let tmp = TempDir::new()?;
@@ -255,6 +277,13 @@ fn run_gen(
             let code_name = match lang {
                 Lang::Rust | Lang::Python => format!("{}.{ext}", q.stem),
                 Lang::Go => format!("{}/{}.{ext}", q.stem, q.stem),
+                Lang::Java => format!(
+                    "{}.{ext}",
+                    java_client_class_name(
+                        &q.stem,
+                        project.config.codegen.java.client_name.as_deref(),
+                    )
+                ),
             };
             let staged_code_path = stage_code.join(&code_name);
 
@@ -272,6 +301,15 @@ fn run_gen(
                 .arg(&staged_code_path);
             if lang == Lang::Go {
                 cmd.arg("--package-name").arg(&q.stem);
+            } else if lang == Lang::Java {
+                let class_name = java_client_class_name(
+                    &q.stem,
+                    project.config.codegen.java.client_name.as_deref(),
+                );
+                cmd.arg("--client-name").arg(class_name);
+                if let Some(pkg) = &project.config.codegen.java.package_name {
+                    cmd.arg("--package-name").arg(pkg);
+                }
             }
             push_schema_flag(&mut cmd, &schema_path);
 
@@ -695,6 +733,46 @@ fn validate_go_pkg_stem(stem: &str, path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn validate_java_mod_stem(stem: &str, path: &Path) -> Result<(), String> {
+    let mut chars = stem.chars();
+    let valid = match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(format!(
+            "query file `{}` is not a valid Java module name (use ASCII letters, digits, and `_`)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn java_client_class_name(stem: &str, override_name: Option<&str>) -> String {
+    if let Some(name) = override_name {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    let mut cap_next = true;
+    for ch in stem.chars() {
+        if ch == '_' || ch == '-' || ch == ' ' {
+            cap_next = true;
+        } else if cap_next {
+            out.extend(ch.to_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Module");
+    }
+    out.push_str("Client");
+    out
 }
 
 fn validate_py_mod_stem(stem: &str, path: &Path) -> Result<(), String> {
