@@ -68,7 +68,7 @@ When shared mutable reference semantics are desired in the script phase, rpcql p
 
 ### 2.2 Table Imports
 
-Database tables are **not** implicitly in scope; they must be imported via:
+Database tables are **not** implicitly in scope; they may be referenced inline via `schema::name` (which yields the base table `name` from the host catalog with type `rel R_name`, without needing an `import`), or imported into scope via:
 
 - `import schema::name;` — binds the value `name` in the current scope (module-level or block-level) to the base table `name` from the host catalog, with type `rel R_name` where `R_name` is the table's schema. It is a compile-time error if `name` does not exist in the catalog.
 - `import schema::*;` — brings all tables in the host catalog into the current scope as ambient bindings.

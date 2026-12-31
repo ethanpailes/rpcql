@@ -134,7 +134,7 @@ import_decl    = "import" "schema" "::" ( IDENT | "*" ) ";"
 
 (`as` is a contextual keyword recognized only inside `import_decl`.)
 
-- **Table imports** (`import schema::users;`, `import schema::*;`) may appear at the top level or inside any block.
+- **Table imports** (`import schema::users;`, `import schema::*;`) may appear at the top level or inside any block. Tables may also be referenced directly inline as `schema::users` without an import.
 - **Module and symbol imports** (`import inventory;`, `import common::pagination as page;`, `import common::Patch;`, `import common::Patch as P;`) may appear **only at the top level** and do **not** allow wildcard `*` imports.
 
 Examples:

@@ -3698,6 +3698,36 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
             ast::ExprKind::Path(path) => {
                 if !path.is_single() {
+                    if path.segments.len() == 2 && path.segments[0].node == "schema" {
+                        let table = &path.segments[1];
+                        let Some(ts) = self.catalog.get(&table.node) else {
+                            self.error(
+                                table.span,
+                                format!("unknown table `{}` in database catalog", table.node),
+                            );
+                            return self.make_expr(
+                                ExprIrKind::Literal(Literal::Unit),
+                                InfType::Error,
+                                span,
+                            );
+                        };
+                        let row = ts.record_type();
+                        let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
+                        if let Some(sem) = &mut self.semantics {
+                            sem.record_resolution(
+                                table.span,
+                                Symbol {
+                                    name: table.node.clone(),
+                                    kind: SymbolKind::Table,
+                                    def_span: None,
+                                    owner: None,
+                                    doc: ts.doc.clone(),
+                                    module: None,
+                                },
+                            );
+                        }
+                        return self.make_expr(ExprIrKind::Table(table.node.clone()), ty, span);
+                    }
                     let prefix = &path.segments[..path.segments.len() - 1];
                     let member = path.last();
                     if let Some((eid, enum_span)) = self.resolve_enum_prefix(prefix) {

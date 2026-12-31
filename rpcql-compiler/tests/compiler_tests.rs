@@ -1356,3 +1356,51 @@ query bad(r: One<{ id: int }>) { 1 }
         "",
     );
 }
+
+#[test]
+fn inline_schema_table_references_without_import() {
+    let out = ok(r#"
+fn only_active(r: typeof(schema::users)) {
+    r.filter(\u -> u.active)
+}
+
+query active_names() {
+    only_active(schema::users).map(\u -> { id: u.id, name: u.name })
+}
+
+query with_shadowed_local(users: int) {
+    schema::users.filter(\u -> u.id == users).map(\u -> { id: u.id })
+}
+
+modify add_user(id: int, user_id: int, name: string, meta: json) {
+    schema::users.insert({ id: id, user_id: user_id, name: name, active: true, age: unknown, meta: meta })
+}
+
+modify deactivate_user(id: int) {
+    schema::users.filter(\u -> u.id == id).update(\u -> u { active: false })
+}
+
+modify delete_user(id: int) {
+    schema::users.filter(\u -> u.id == id).delete()
+}
+"#);
+
+    let ref_users = out.module.referenced_schema.get("users").unwrap();
+    assert!(ref_users.columns.contains_key("id"));
+    assert!(ref_users.columns.contains_key("name"));
+    assert!(ref_users.columns.contains_key("active"));
+
+    assert_err_contains(
+        "query bad() { schema::nonexistent.map(\\r -> { id: r.id }) }",
+        "unknown table `nonexistent` in database catalog",
+    );
+    assert_err_contains(
+        "query bad() { schema::users }",
+        "explicit",
+    );
+    // Wildcard is only valid in `import schema::*;`, not inline.
+    assert_err_contains(
+        "query bad() { schema::* }",
+        "",
+    );
+}

@@ -968,12 +968,18 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
             .collect();
         let mut items = Vec::new();
         if qualifier == "schema" {
-            items.push(CompletionItem {
-                label: "*".to_string(),
-                kind: Some(CompletionItemKind::KEYWORD),
-                detail: Some("Import all tables".to_string()),
-                ..CompletionItem::default()
-            });
+            let in_import = before_colons
+                .trim_end_matches("schema")
+                .trim_end()
+                .ends_with("import");
+            if in_import {
+                items.push(CompletionItem {
+                    label: "*".to_string(),
+                    kind: Some(CompletionItemKind::KEYWORD),
+                    detail: Some("Import all tables".to_string()),
+                    ..CompletionItem::default()
+                });
+            }
             for (tname, ts) in &doc.catalog.tables {
                 items.push(CompletionItem {
                     label: tname.clone(),

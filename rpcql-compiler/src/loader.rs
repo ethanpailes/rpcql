@@ -353,7 +353,7 @@ impl<'a> GraphBuilder<'a> {
                 continue;
             }
             let first = path.segments[0].node.as_str();
-            if local_types.contains(first) || imported_bindings.contains(first) {
+            if first == "schema" || local_types.contains(first) || imported_bindings.contains(first) {
                 continue;
             }
             let segs: Vec<String> = path.segments.iter().map(|s| s.node.clone()).collect();

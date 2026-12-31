@@ -1816,6 +1816,18 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::Schema => {
+                let schema_span = self.bump().span;
+                self.expect(&TokenKind::ColonColon)?;
+                let table = self.expect_ident()?;
+                let span = schema_span.merge(table.span);
+                Some(Expr {
+                    kind: ExprKind::Path(TypePath {
+                        segments: vec![Spanned::new("schema".to_string(), schema_span), table],
+                    }),
+                    span,
+                })
+            }
             TokenKind::Ident(_) => {
                 let path = self.parse_type_path()?;
                 let pspan = path.span();
