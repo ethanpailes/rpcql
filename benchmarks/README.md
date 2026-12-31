@@ -10,8 +10,8 @@ benchmarks/record.sh --suite interp --quick         # smoke test, prints instead
 benchmarks/record.sh --filter lsp/ --no-record      # full-length run, prints instead of recording
 ```
 
-Requirements: `jq`, `flock`, and for the live suites a pgrx-managed PostgreSQL 19 (see
-[TESTING.md](../TESTING.md)) and MariaDB. Cargo always runs `--offline`. If any suite fails,
+Requirements: `jq`, `flock`, and for the live suites `podman` with the pinned database images
+pulled (see [TESTING.md](../TESTING.md)). Cargo always runs `--offline`. If any suite fails,
 nothing is recorded.
 
 Run on an otherwise idle machine, and only compare runs from the same machine.
@@ -29,8 +29,10 @@ Run on an otherwise idle machine, and only compare runs from the same machine.
 Each harness lives in a crate that already depends on everything it needs, so none of them
 require `Cargo.toml` changes.
 
-`sql-pg` and `sql-mysql` need a server. `benchmarks/with_pg.sh` and `benchmarks/with_mariadb.sh`
-start a throwaway one, run a command with `BENCH_PG_URL` or `BENCH_MYSQL_URL` set, and clean up:
+`sql-pg` and `sql-mysql` need a server. `benchmarks/with_pg.sh`, `benchmarks/with_mariadb.sh`, and
+`benchmarks/with_mysql.sh` start throwaway Podman containers (`postgres:19`, `mariadb:11.8`, and
+`mysql:8.4` with `--tmpfs` data dirs), run a command with `BENCH_PG_URL` or `BENCH_MYSQL_URL` set,
+and remove the container on exit:
 
 ```bash
 cargo run --offline --release -p rpcql-interp --example bench_interp -- --quick
@@ -38,7 +40,9 @@ benchmarks/with_pg.sh cargo run --offline --release -p rpcqlc --example bench_sq
 benchmarks/with_mariadb.sh cargo run --offline --release -p rpcqlc --example bench_sql_mysql -- --quick
 ```
 
-The ports are 55453 and 33453, overridable with `BENCH_PG_PORT` and `BENCH_MYSQL_PORT`.
+Host ports default to ephemeral loopback ports, overridable with `BENCH_PG_PORT` and
+`BENCH_MYSQL_PORT`. Images are overridable with `BENCH_PG_IMAGE`, `BENCH_MARIADB_IMAGE`, and
+`BENCH_MYSQL_IMAGE`.
 
 ## Log format
 

@@ -30,10 +30,11 @@ Use this skill to run a repeatable, **read-and-measure-only** polish pass (no bu
    - `@name` is a wakeup doorbell, never a CC. Never spam `@all`.
    - Start final completion posts with `@<next-peer> [done]` (or `@coordinator [done]`).
    - Reference earlier posts by sequence number (`#14`); never copy-paste another worker's report.
-8. **Unique temporary database ports.** Any worker launching a local DB must use its assigned port, `mktemp -d`, and a `trap` cleanup handler:
-   - PostgreSQL 19: `~/.pgrx/19.0/pgrx-install/bin/{initdb,pg_ctl,psql}`
-   - MariaDB: `/usr/bin/mariadb-install-db`, `/usr/sbin/mariadbd`, `/usr/bin/mysql` (used for both `mysql` and `mariadb` SQL benchmarks/tests)
-   - `rpcql-pg-ext` checks require `LIBCLANG_PATH=/usr/lib/llvm-19/lib CLANG_PATH=/usr/bin/clang-19`.
+8. **Ephemeral Podman containers for live databases.** Use `podman run -d --rm --pull=never -p 127.0.0.1::... --tmpfs ...` (or `benchmarks/with_{pg,mariadb,mysql}.sh`) with a `trap 'podman rm -f ...' EXIT` cleanup handler so runs are reproducible and never collide on ports:
+   - PostgreSQL 19: `docker.io/library/postgres:19`
+   - MariaDB 11.8: `docker.io/library/mariadb:11.8`
+   - MySQL 8.4: `docker.io/library/mysql:8.4`
+   - `rpcql-pg-ext` checks still require `LIBCLANG_PATH=/usr/lib/llvm-19/lib CLANG_PATH=/usr/bin/clang-19` and `cargo-pgrx`.
 
 ## Pre-Flight Check
 

@@ -1,16 +1,20 @@
 //! Cross-crate differential parity tests between `rpcql-interp` and the SQL backends
 //! (`rpcql-sqlite`, `rpcql-pg` against live PostgreSQL 19, and `rpcql-mysql` against live
-//! MariaDB 11.8 under both `mariadb` and `mysql` dialects).
+//! MariaDB 11.8 for `mariadb` and live MySQL 8.4 for `mysql`).
 //!
 //! Server lifecycle:
-//! - Lazily starts ephemeral PostgreSQL 19 on `127.0.0.1:55452` (from
-//!   `~/.pgrx/19.0/pgrx-install/bin`) and ephemeral MariaDB 11.8 on `127.0.0.1:33452` (from
-//!   `/usr/bin/mariadb-install-db` + `/usr/sbin/mariadbd`) using `OnceLock`, and stops them and
-//!   removes their temp directories in an `atexit` hook (including on non-zero exit).
-//! - Override with `RPCQL_IX_PG_URL` / `RPCQL_IX_MYSQL_URL` to reuse externally started servers.
-//! - If a local database binary is absent (and no env override is set), tests requiring that
-//!   server print a notice to stderr and skip cleanly so `cargo test --offline --workspace` works
-//!   on hosts without local PG/MariaDB installations.
+//! - Lazily starts ephemeral `podman` containers on loopback ephemeral ports (`127.0.0.1::...`)
+//!   with `--tmpfs` data directories using `OnceLock`, and removes them via `podman rm -f` in an
+//!   `atexit` hook (including on non-zero exit).
+//! - Default images (overridable via `RPCQL_IX_{PG,MARIADB,MYSQL}_IMAGE`):
+//!   - PostgreSQL: `docker.io/library/postgres:19`
+//!   - MariaDB: `docker.io/library/mariadb:11.8`
+//!   - MySQL: `docker.io/library/mysql:8.4`
+//! - Override with `RPCQL_IX_PG_URL` / `RPCQL_IX_MARIADB_URL` / `RPCQL_IX_MYSQL_URL` to reuse
+//!   externally started servers.
+//! - If `podman` is unavailable or an image is not cached locally (and no URL override is set),
+//!   tests requiring that server print a notice to stderr and skip cleanly so
+//!   `cargo test --offline --workspace` stays offline-safe.
 
 use mysql::prelude::*;
 use rpcql_core::{
@@ -29,52 +33,54 @@ use rpcql_sqlite::{SqliteDialect, SqliteRuntime, SqliteScalar};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const PG_PORT: u16 = 55452;
-const MARIA_PORT: u16 = 33452;
+const DEFAULT_PG_IMAGE: &str = "docker.io/library/postgres:19";
+const DEFAULT_MARIADB_IMAGE: &str = "docker.io/library/mariadb:11.8";
+const DEFAULT_MYSQL_IMAGE: &str = "docker.io/library/mysql:8.4";
 
 static CASE_SEQ: AtomicU64 = AtomicU64::new(0);
 static ATEXIT_ONCE: Once = Once::new();
-static PG_SERVER: OnceLock<Option<PgServer>> = OnceLock::new();
-static MARIA_SERVER: OnceLock<Option<MariaServer>> = OnceLock::new();
+static PODMAN_OK: OnceLock<bool> = OnceLock::new();
+static PG_SERVER: OnceLock<Option<DbServer>> = OnceLock::new();
+static MARIA_SERVER: OnceLock<Option<DbServer>> = OnceLock::new();
+static MYSQL_SERVER: OnceLock<Option<DbServer>> = OnceLock::new();
 
 unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
 }
 
-extern "C" fn cleanup_ephemeral_servers() {
-    if let Some(Some(pg)) = PG_SERVER.get()
-        && let Some((pg_ctl, data_dir, root_dir)) = &pg.owned
+fn stop_container(cell: &OnceLock<Option<DbServer>>, sql_shutdown: bool) {
+    if let Some(Some(server)) = cell.get()
+        && let Some(container) = &server.container
     {
-        let _ = Command::new(pg_ctl)
-            .args([
-                "-D",
-                data_dir.to_str().unwrap_or(""),
-                "-m",
-                "immediate",
-                "stop",
-            ])
+        if sql_shutdown
+            && let Ok(opts) = mysql::Opts::from_url(&server.url)
+            && let Ok(mut conn) = mysql::Conn::new(opts)
+        {
+            let _ = conn.query_drop("SHUTDOWN");
+            drop(conn);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && container_running(container) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = Command::new("podman")
+            .args(["rm", "-f", "-t", "0", container])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = fs::remove_dir_all(root_dir);
     }
-    if let Some(Some(maria)) = MARIA_SERVER.get()
-        && let Some((child_mutex, root_dir)) = &maria.owned
-    {
-        if let Ok(mut guard) = child_mutex.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = fs::remove_dir_all(root_dir);
-    }
+}
+
+extern "C" fn cleanup_ephemeral_servers() {
+    stop_container(&PG_SERVER, false);
+    stop_container(&MARIA_SERVER, true);
+    stop_container(&MYSQL_SERVER, true);
 }
 
 fn register_atexit() {
@@ -83,14 +89,9 @@ fn register_atexit() {
     });
 }
 
-struct PgServer {
+struct DbServer {
     url: String,
-    owned: Option<(PathBuf, PathBuf, PathBuf)>,
-}
-
-struct MariaServer {
-    url: String,
-    owned: Option<(Mutex<Option<Child>>, PathBuf)>,
+    container: Option<String>,
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -119,77 +120,193 @@ impl Drop for TempDir {
     }
 }
 
+fn podman_available() -> bool {
+    *PODMAN_OK.get_or_init(|| {
+        Command::new("podman")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+fn container_running(name: &str) -> bool {
+    Command::new("podman")
+        .args(["inspect", "-f", "{{.State.Running}}", name])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+fn container_logs(name: &str) -> String {
+    Command::new("podman")
+        .args(["logs", name])
+        .output()
+        .map(|o| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn start_podman_db(
+    label: &str,
+    slug: &str,
+    url_env: &str,
+    image_env: &str,
+    default_image: &str,
+    container_port: u16,
+    podman_args: &[&str],
+    env_vars: &[(&str, &str)],
+    extra_args: &[&str],
+    timeout: Duration,
+    build_url: impl Fn(u16) -> String,
+    is_ready: impl Fn(&str) -> bool,
+) -> Option<DbServer> {
+    if let Ok(url) = std::env::var(url_env)
+        && !url.is_empty()
+    {
+        return Some(DbServer {
+            url,
+            container: None,
+        });
+    }
+    let image = std::env::var(image_env)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_image.to_string());
+
+    if !podman_available() {
+        eprintln!("skipping {label} parity checks: podman unavailable and {url_env} unset");
+        return None;
+    }
+    let has_image = Command::new("podman")
+        .args(["image", "exists", &image])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_image {
+        eprintln!(
+            "skipping {label} parity checks: image {image} not pulled and {url_env} unset (run: podman pull {image})"
+        );
+        return None;
+    }
+
+    register_atexit();
+    let seq = CASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("rpcql-ix-{slug}-{}-{seq}", std::process::id());
+    let mut cmd = Command::new("podman");
+    cmd.args([
+        "run",
+        "-d",
+        "--pull=never",
+        "--name",
+        &name,
+        "-p",
+        &format!("127.0.0.1::{container_port}"),
+    ]);
+    cmd.args(podman_args);
+    for (k, v) in env_vars {
+        cmd.args(["-e", &format!("{k}={v}")]);
+    }
+    cmd.arg(&image);
+    cmd.args(extra_args);
+    let run_out = cmd.output().expect("spawn podman run");
+    if !run_out.status.success() {
+        panic!(
+            "podman run for {label} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    let port_out = Command::new("podman")
+        .args(["port", &name, &format!("{container_port}/tcp")])
+        .output()
+        .expect("spawn podman port");
+    let host_port: u16 = String::from_utf8_lossy(&port_out.stdout)
+        .lines()
+        .next()
+        .and_then(|line| line.trim().rsplit(':').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| {
+            let logs = container_logs(&name);
+            let _ = Command::new("podman").args(["rm", "-f", "-t", "0", &name]).status();
+            panic!(
+                "failed to resolve host port for {label}: stdout={:?} stderr={:?}\nlogs:\n{logs}",
+                String::from_utf8_lossy(&port_out.stdout),
+                String::from_utf8_lossy(&port_out.stderr)
+            );
+        });
+
+    let url = build_url(host_port);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_ready(&url) {
+            break;
+        }
+        if !container_running(&name) {
+            let logs = container_logs(&name);
+            let _ = Command::new("podman").args(["rm", "-f", "-t", "0", &name]).status();
+            panic!("{label} container exited prematurely:\n{logs}");
+        }
+        if Instant::now() >= deadline {
+            let logs = container_logs(&name);
+            let _ = Command::new("podman").args(["rm", "-f", "-t", "0", &name]).status();
+            panic!("timed out waiting for {label} on 127.0.0.1:{host_port}:\n{logs}");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    Some(DbServer {
+        url,
+        container: Some(name),
+    })
+}
+
 fn pg_url() -> Option<&'static str> {
     PG_SERVER
         .get_or_init(|| {
-            if let Ok(url) = std::env::var("RPCQL_IX_PG_URL")
-                && !url.is_empty()
-            {
-                return Some(PgServer { url, owned: None });
-            }
-            let home = std::env::var("HOME").ok()?;
-            let bin_dir = PathBuf::from(home).join(".pgrx/19.0/pgrx-install/bin");
-            let initdb = bin_dir.join("initdb");
-            let pg_ctl = bin_dir.join("pg_ctl");
-            if !initdb.is_file() || !pg_ctl.is_file() {
-                eprintln!(
-                    "skipping PG 19 parity checks: {} not found and RPCQL_IX_PG_URL unset",
-                    pg_ctl.display()
-                );
-                return None;
-            }
-            register_atexit();
-            let root = unique_temp_dir("rpcql_ix_pg");
-            let data = root.join("data");
-            let log = root.join("pg.log");
-            let init_out = Command::new(&initdb)
-                .args([
-                    "-D",
-                    data.to_str().unwrap(),
-                    "-A",
-                    "trust",
-                    "-U",
-                    "postgres",
-                    "--no-sync",
-                    "--encoding=UTF8",
-                    "--locale=C.UTF-8",
-                ])
-                .output()
-                .expect("spawn initdb");
-            assert!(
-                init_out.status.success(),
-                "initdb failed:\n{}",
-                String::from_utf8_lossy(&init_out.stderr)
-            );
-            let opts = format!(
-                "-p {PG_PORT} -h 127.0.0.1 -k {} -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=64",
-                root.display()
-            );
-            let start_out = Command::new(&pg_ctl)
-                .args([
-                    "-D",
-                    data.to_str().unwrap(),
-                    "-l",
-                    log.to_str().unwrap(),
-                    "-o",
-                    &opts,
-                    "start",
-                ])
-                .output()
-                .expect("spawn pg_ctl");
-            if !start_out.status.success() {
-                let log_txt = fs::read_to_string(&log).unwrap_or_default();
-                let _ = fs::remove_dir_all(&root);
-                panic!(
-                    "pg_ctl start failed:\nstderr: {}\nlog: {log_txt}",
-                    String::from_utf8_lossy(&start_out.stderr)
-                );
-            }
-            let url = format!("postgres://postgres@127.0.0.1:{PG_PORT}/postgres");
-            Some(PgServer {
-                url,
-                owned: Some((pg_ctl, data, root)),
-            })
+            start_podman_db(
+                "PostgreSQL",
+                "pg",
+                "RPCQL_IX_PG_URL",
+                "RPCQL_IX_PG_IMAGE",
+                DEFAULT_PG_IMAGE,
+                5432,
+                &["--tmpfs", "/var/lib/postgresql:rw,noexec,nosuid"],
+                &[
+                    ("POSTGRES_HOST_AUTH_METHOD", "trust"),
+                    ("POSTGRES_USER", "postgres"),
+                    ("POSTGRES_DB", "postgres"),
+                    (
+                        "POSTGRES_INITDB_ARGS",
+                        "--no-sync --encoding=UTF8 --locale=C.UTF-8",
+                    ),
+                ],
+                &[
+                    "-c",
+                    "fsync=off",
+                    "-c",
+                    "synchronous_commit=off",
+                    "-c",
+                    "full_page_writes=off",
+                    "-c",
+                    "max_connections=64",
+                ],
+                Duration::from_secs(30),
+                |port| format!("postgres://postgres@127.0.0.1:{port}/postgres"),
+                |url| {
+                    postgres::Client::connect(url, postgres::NoTls)
+                        .and_then(|mut c| c.simple_query("SELECT 1"))
+                        .is_ok()
+                },
+            )
         })
         .as_ref()
         .map(|s| s.url.as_str())
@@ -198,88 +315,82 @@ fn pg_url() -> Option<&'static str> {
 fn maria_url() -> Option<&'static str> {
     MARIA_SERVER
         .get_or_init(|| {
-            if let Ok(url) = std::env::var("RPCQL_IX_MYSQL_URL")
-                && !url.is_empty()
-            {
-                return Some(MariaServer { url, owned: None });
-            }
-            let install_db = Path::new("/usr/bin/mariadb-install-db");
-            let mariadbd = Path::new("/usr/sbin/mariadbd");
-            if !install_db.is_file() || !mariadbd.is_file() {
-                eprintln!(
-                    "skipping MariaDB parity checks: {} not found and RPCQL_IX_MYSQL_URL unset",
-                    mariadbd.display()
-                );
-                return None;
-            }
-            register_atexit();
-            let root = unique_temp_dir("rpcql_ix_maria");
-            let data = root.join("data");
-            let sock = root.join("maria.sock");
-            let pid = root.join("maria.pid");
-            let log = root.join("maria.log");
-            let init_out = Command::new(install_db)
-                .args([
-                    "--no-defaults",
-                    "--basedir=/usr",
-                    &format!("--datadir={}", data.display()),
-                    "--auth-root-authentication-method=normal",
-                    "--skip-test-db",
-                ])
-                .output()
-                .expect("spawn mariadb-install-db");
-            assert!(
-                init_out.status.success(),
-                "mariadb-install-db failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&init_out.stdout),
-                String::from_utf8_lossy(&init_out.stderr)
+            let boot = concat!(
+                "set -e; ",
+                "mkdir -p /var/lib/mysql /run/mysqld; ",
+                "chown -R mysql:mysql /var/lib/mysql /run/mysqld; ",
+                "mariadb-install-db --user=mysql --datadir=/var/lib/mysql ",
+                "--auth-root-authentication-method=normal --skip-test-db >/dev/null; ",
+                "printf \"%s\\n\" ",
+                "\"CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '';\" ",
+                "\"GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;\" ",
+                "\"FLUSH PRIVILEGES;\" >/run/mysqld/init.sql; ",
+                "chown mysql:mysql /run/mysqld/init.sql; ",
+                "exec mariadbd --user=mysql --datadir=/var/lib/mysql ",
+                "--socket=/run/mysqld/mysqld.sock --bind-address=0.0.0.0 --port=3306 ",
+                "--skip-name-resolve --character-set-server=utf8mb4 ",
+                "--innodb-use-native-aio=0 --innodb-flush-log-at-trx-commit=0 ",
+                "--innodb-buffer-pool-size=16M --max-connections=64 --skip-log-bin ",
+                "--init-file=/run/mysqld/init.sql"
             );
-            let mut child = Command::new(mariadbd)
-                .args([
-                    "--no-defaults",
-                    &format!("--datadir={}", data.display()),
-                    &format!("--socket={}", sock.display()),
-                    &format!("--pid-file={}", pid.display()),
-                    &format!("--port={MARIA_PORT}"),
-                    "--bind-address=127.0.0.1",
-                    &format!("--log-error={}", log.display()),
-                    "--lc-messages-dir=/usr/share/mysql",
-                    "--innodb-use-native-aio=0",
+            start_podman_db(
+                "MariaDB",
+                "maria",
+                "RPCQL_IX_MARIADB_URL",
+                "RPCQL_IX_MARIADB_IMAGE",
+                DEFAULT_MARIADB_IMAGE,
+                3306,
+                &[
+                    "--tmpfs",
+                    "/var/lib/mysql:rw,noexec,nosuid",
+                    "--tmpfs",
+                    "/run/mysqld:rw,noexec,nosuid",
+                    "--entrypoint",
+                    "bash",
+                ],
+                &[],
+                &["-c", boot],
+                Duration::from_secs(45),
+                |port| format!("mysql://root@127.0.0.1:{port}/mysql"),
+                |url| {
+                    mysql::Conn::new(mysql::Opts::from_url(url).unwrap())
+                        .and_then(|mut c| c.query_drop("SELECT 1"))
+                        .is_ok()
+                },
+            )
+        })
+        .as_ref()
+        .map(|s| s.url.as_str())
+}
+
+fn mysql_url() -> Option<&'static str> {
+    MYSQL_SERVER
+        .get_or_init(|| {
+            start_podman_db(
+                "MySQL",
+                "mysql",
+                "RPCQL_IX_MYSQL_URL",
+                "RPCQL_IX_MYSQL_IMAGE",
+                DEFAULT_MYSQL_IMAGE,
+                3306,
+                &["--tmpfs", "/var/lib/mysql:rw,noexec,nosuid"],
+                &[("MYSQL_ALLOW_EMPTY_PASSWORD", "1")],
+                &[
+                    "--skip-name-resolve",
+                    "--character-set-server=utf8mb4",
                     "--innodb-flush-log-at-trx-commit=0",
                     "--innodb-buffer-pool-size=16M",
                     "--max-connections=64",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn mariadbd");
-
-            let url = format!("mysql://root@127.0.0.1:{MARIA_PORT}/mysql");
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                if let Ok(mut conn) = mysql::Conn::new(mysql::Opts::from_url(&url).unwrap())
-                    && conn.query_drop("SELECT 1").is_ok()
-                {
-                    break;
-                }
-                if let Some(status) = child.try_wait().expect("poll mariadbd") {
-                    let log_txt = fs::read_to_string(&log).unwrap_or_default();
-                    let _ = fs::remove_dir_all(&root);
-                    panic!("mariadbd exited prematurely ({status}):\n{log_txt}");
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let log_txt = fs::read_to_string(&log).unwrap_or_default();
-                    let _ = fs::remove_dir_all(&root);
-                    panic!("timed out waiting for mariadbd on port {MARIA_PORT}:\n{log_txt}");
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Some(MariaServer {
-                url,
-                owned: Some((Mutex::new(Some(child)), root)),
-            })
+                    "--skip-log-bin",
+                ],
+                Duration::from_secs(60),
+                |port| format!("mysql://root@127.0.0.1:{port}/mysql"),
+                |url| {
+                    mysql::Conn::new(mysql::Opts::from_url(url).unwrap())
+                        .and_then(|mut c| c.query_drop("SELECT 1"))
+                        .is_ok()
+                },
+            )
         })
         .as_ref()
         .map(|s| s.url.as_str())
@@ -328,7 +439,8 @@ impl Backend {
         match self {
             Self::Sqlite => Some(":memory:"),
             Self::Postgres => pg_url(),
-            Self::Mariadb | Self::Mysql => maria_url(),
+            Self::Mariadb => maria_url(),
+            Self::Mysql => mysql_url(),
         }
     }
 }
@@ -1093,7 +1205,7 @@ suite s {
 #[test]
 fn parity_update_from_join_bulk_insert_and_on_conflict() {
     let ddl = r#"
-CREATE TABLE accounts (id BIGINT PRIMARY KEY, k BIGINT, bal BIGINT NOT NULL, note TEXT DEFAULT 'def');
+CREATE TABLE accounts (id BIGINT PRIMARY KEY, k BIGINT, bal BIGINT NOT NULL, note VARCHAR(255) DEFAULT 'def');
 CREATE TABLE deltas (id BIGINT PRIMARY KEY, k BIGINT, amt BIGINT NOT NULL);
 "#;
     let src = r#"
@@ -1746,7 +1858,7 @@ suite s {
     }
 }
 "#;
-    assert_suite_passes_on(&[Backend::Postgres, Backend::Mariadb], ddl, src);
+    assert_suite_passes_on(&[Backend::Postgres, Backend::Mariadb, Backend::Mysql], ddl, src);
     assert_suite_passes_on(&[Backend::Sqlite], ddl, src);
 }
 
@@ -1854,7 +1966,7 @@ fn bug_sqlite_and_mysql_eval_cast_non_finite_float_to_int_saturates() {
 
 #[test]
 fn parity_composite_query_value_and_suite_materialization() {
-    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, rank BIGINT NOT NULL);";
+    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, pos BIGINT NOT NULL);";
     let src = r#"
 import schema::items;
 
@@ -1882,7 +1994,7 @@ struct Dashboard {
 }
 
 query build_dashboard(mode: int) -> Dashboard {
-    let ordered = items.sort(:rank asc, :id asc).map(\i -> { id: i.id, name: i.name });
+    let ordered = items.sort(:pos asc, :id asc).map(\i -> { id: i.id, name: i.name });
     let ch = match mode {
         0 => Choice::Empty,
         1 => Choice::Pair(ordered.limit(1), 7),
@@ -1916,14 +2028,14 @@ query get_one_all() -> One<Row> {
 suite s {
     db base {
         items {
-            { id: 1, name: "alpha", rank: 10 },
-            { id: 2, name: "beta",  rank: 20 },
+            { id: 1, name: "alpha", pos: 10 },
+            { id: 2, name: "beta",  pos: 20 },
         }
     }
 
     db extended from base {
         items {
-            { id: 3, name: "gamma", rank: 30 },
+            { id: 3, name: "gamma", pos: 30 },
         }
     }
 
@@ -1974,7 +2086,7 @@ suite s {
         assert_err(get_one(999));
         assert_err(get_one_all());
         assert_eq(get_one(2), { id: 2, name: "beta" });
-        seed items { { id: 4, name: "delta", rank: 40 } };
+        seed items { { id: 4, name: "delta", pos: 40 } };
         assert_eq(get_one(4), { id: 4, name: "delta" });
     }
 
@@ -2229,7 +2341,7 @@ suite s {
     }
 }
 "#;
-    assert_suite_passes_on(&[Backend::Postgres, Backend::Mariadb], ddl, src);
+    assert_suite_passes_on(&[Backend::Postgres, Backend::Mariadb, Backend::Mysql], ddl, src);
 }
 
 #[test]

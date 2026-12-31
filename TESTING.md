@@ -16,6 +16,32 @@ codegen), and `rpcqlc`.
 `rpcql-pg-ext` is excluded from the root Cargo workspace so `cargo test` runs without `cargo-pgrx`
 or PostgreSQL.
 
+## Live cross-backend parity tests (Podman)
+
+`rpcqlc/tests/polish_ix_backends_tests.rs` runs differential parity tests against SQLite plus
+ephemeral Podman containers for PostgreSQL, MariaDB, and MySQL. Pull the pinned images once:
+
+```bash
+podman pull docker.io/library/postgres:19
+podman pull docker.io/library/mariadb:11.8
+podman pull docker.io/library/mysql:8.4
+```
+
+Then run the parity suite (or `cargo test --workspace` — containers are started lazily on ephemeral
+loopback ports with `--tmpfs` data dirs and removed on exit, so concurrent runs do not collide):
+
+```bash
+cargo test --offline -p rpcqlc --test polish_ix_backends_tests
+```
+
+If `podman` is unavailable or an image is not cached locally, tests requiring that engine print a
+notice to stderr and skip cleanly so `cargo test --offline` stays offline-safe. You can override
+images with `RPCQL_IX_{PG,MARIADB,MYSQL}_IMAGE` or point at existing servers with
+`RPCQL_IX_{PG,MARIADB,MYSQL}_URL`.
+
+Rootless Podman requires a `subuid`/`subgid` range for your user (for example,
+`sudo usermod --add-subuids 1000000-1065535 --add-subgids 1000000-1065535 "$USER" && podman system migrate`).
+
 ## PostgreSQL extension tests (`rpcql-pg-ext`)
 
 The PostgreSQL extension uses [`pgrx`](https://github.com/pgcentralfoundation/pgrx).
