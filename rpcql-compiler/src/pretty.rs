@@ -803,6 +803,25 @@ impl Printer<'_> {
                         }
                         self.out.push(')');
                     }
+                    RelOpCall::OnConflict {
+                        target, updater, ..
+                    } => {
+                        self.out.push_str("on_conflict(");
+                        for (i, field) in target.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.out.push(':');
+                            self.out.push_str(&field.node);
+                        }
+                        if let Some(upd) = updater {
+                            if !target.is_empty() {
+                                self.out.push_str(", ");
+                            }
+                            self.print_expr(upd, false);
+                        }
+                        self.out.push(')');
+                    }
                     RelOpCall::Named { name, args, .. } => {
                         self.out.push_str(&name.node);
                         self.out.push('(');
@@ -1639,6 +1658,17 @@ fn zero_expr(e: &mut Expr) {
                             *rspan = z();
                         }
                         InsertSource::Expr(expr) => zero_expr(expr),
+                    }
+                    *span = z();
+                }
+                RelOpCall::OnConflict {
+                    target,
+                    updater,
+                    span,
+                } => {
+                    target.iter_mut().for_each(zero_ident);
+                    if let Some(upd) = updater {
+                        zero_expr(upd);
                     }
                     *span = z();
                 }

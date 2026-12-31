@@ -4,7 +4,8 @@ use crate::value::{CallbackValue, CellId, Closure, EnumPayload, Ptr, Value};
 use rpcql_core::{
     BinOp, BlockIr, BuiltinFn, CaptureKind, CompiledModule, EnumVariantInitIr, EnumVariantKind,
     EnumVariantPatternIr, ExprIr, ExprIrKind, FnId, HostRuntime, InsertSourceIr, JoinKind,
-    LValueIr, Literal, LocalDef, LocalId, ModPlan, ModPlanKind, ParamValue, PathStep, PatternIr,
+    LValueIr, Literal, LocalDef, LocalId, ModPlan, ModPlanKind, OnConflictAction, OnConflictClause,
+    ParamValue, PathStep, PatternIr,
     QueryCallbackIr, QueryParamIr, RecordType, RelGraph, RelId, RelNode, RelNodeKind, RelOpIr,
     ReturningClause, RowId, ScalarIr, ScalarIrKind, StmtIr, Type, UnOp,
 };
@@ -903,6 +904,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             ExprIrKind::RelOp { base, op } => self.eval_rel_op(base, op, &expr.ty),
             ExprIrKind::Insert { base, source } => self.eval_insert(base, source),
             ExprIrKind::Update { base, updater } => self.eval_update(base, updater),
+            ExprIrKind::Delete { base } => self.eval_delete(base),
+            ExprIrKind::OnConflict {
+                base,
+                target,
+                updater,
+            } => self.eval_on_conflict(base, target, updater.as_deref()),
             ExprIrKind::Returning { base, proj } => self.eval_returning(base, proj, &expr.ty),
         }
     }
@@ -1294,7 +1301,11 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     )));
                 };
                 let (columns, values) = items.into_iter().unzip();
-                ModPlanKind::InsertValues { columns, values }
+                ModPlanKind::InsertValues {
+                    columns,
+                    values,
+                    on_conflict: None,
+                }
             }
             InsertSourceIr::Rel(rel_expr) => {
                 let rv = self.eval_expr(rel_expr)?;
@@ -1311,7 +1322,11 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     nodes: self.rel_nodes.clone(),
                     root: src_root,
                 };
-                ModPlanKind::InsertRel { columns, source }
+                ModPlanKind::InsertRel {
+                    columns,
+                    source,
+                    on_conflict: None,
+                }
             }
         };
         Ok(Value::Mod(ModPlan {
@@ -1355,7 +1370,8 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         let cb = self.expect_callback(updater)?;
         let row = self.single_row(&cb.param);
         let mut assigned = BTreeMap::new();
-        collect_update_assignments(&cb.body, &mut assigned).map_err(Flow::Error)?;
+        collect_update_assignments(&cb.body, Some(row), "update", &mut assigned)
+            .map_err(Flow::Error)?;
         let assignments = assigned.into_iter().collect();
         Ok(Value::Mod(ModPlan {
             table,
@@ -1367,6 +1383,103 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             },
             returning: None,
         }))
+    }
+
+    fn eval_delete(&mut self, base: &ExprIr) -> EvalResult<R::Scalar> {
+        let bv = self.eval_expr(base)?;
+        let Value::Rel(mut cur) = bv else {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`delete` receiver was not a relation".to_string(),
+            )));
+        };
+        let mut predicates = Vec::new();
+        let (table, row_type) = loop {
+            match &self.rel_nodes[cur.0 as usize].kind {
+                RelNodeKind::Filter { input, row, pred } => {
+                    predicates.push((*row, pred.clone()));
+                    cur = *input;
+                }
+                RelNodeKind::Scan { table } => {
+                    let rt = match &self.rel_nodes[cur.0 as usize].row_type {
+                        Type::Record(rec) => rec.clone(),
+                        _ => RecordType::empty(),
+                    };
+                    break (table.clone(), rt);
+                }
+                _ => {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(
+                        "`delete` receiver was not a filtered base table".to_string(),
+                    )));
+                }
+            }
+        };
+        predicates.reverse();
+        Ok(Value::Mod(ModPlan {
+            table,
+            row_type,
+            kind: ModPlanKind::Delete { predicates },
+            returning: None,
+        }))
+    }
+
+    fn eval_on_conflict(
+        &mut self,
+        base: &ExprIr,
+        target: &[String],
+        updater: Option<&ExprIr>,
+    ) -> EvalResult<R::Scalar> {
+        let bv = self.eval_expr(base)?;
+        let Value::Mod(mut plan) = bv else {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`on_conflict` receiver was not a modification".to_string(),
+            )));
+        };
+        if plan.returning.is_some() {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`on_conflict` must be called before `returning`".to_string(),
+            )));
+        }
+        let action = match updater {
+            None => OnConflictAction::DoNothing,
+            Some(upd_expr) => {
+                let cb = self.expect_callback(upd_expr)?;
+                let (existing_row, excluded_row) = self.pair_rows(&cb.param);
+                let mut assigned = BTreeMap::new();
+                collect_update_assignments(
+                    &cb.body,
+                    Some(existing_row),
+                    "on_conflict",
+                    &mut assigned,
+                )
+                .map_err(Flow::Error)?;
+                OnConflictAction::DoUpdate {
+                    existing_row,
+                    excluded_row,
+                    assignments: assigned.into_iter().collect(),
+                }
+            }
+        };
+        let clause = OnConflictClause {
+            target: target.to_vec(),
+            action,
+        };
+        match &mut plan.kind {
+            ModPlanKind::InsertValues { on_conflict, .. }
+            | ModPlanKind::InsertRel { on_conflict, .. } => {
+                if on_conflict.is_some() {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(
+                        "cannot call `on_conflict` more than once on an `insert`".to_string(),
+                    )));
+                }
+                *on_conflict = Some(clause);
+            }
+            _ => {
+                return Err(Flow::Error(RuntimeError::InternalTypeError(
+                    "`on_conflict` can only be called on an `insert` modification".to_string(),
+                )));
+            }
+        }
+        Ok(Value::Mod(plan))
     }
 
     fn eval_returning(
@@ -1804,10 +1917,21 @@ fn nullable_type(ty: &Type) -> Type {
 
 fn collect_update_assignments(
     scalar: &ScalarIr,
+    expected_base: Option<RowId>,
+    op_name: &str,
     out: &mut BTreeMap<String, ScalarIr>,
 ) -> Result<(), RuntimeError> {
     match &scalar.kind {
-        ScalarIrKind::Row(_) => Ok(()),
+        ScalarIrKind::Row(rid) => {
+            if let Some(exp) = expected_base
+                && *rid != exp
+            {
+                return Err(RuntimeError::InternalTypeError(format!(
+                    "`{op_name}` callback must update the existing target row (first parameter)"
+                )));
+            }
+            Ok(())
+        }
         ScalarIrKind::RecordUpdate {
             base,
             assigns,
@@ -1815,19 +1939,18 @@ fn collect_update_assignments(
             renames,
         } => {
             if !removes.is_empty() || !renames.is_empty() {
-                return Err(RuntimeError::InternalTypeError(
-                    "`update` callback cannot contain column removals or renames".to_string(),
-                ));
+                return Err(RuntimeError::InternalTypeError(format!(
+                    "`{op_name}` callback cannot contain column removals or renames"
+                )));
             }
-            collect_update_assignments(base, out)?;
+            collect_update_assignments(base, expected_base, op_name, out)?;
             for (col, expr) in assigns {
                 out.insert(col.clone(), expr.clone());
             }
             Ok(())
         }
-        _ => Err(RuntimeError::InternalTypeError(
-            "`update` callback did not reduce to a chain of record updates on the target row"
-                .to_string(),
-        )),
+        _ => Err(RuntimeError::InternalTypeError(format!(
+            "`{op_name}` callback did not reduce to a chain of record updates on the target row"
+        ))),
     }
 }

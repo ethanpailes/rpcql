@@ -243,6 +243,14 @@ pub enum ExprIrKind {
         base: Box<ExprIr>,
         updater: Box<ExprIr>,
     },
+    Delete {
+        base: Box<ExprIr>,
+    },
+    OnConflict {
+        base: Box<ExprIr>,
+        target: Vec<String>,
+        updater: Option<Box<ExprIr>>,
+    },
     Returning {
         base: Box<ExprIr>,
         proj: Box<ExprIr>,
@@ -535,16 +543,43 @@ pub enum ModPlanKind {
     InsertValues {
         columns: Vec<String>,
         values: Vec<ScalarIr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_conflict: Option<OnConflictClause>,
     },
     InsertRel {
         columns: Vec<String>,
         source: RelGraph,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_conflict: Option<OnConflictClause>,
     },
     Update {
         predicates: Vec<(RowId, ScalarIr)>,
         assignments: Vec<(String, ScalarIr)>,
         /// RowId referenced by pre-update column reads inside `assignments`.
         row: RowId,
+    },
+    Delete {
+        predicates: Vec<(RowId, ScalarIr)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OnConflictClause {
+    /// Conflict target column names (empty for untargeted `ON CONFLICT DO NOTHING` or MySQL
+    /// `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`).
+    pub target: Vec<String>,
+    pub action: OnConflictAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OnConflictAction {
+    DoNothing,
+    DoUpdate {
+        /// RowId representing the existing conflicting row in the target table.
+        existing_row: RowId,
+        /// RowId representing the proposed (`EXCLUDED` / `VALUES(...)`) row.
+        excluded_row: RowId,
+        assignments: Vec<(String, ScalarIr)>,
     },
 }
 

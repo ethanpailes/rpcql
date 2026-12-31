@@ -636,6 +636,11 @@ fn collect_expr_paths<'a>(expr: &'a Expr, out: &mut Vec<&'a TypePath>) {
                     }
                     InsertSource::Expr(e) => collect_expr_paths(e, out),
                 },
+                RelOpCall::OnConflict { updater, .. } => {
+                    if let Some(u) = updater {
+                        collect_expr_paths(u, out);
+                    }
+                }
                 RelOpCall::Named { args, .. } => {
                     for a in args {
                         collect_expr_paths(a, out);

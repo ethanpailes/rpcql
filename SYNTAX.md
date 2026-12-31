@@ -429,7 +429,7 @@ literal        = INT_LIT | FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
 
 **Notes**:
 - For `script_lambda`, a single-expression body uses `->` (e.g. `fn(x) -> x + 1`). When both a return type and a single-expression body are desired, use a block: `fn(x: int) -> int { x + 1 }`. (More precisely: `fn(params) -> expr` and `fn(params) ( "->" type_expr )? block`.)
-- Methods on non-relation/non-modification values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R` (or `mod T` for `returning`).
+- Methods on non-relation/non-modification values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R` (or `mod T` for `on_conflict` and `returning`).
 
 ### 7.4 Relation and Modification Operations
 
@@ -438,7 +438,12 @@ rel_op_call    = "group_by" "(" field_selector ( "," field_selector )* "," query
                | "aggregate" "(" query_callback ","? ")"
                | "sort" "(" sort_key ( "," sort_key )* ","? ")"
                | "insert" "(" ( record_lit | expr ) ","? ")"
+               | "on_conflict" "(" on_conflict_args? ")"
                | IDENT "(" arg_list? ")" ;
+
+on_conflict_args
+               = field_selector ( "," field_selector )* ( "," expr )? ","?
+               | expr ","? ;
 
 sort_key       = field_selector sort_dir? unknowns_pos? ;
 sort_dir       = "asc" | "desc" ;

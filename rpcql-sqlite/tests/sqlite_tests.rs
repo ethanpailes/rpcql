@@ -502,3 +502,206 @@ modify close_item(target_id: int) {
     );
     assert_eq!(closed[0]["note"], Value::Unknown);
 }
+
+#[test]
+fn sqlite_delete_and_upsert_end_to_end() {
+    let ddl = r#"
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            hits INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE staging (
+            email TEXT NOT NULL,
+            name TEXT NOT NULL
+        );
+    "#;
+    let src = r#"
+        import schema::users;
+        import schema::staging;
+
+        type UserRow = { id: int, email: text, name: text, hits: int };
+
+        modify insert_ignore(email: text, name: text) {
+            users.insert({ email: email, name: name }).on_conflict(:email)
+        }
+
+        modify insert_ignore_any(email: text, name: text) {
+            users.insert({ email: email, name: name }).on_conflict()
+        }
+
+        modify upsert_user(email: text, name: text) {
+            users
+                .insert({ email: email, name: name })
+                .on_conflict(:email, \(existing, excluded) -> existing {
+                    name: excluded.name,
+                    hits: existing.hits + 1,
+                })
+                .returning(\r -> { id: r.id, email: r.email, name: r.name, hits: r.hits })
+        }
+
+        modify upsert_dynamic(email: text, name: text, rename: Maybe<text>) {
+            var upd: \(UserRow, UserRow) -> UserRow = \(e, _x) -> e;
+            if let rn = rename {
+                upd = \(e, _x) -> e { name: rn };
+            }
+            users.insert({ email: email, name: name }).on_conflict(:email, upd)
+        }
+
+        modify merge_staging() {
+            let src = staging.map(\s -> { email: s.email, name: s.name });
+            users
+                .insert(src)
+                .on_conflict(:email, \(e, x) -> e { name: x.name, hits: e.hits + 10 })
+        }
+
+        modify untargeted_update(email: text, name: text) {
+            users.insert({ email: email, name: name }).on_conflict(\(e, x) -> e { name: x.name })
+        }
+
+        modify delete_by_email(email: text) {
+            users.filter(\r -> r.email == email).delete().returning(\r -> { id: r.id, name: r.name })
+        }
+
+        modify delete_all() {
+            users.filter(\_ -> true).delete()
+        }
+    "#;
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(ddl).unwrap();
+    conn.execute(
+        "INSERT INTO staging (email, name) VALUES ('alice@example.com', 'Alice2'), ('carol@example.com', 'Carol')",
+        [],
+    )
+    .unwrap();
+
+    let catalog = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = compile(src, &catalog, &SqliteDialect).unwrap_or_else(|errs| {
+        panic!(
+            "compile failed:\n{}",
+            errs.iter().map(|e| e.format(src)).collect::<Vec<_>>().join("\n")
+        )
+    });
+    let runner = SqliteRunner::new(&conn);
+
+    assert_eq!(
+        runner
+            .execute_mod_count(
+                &compiled.module,
+                "insert_ignore",
+                vec![
+                    Value::Scalar(SqliteScalar::Text("alice@example.com".into())),
+                    Value::Scalar(SqliteScalar::Text("Alice".into())),
+                ],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        runner
+            .execute_mod_count(
+                &compiled.module,
+                "insert_ignore",
+                vec![
+                    Value::Scalar(SqliteScalar::Text("alice@example.com".into())),
+                    Value::Scalar(SqliteScalar::Text("Ignored".into())),
+                ],
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        runner
+            .execute_mod_count(
+                &compiled.module,
+                "insert_ignore_any",
+                vec![
+                    Value::Scalar(SqliteScalar::Text("alice@example.com".into())),
+                    Value::Scalar(SqliteScalar::Text("Ignored".into())),
+                ],
+            )
+            .unwrap(),
+        0
+    );
+
+    let rows = runner
+        .execute_mod_rows(
+            &compiled.module,
+            "upsert_user",
+            vec![
+                Value::Scalar(SqliteScalar::Text("alice@example.com".into())),
+                Value::Scalar(SqliteScalar::Text("Alice Updated".into())),
+            ],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], Value::Scalar(SqliteScalar::Text("Alice Updated".into())));
+    assert_eq!(rows[0]["hits"], Value::Scalar(SqliteScalar::Int(2)));
+
+    // Dynamic empty updater still inserts new rows and skips conflicting rows.
+    assert_eq!(
+        runner
+            .execute_mod_count(
+                &compiled.module,
+                "upsert_dynamic",
+                vec![
+                    Value::Scalar(SqliteScalar::Text("bob@example.com".into())),
+                    Value::Scalar(SqliteScalar::Text("Bob".into())),
+                    Value::Unknown,
+                ],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        runner
+            .execute_mod_count(
+                &compiled.module,
+                "upsert_dynamic",
+                vec![
+                    Value::Scalar(SqliteScalar::Text("bob@example.com".into())),
+                    Value::Scalar(SqliteScalar::Text("BobIgnored".into())),
+                    Value::Unknown,
+                ],
+            )
+            .unwrap(),
+        0
+    );
+
+    // `insert(rel)` with `on_conflict` (exercises SQLite `WHERE 1` disambiguation).
+    let merged = runner
+        .execute_mod_count(&compiled.module, "merge_staging", vec![])
+        .unwrap();
+    assert_eq!(merged, 2);
+
+    // Untargeted DO UPDATE fails on SQLite.
+    let err = runner
+        .execute_mod_count(
+            &compiled.module,
+            "untargeted_update",
+            vec![
+                Value::Scalar(SqliteScalar::Text("x@example.com".into())),
+                Value::Scalar(SqliteScalar::Text("X".into())),
+            ],
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("conflict target"), "{err}");
+
+    // `delete().returning(...)` returns deleted row.
+    let deleted = runner
+        .execute_mod_rows(
+            &compiled.module,
+            "delete_by_email",
+            vec![Value::Scalar(SqliteScalar::Text("bob@example.com".into()))],
+        )
+        .unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0]["name"], Value::Scalar(SqliteScalar::Text("Bob".into())));
+
+    // `delete_all` removes remaining 2 rows (alice and carol).
+    let remaining = runner
+        .execute_mod_count(&compiled.module, "delete_all", vec![])
+        .unwrap();
+    assert_eq!(remaining, 2);
+}

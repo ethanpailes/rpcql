@@ -725,7 +725,7 @@ fn gen_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
             }
             9 => {
                 let base = Box::new(gen_expr(u, d)?);
-                let op = match u.int_in_range(0..=3)? {
+                let op = match u.int_in_range(0..=4)? {
                     0 => {
                         let nk = u.int_in_range(1..=3)?;
                         RelOpCall::GroupBy {
@@ -760,6 +760,20 @@ fn gen_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
                             });
                         }
                         RelOpCall::Sort { keys, span: z() }
+                    }
+                    3 => {
+                        let nt = u.int_in_range(0..=2)?;
+                        let target = (0..nt).map(|_| gen_ident(u)).collect::<Result<_>>()?;
+                        let updater = if u.arbitrary()? {
+                            Some(Box::new(gen_expr(u, d)?))
+                        } else {
+                            None
+                        };
+                        RelOpCall::OnConflict {
+                            target,
+                            updater,
+                            span: z(),
+                        }
                     }
                     _ => {
                         let na = u.int_in_range(0..=3)?;

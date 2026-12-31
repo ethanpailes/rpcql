@@ -151,13 +151,25 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
         "update(updater: \\row -> row { ... }) -> mod int",
         "Update matching rows of the target base table.",
     ),
+    (
+        "delete",
+        "delete() -> mod int",
+        "Delete matching rows of the target base table (requires at least one `.filter(...)`).",
+    ),
 ];
 
-pub const MOD_OPS: &[(&str, &str, &str)] = &[(
-    "returning",
-    "returning(proj: \\row -> S) -> mod rel S",
-    "Project inserted or updated rows (supported by PostgreSQL and SQLite).",
-)];
+pub const MOD_OPS: &[(&str, &str, &str)] = &[
+    (
+        "on_conflict",
+        "on_conflict(:col1, ..., [updater: \\(existing, excluded) -> existing { ... }]) -> mod int",
+        "Handle unique/primary-key conflicts on `insert` (DO NOTHING when `updater` is omitted, DO UPDATE otherwise).",
+    ),
+    (
+        "returning",
+        "returning(proj: \\row -> S) -> mod rel S",
+        "Project inserted, upserted, updated, or deleted rows (supported by PostgreSQL and SQLite).",
+    ),
+];
 
 pub const BUILTINS: &[(&str, &str, &str)] = &[
     ("is_unknown", "is_unknown(value: Maybe<T>) -> bool", "Returns `true` when `value` is `unknown`."),

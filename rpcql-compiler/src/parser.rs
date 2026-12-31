@@ -1565,6 +1565,7 @@ impl Parser {
                                 | RelOpCall::Aggregate { span, .. }
                                 | RelOpCall::Sort { span, .. }
                                 | RelOpCall::Insert { span, .. }
+                                | RelOpCall::OnConflict { span, .. }
                                 | RelOpCall::Named { span, .. } => *span,
                             };
                             let span = expr.span.merge(op_span);
@@ -1728,6 +1729,28 @@ impl Parser {
                 let end = self.expect(&TokenKind::RParen)?.span;
                 Some(RelOpCall::Insert {
                     source,
+                    span: start.merge(end),
+                })
+            }
+            "on_conflict" => {
+                let mut target = Vec::new();
+                while self.at(&TokenKind::Colon) {
+                    target.push(self.expect_field_selector()?);
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                let updater = if !self.at(&TokenKind::RParen) && !self.at_eof() {
+                    let expr = self.parse_expr(false)?;
+                    self.eat(&TokenKind::Comma);
+                    Some(Box::new(expr))
+                } else {
+                    None
+                };
+                let end = self.expect(&TokenKind::RParen)?.span;
+                Some(RelOpCall::OnConflict {
+                    target,
+                    updater,
                     span: start.merge(end),
                 })
             }

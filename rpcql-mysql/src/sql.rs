@@ -1,5 +1,6 @@
 use rpcql_core::{
-    AggKind, BinOp, DialectError, JoinKind, Literal, ModPlan, ModPlanKind, ParamBinding,
+    AggKind, BinOp, DialectError, JoinKind, Literal, ModPlan, ModPlanKind, OnConflictAction,
+    OnConflictClause, ParamBinding,
     ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId, ScalarIr, ScalarIrKind, SetOpKind,
     SortDir, SqlQuery, Type, UnOp, UnknownsOrder, compute_needed_cols, expand_record,
 };
@@ -38,6 +39,7 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         needed_cols,
         bindings: Vec::new(),
         next_alias: 0,
+        excluded_row: None,
     };
 
     let mut sql = String::new();
@@ -91,12 +93,56 @@ pub fn lower_mod(
         needed_cols: HashMap::new(),
         bindings: Vec::new(),
         next_alias: 0,
+        excluded_row: None,
+    };
+
+    let classify_on_conflict = |oc: Option<&OnConflictClause>,
+                                emitter: &mut Emitter<'_>,
+                                table: &str|
+     -> Result<(bool, String), DialectError> {
+        let Some(oc) = oc else {
+            return Ok((false, String::new()));
+        };
+        if !oc.target.is_empty() {
+            return Err(DialectError(
+                "MySQL does not support column-targeted `on_conflict(:col, ...)`; omit target columns (`on_conflict(...)`) to handle any PRIMARY KEY or UNIQUE conflict".to_string(),
+            ));
+        }
+        match &oc.action {
+            OnConflictAction::DoNothing => Ok((true, String::new())),
+            OnConflictAction::DoUpdate {
+                existing_row,
+                excluded_row,
+                assignments,
+            } => {
+                if assignments.is_empty() {
+                    return Ok((true, String::new()));
+                }
+                let mut rows = HashMap::new();
+                rows.insert(*existing_row, table.to_string());
+                emitter.excluded_row = Some(*excluded_row);
+                let mut set_parts = Vec::with_capacity(assignments.len());
+                for (col, expr) in assignments {
+                    let rhs = emitter.emit_scalar(expr, &rows)?;
+                    set_parts.push(format!("{} = {rhs}", quote_ident(col)));
+                }
+                emitter.excluded_row = None;
+                Ok((
+                    false,
+                    format!(" ON DUPLICATE KEY UPDATE {}", set_parts.join(", ")),
+                ))
+            }
+        }
     };
 
     let sql = match &plan.kind {
-        ModPlanKind::InsertValues { columns, values } => {
-            if columns.is_empty() {
-                format!("INSERT INTO {table_sql} () VALUES ()")
+        ModPlanKind::InsertValues {
+            columns,
+            values,
+            on_conflict,
+        } => {
+            let body = if columns.is_empty() {
+                "() VALUES ()".to_string()
             } else {
                 let empty_rows = HashMap::new();
                 let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
@@ -104,14 +150,18 @@ pub fn lower_mod(
                 for val in values {
                     vals_sql.push(emitter.emit_scalar(val, &empty_rows)?);
                 }
-                format!(
-                    "INSERT INTO {table_sql} ({}) VALUES ({})",
-                    cols_sql.join(", "),
-                    vals_sql.join(", ")
-                )
-            }
+                format!("({}) VALUES ({})", cols_sql.join(", "), vals_sql.join(", "))
+            };
+            let (ignore, suffix) =
+                classify_on_conflict(on_conflict.as_ref(), &mut emitter, &plan.table)?;
+            let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
+            format!("{kw} {table_sql} {body}{suffix}")
         }
-        ModPlanKind::InsertRel { columns, source } => {
+        ModPlanKind::InsertRel {
+            columns,
+            source,
+            on_conflict,
+        } => {
             let sub = lower(source, param_shapes)?;
             emitter.bindings = sub.param_bindings;
             let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
@@ -119,8 +169,11 @@ pub fn lower_mod(
                 .iter()
                 .map(|c| format!("`_src`.{}", quote_ident(c)))
                 .collect();
+            let (ignore, suffix) =
+                classify_on_conflict(on_conflict.as_ref(), &mut emitter, &plan.table)?;
+            let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
             format!(
-                "INSERT INTO {table_sql} ({}) SELECT {} FROM ({}) AS `_src`",
+                "{kw} {table_sql} ({}) SELECT {} FROM ({}) AS `_src`{suffix}",
                 cols_sql.join(", "),
                 if select_sql.is_empty() {
                     "1".to_string()
@@ -158,6 +211,25 @@ pub fn lower_mod(
             format!(
                 "UPDATE {table_sql} SET {} WHERE {}",
                 set_parts.join(", "),
+                if pred_parts.is_empty() {
+                    "TRUE".to_string()
+                } else {
+                    pred_parts.join(" AND ")
+                }
+            )
+        }
+        ModPlanKind::Delete { predicates } => {
+            let mut rows = HashMap::new();
+            for (pred_row, _) in predicates {
+                rows.insert(*pred_row, plan.table.clone());
+            }
+            let mut pred_parts = Vec::with_capacity(predicates.len());
+            for (_, pred) in predicates {
+                let p = emitter.emit_scalar(pred, &rows)?;
+                pred_parts.push(format!("({p})"));
+            }
+            format!(
+                "DELETE FROM {table_sql} WHERE {}",
                 if pred_parts.is_empty() {
                     "TRUE".to_string()
                 } else {
@@ -212,6 +284,7 @@ struct Emitter<'a> {
     needed_cols: HashMap<RelId, BTreeSet<String>>,
     bindings: Vec<ParamBinding>,
     next_alias: u32,
+    excluded_row: Option<RowId>,
 }
 
 impl<'a> Emitter<'a> {
@@ -601,6 +674,9 @@ impl<'a> Emitter<'a> {
                 Literal::Unknown | Literal::Unit => "NULL".to_string(),
             }),
             ScalarIrKind::Col { row, field } => {
+                if self.excluded_row == Some(*row) {
+                    return Ok(format!("VALUES({})", quote_ident(field)));
+                }
                 let alias = rows.get(row).ok_or_else(|| {
                     DialectError(format!("unbound row {row:?} during SQL lowering"))
                 })?;

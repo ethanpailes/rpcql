@@ -226,3 +226,63 @@ fn verifies_schema_compatibly_with_extra_columns() {
     }];
     assert!(verify_module_mysql_schema(&compiled.module, &bad).is_err());
 }
+
+#[test]
+fn plans_delete_and_on_conflict_and_rejects_targeted_conflict() {
+    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, sku VARCHAR(64) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL, qty BIGINT NOT NULL);";
+    let src = r#"
+        import schema::items;
+        modify del(id: int) {
+            items.filter(\r -> r.id == id).delete()
+        }
+        modify ins_ignore(id: int, sku: text, name: text, qty: int) {
+            items.insert({ id: id, sku: sku, name: name, qty: qty }).on_conflict()
+        }
+        modify upsert(id: int, sku: text, name: text, qty: int) {
+            items
+                .insert({ id: id, sku: sku, name: name, qty: qty })
+                .on_conflict(\(e, x) -> e { name: x.name, qty: e.qty + x.qty })
+        }
+        modify targeted(id: int, sku: text, name: text, qty: int) {
+            items
+                .insert({ id: id, sku: sku, name: name, qty: qty })
+                .on_conflict(:sku, \(e, x) -> e { name: x.name })
+        }
+        modify del_ret(id: int) {
+            items.filter(\r -> r.id == id).delete().returning(\r -> { id: r.id })
+        }
+    "#;
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let planner = MysqlPlanner::new();
+
+    let del = planner
+        .plan_mod_json(&compiled.module, "del", &json!([5]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(del.sql, "DELETE FROM `items` WHERE ((`items`.`id` = ?))");
+
+    let ign = planner
+        .plan_mod_json(&compiled.module, "ins_ignore", &json!([1, "A", "Item", 2]))
+        .unwrap()
+        .unwrap();
+    assert!(ign.sql.starts_with("INSERT IGNORE INTO `items`"), "{}", ign.sql);
+
+    let up = planner
+        .plan_mod_json(&compiled.module, "upsert", &json!([1, "A", "Item", 2]))
+        .unwrap()
+        .unwrap();
+    assert!(up.sql.contains("ON DUPLICATE KEY UPDATE"), "{}", up.sql);
+    assert!(up.sql.contains("VALUES(`name`)"), "{}", up.sql);
+    assert!(up.sql.contains("VALUES(`qty`)"), "{}", up.sql);
+
+    let err = planner
+        .plan_mod_json(&compiled.module, "targeted", &json!([1, "A", "Item", 2]))
+        .unwrap_err();
+    assert!(err.to_string().contains("column-targeted"), "{err}");
+
+    let err_ret = planner
+        .plan_mod_json(&compiled.module, "del_ret", &json!([1]))
+        .unwrap_err();
+    assert!(err_ret.to_string().to_lowercase().contains("returning"), "{err_ret}");
+}

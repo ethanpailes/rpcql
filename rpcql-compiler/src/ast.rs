@@ -487,6 +487,11 @@ pub enum RelOpCall {
         source: InsertSource,
         span: Span,
     },
+    OnConflict {
+        target: Vec<Ident>,
+        updater: Option<Box<Expr>>,
+        span: Span,
+    },
     Named {
         name: Ident,
         args: Vec<Expr>,

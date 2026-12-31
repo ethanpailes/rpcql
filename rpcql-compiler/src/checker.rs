@@ -800,6 +800,15 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.finalize_expr(base, span);
                 self.finalize_expr(updater, span);
             }
+            ExprIrKind::Delete { base } => {
+                self.finalize_expr(base, span);
+            }
+            ExprIrKind::OnConflict { base, updater, .. } => {
+                self.finalize_expr(base, span);
+                if let Some(u) = updater {
+                    self.finalize_expr(u, span);
+                }
+            }
             ExprIrKind::Returning { base, proj } => {
                 self.finalize_expr(base, span);
                 self.finalize_expr(proj, span);
@@ -4733,6 +4742,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 ast::RelOpCall::Aggregate { span, .. } => ("aggregate", Span::new(span.start, span.start + 9)),
                 ast::RelOpCall::Sort { span, .. } => ("sort", Span::new(span.start, span.start + 4)),
                 ast::RelOpCall::Insert { span, .. } => ("insert", Span::new(span.start, span.start + 6)),
+                ast::RelOpCall::OnConflict { span, .. } => ("on_conflict", Span::new(span.start, span.start + 11)),
                 ast::RelOpCall::Named { name, .. } => (name.node.as_str(), name.span),
             };
             sem.record_resolution(
@@ -4940,6 +4950,144 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     span,
                 )
             }
+            ast::RelOpCall::OnConflict {
+                target, updater, ..
+            } => {
+                let resolved_b = self.tctx.deep_resolve(&bty);
+                match &resolved_b {
+                    InfType::Mod(inner)
+                        if matches!(inner.as_ref(), InfType::Scalar(s) if s.0 == "int") => {}
+                    InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Rel(_)) => {
+                        self.error(
+                            span,
+                            "`on_conflict` must be called before `returning` on an `insert`",
+                        );
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    InfType::Error => {
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    other => {
+                        self.error(
+                            base.span,
+                            format!(
+                                "`on_conflict` requires a `mod int` `insert` receiver, found `{}`",
+                                self.tctx.fmt(other)
+                            ),
+                        );
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                }
+                let Some(row_ty) = self.mod_target_row(&bir) else {
+                    self.error(
+                        base.span,
+                        "cannot call `on_conflict` because the target table is not uniquely known (attach `.on_conflict(...)` directly to `insert`)",
+                    );
+                    return self.make_expr(
+                        ExprIrKind::Literal(Literal::Unit),
+                        InfType::Error,
+                        span,
+                    );
+                };
+                let row_fields = match self.tctx.deep_resolve(&row_ty) {
+                    InfType::Record(fs) => fs,
+                    _ => BTreeMap::new(),
+                };
+                let mut seen_target = HashSet::new();
+                let mut target_cols = Vec::with_capacity(target.len());
+                for ident in target {
+                    if !seen_target.insert(ident.node.as_str()) {
+                        self.error(
+                            ident.span,
+                            format!("duplicate conflict target column `{}`", ident.node),
+                        );
+                        continue;
+                    }
+                    if !row_fields.contains_key(&ident.node) {
+                        self.error(
+                            ident.span,
+                            format!("unknown conflict target column `{}`", ident.node),
+                        );
+                        continue;
+                    }
+                    target_cols.push(ident.node.clone());
+                }
+                let updater_ir = if let Some(upd_expr) = updater {
+                    let ret_var = self.tctx.fresh_var();
+                    let exp_cb = InfType::Callback {
+                        param: Box::new(InfType::Tuple(vec![row_ty.clone(), row_ty.clone()])),
+                        ret: Box::new(ret_var),
+                    };
+                    let (uir, uty) = self.check_expr(upd_expr, Some(&exp_cb));
+                    self.check_callback_param(&uty, &exp_cb, upd_expr.span, "on_conflict");
+                    let resolved_u = self.tctx.deep_resolve(&uty);
+                    if let InfType::Callback { ret, .. } = resolved_u {
+                        let ret_r = self.tctx.deep_resolve(&ret);
+                        match ret_r {
+                            InfType::Record(ret_fields) => {
+                                for (col, actual_ty) in &ret_fields {
+                                    match row_fields.get(col) {
+                                        Some(exp_ty) => {
+                                            if let Err(msg) = self.tctx.coerce(actual_ty, exp_ty) {
+                                                self.error(
+                                                    upd_expr.span,
+                                                    format!("on_conflict column `{col}`: {msg}"),
+                                                );
+                                            }
+                                        }
+                                        None => {
+                                            self.error(
+                                                upd_expr.span,
+                                                format!("unknown column `{col}` in `on_conflict`"),
+                                            );
+                                        }
+                                    }
+                                }
+                                if ret_fields.len() != row_fields.len() {
+                                    self.error(
+                                        upd_expr.span,
+                                        "`on_conflict` callback must preserve all columns of the target row (use `existing { col: val }`)",
+                                    );
+                                }
+                            }
+                            InfType::Error => {}
+                            other => {
+                                self.error(
+                                    upd_expr.span,
+                                    format!(
+                                        "`on_conflict` callback must return a record update `existing {{ ... }}`, found `{}`",
+                                        self.tctx.fmt(&other)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Some(Box::new(uir))
+                } else {
+                    None
+                };
+                self.make_expr(
+                    ExprIrKind::OnConflict {
+                        base: Box::new(bir),
+                        target: target_cols,
+                        updater: updater_ir,
+                    },
+                    InfType::mod_ty(InfType::int()),
+                    span,
+                )
+            }
             ast::RelOpCall::Named { name, args, .. } => match name.node.as_str() {
                 "filter" => {
                     let Some(row_ty) = self.expect_rel_any(&bty, base.span, "filter") else {
@@ -5142,6 +5290,22 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         span,
                     )
                 }
+                "delete" => {
+                    if self.expect_rel_record(&bty, base.span, "delete").is_none() {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    if !args.is_empty() {
+                        self.error(span, format!("`delete` expects 0 arguments, found {}", args.len()));
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    self.make_expr(
+                        ExprIrKind::Delete {
+                            base: Box::new(bir),
+                        },
+                        InfType::mod_ty(InfType::int()),
+                        span,
+                    )
+                }
                 "returning" => {
                     if args.len() != 1 {
                         self.error(span, format!("`returning` expects 1 argument, found {}", args.len()));
@@ -5202,12 +5366,13 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
     fn mod_target_row(&mut self, expr: &ExprIr) -> Option<InfType> {
         match &expr.kind {
-            ExprIrKind::Insert { base, .. } | ExprIrKind::Update { base, .. } => {
-                match &base.ty {
-                    Type::Rel(inner) => Some(InfType::from_core(inner)),
-                    _ => None,
-                }
-            }
+            ExprIrKind::Insert { base, .. }
+            | ExprIrKind::Update { base, .. }
+            | ExprIrKind::Delete { base } => match &base.ty {
+                Type::Rel(inner) => Some(InfType::from_core(inner)),
+                _ => None,
+            },
+            ExprIrKind::OnConflict { base, .. } => self.mod_target_row(base),
             ExprIrKind::Block(b) => b.tail.as_deref().and_then(|t| self.mod_target_row(t)),
             ExprIrKind::If {
                 then_block,

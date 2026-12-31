@@ -550,7 +550,7 @@ q1.except(q2)
 
 ## 7. Modification-Phase Operations
 
-A **modification expression** is an immutable script-phase value (with value semantics, just like `rel R`) representing a single pending `INSERT` or `UPDATE` statement against one base table. Constructing a modification expression does not touch the database; it executes only when returned from a `modify` entry point.
+A **modification expression** is an immutable script-phase value (with value semantics, just like `rel R`) representing a single pending `INSERT`, `UPDATE`, or `DELETE` statement against one base table. Constructing a modification expression does not touch the database; it executes only when returned from a `modify` entry point.
 
 ### 7.1 `insert`
 
@@ -589,15 +589,43 @@ target.update(updater)
   - **Empty update**: An inline empty updater (`\r -> r` or `\r -> r {}`) is a compile-time error. If a dynamically composed updater assigns zero columns at runtime (for example, a PATCH handler where every optional field is skipped), no `UPDATE` statement is executed and the modification evaluates to `0` (for `mod int`) or an empty relation (for `mod rel S`).
 - **Type**: `mod int` (evaluates to the number of updated rows).
 
-### 7.3 `returning`
+### 7.3 `delete`
+
+```text
+target.delete()
+```
+
+- **Target restriction**: Identical to `update` — `target` must statically resolve to a single imported base table `table` with **at least one** `.filter(...)` applied and no other relational operations. Calling `.delete()` on an unfiltered base table is a compile-time error; write `table.filter(\_ -> true).delete()` explicitly when deleting every row is intended. Multiple chained `.filter(...)` predicates are combined with `&&`.
+- **Type**: `mod int` (evaluates to the number of deleted rows).
+
+### 7.4 `on_conflict` (upsert)
+
+```text
+insert_expr.on_conflict(:col1, :col2, ...)
+insert_expr.on_conflict(:col1, :col2, ..., updater)
+insert_expr.on_conflict()
+insert_expr.on_conflict(updater)
+```
+
+- **Receiver**: `insert_expr` must statically resolve to a single `insert` modification expression of type `mod int` that does not already have `.on_conflict(...)` or `.returning(...)` attached.
+- **Target columns (`:col1, :col2, ...`)**: Zero or more unique column names belonging to the target table `R` (matching the variadic `:field` syntax of `group_by` and `sort`).
+- **Action**:
+  - **Omitted `updater` (`DO NOTHING`)**: Conflicting rows are silently skipped.
+  - **With `updater` (`DO UPDATE`)**: `updater` must have type `\(R, R) -> R`, where the first element is the existing conflicting row (`existing`) and the second is the proposed row (`excluded`, SQL `EXCLUDED` / MySQL `VALUES(...)`). The same `record_update` rules as `update` apply (must return `existing { ... }` without removals, renames, unknown columns, or generated columns; inline empty updater is a compile-time error). If a dynamically composed `updater` assigns zero columns at runtime, non-conflicting rows are still inserted and conflicts become `DO NOTHING`.
+- **Dialect support**:
+  - **PostgreSQL & SQLite**: Lower to `ON CONFLICT [(cols)] DO NOTHING` / `ON CONFLICT (cols) DO UPDATE SET ...`. At least one `:col` target is required when `updater` is supplied.
+  - **MySQL**: MySQL does not support column-targeted conflict clauses; target columns must be omitted (`on_conflict()` lowers to `INSERT IGNORE INTO ...`, and `on_conflict(updater)` lowers to `INSERT INTO ... ON DUPLICATE KEY UPDATE ...` using `VALUES(col)` for `excluded`). Supplying `:col` targets on MySQL is a lowering error.
+- **Type**: `mod int` (may be followed by `.returning(proj)` to yield `mod rel S`).
+
+### 7.5 `returning`
 
 ```text
 mod_expr.returning(proj)
 ```
 
-- **Receiver**: `mod_expr` must be a modification expression of type `mod int` whose target base table (with row type `R`) is statically known and unique (i.e. an `insert` or `update` expression, not a modification that already has `.returning(...)` attached and not a merged `if`/`match` targeting two different tables; when branching across different tables, attach `.returning(...)` inside each branch).
+- **Receiver**: `mod_expr` must be a modification expression of type `mod int` whose target base table (with row type `R`) is statically known and unique (i.e. an `insert`, `insert(...).on_conflict(...)`, `update`, or `delete` expression, not a modification that already has `.returning(...)` attached and not a merged `if`/`match` targeting two different tables; when branching across different tables, attach `.returning(...)` inside each branch).
 - **Projection (`proj`)**: Must have type `\R -> S` and produce an **explicit** record projection `S` (no `RETURNING *`; see §2.3).
-- **Semantics**: Evaluates `proj` against each inserted row (for `insert`) or post-update row (for `update`), including any database-computed `DEFAULT` or `GENERATED` values, and returns the resulting multiset of records. Lowers to SQL `RETURNING ...`.
+- **Semantics**: Evaluates `proj` against each inserted/upserted row (for `insert` / `on_conflict`), post-update row (for `update`), or pre-delete row (for `delete`), including any database-computed `DEFAULT` or `GENERATED` values, and returns the resulting multiset of records. Lowers to SQL `RETURNING ...`.
 - **Type**: `mod rel S`.
 - **Order**: Unordered (matching SQL `RETURNING`).
 
@@ -628,7 +656,7 @@ The following are intentionally out of scope for v1, and v1 is designed not to p
 - **Recursive queries** (`WITH RECURSIVE`).
 - **Nested record / tuple / relation fields** inside record types.
 - **First-class field accessors** (`Field<R, T>`).
-- **Additional data modification forms**: `delete`, upsert (`on_conflict`), dynamic-length batch `VALUES` inserts, and multi-statement transactional `modify` blocks.
+- **Additional data modification forms**: dynamic-length batch `VALUES` inserts and multi-statement transactional `modify` blocks.
 - **Explicit table aliases** in imports (e.g. `import schema::users as u;`) and multi-schema namespaces.
 
 ---

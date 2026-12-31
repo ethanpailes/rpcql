@@ -212,6 +212,8 @@ enum AbsVal<'a> {
     Rel(RelInfo),
     Mod {
         table: Option<String>,
+        is_insert: bool,
+        has_on_conflict: bool,
         has_returning: bool,
     },
     Callback(CallbackSummary<'a>),
@@ -226,14 +228,20 @@ fn merge_val<'a>(a: AbsVal<'a>, b: AbsVal<'a>) -> AbsVal<'a> {
         (
             AbsVal::Mod {
                 table: ta,
+                is_insert: ia,
+                has_on_conflict: ca,
                 has_returning: ra,
             },
             AbsVal::Mod {
                 table: tb,
+                is_insert: ib,
+                has_on_conflict: cb,
                 has_returning: rb,
             },
         ) => AbsVal::Mod {
             table: if ta == tb { ta } else { None },
+            is_insert: ia && ib,
+            has_on_conflict: ca || cb,
             has_returning: ra || rb,
         },
         (AbsVal::Callback(x), AbsVal::Callback(y)) => AbsVal::Callback(x.merge(y)),
@@ -749,6 +757,8 @@ impl<'a> Analyzer<'a> {
                 }
                 AbsVal::Mod {
                     table,
+                    is_insert: true,
+                    has_on_conflict: false,
                     has_returning: false,
                 }
             }
@@ -805,17 +815,133 @@ impl<'a> Analyzer<'a> {
                 }
                 AbsVal::Mod {
                     table,
+                    is_insert: false,
+                    has_on_conflict: false,
                     has_returning: false,
+                }
+            }
+            ExprIrKind::Delete { base } => {
+                let bv = self.eval_expr(base, locals, escaped, return_val);
+                let table = match bv {
+                    AbsVal::Rel(r) => match &r.origin {
+                        RelOrigin::Base { table, filtered: true } => Some(table.clone()),
+                        RelOrigin::Base { table, filtered: false } => {
+                            self.errors.push(Diagnostic::error(
+                                self.current_span,
+                                format!(
+                                    "`delete` on `{table}` requires at least one `.filter(...)` (use `.filter(\\_ -> true)` to delete all rows)"
+                                ),
+                            ));
+                            Some(table.clone())
+                        }
+                        RelOrigin::Derived => {
+                            self.errors.push(Diagnostic::error(
+                                self.current_span,
+                                "`delete` can only target a single imported base table with only `.filter(...)` operations",
+                            ));
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                if let Some(ref tbl_name) = table {
+                    self.mark_table(tbl_name);
+                }
+                AbsVal::Mod {
+                    table,
+                    is_insert: false,
+                    has_on_conflict: false,
+                    has_returning: false,
+                }
+            }
+            ExprIrKind::OnConflict {
+                base,
+                target,
+                updater,
+            } => {
+                let bv = self.eval_expr(base, locals, escaped, return_val);
+                let (table, is_insert, has_on_conflict, has_returning) = match bv {
+                    AbsVal::Mod {
+                        table,
+                        is_insert,
+                        has_on_conflict,
+                        has_returning,
+                    } => (table, is_insert, has_on_conflict, has_returning),
+                    _ => (None, false, false, false),
+                };
+                if !is_insert {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        "`on_conflict` can only be called on an `insert` modification",
+                    ));
+                }
+                if has_on_conflict {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        "cannot call `on_conflict` more than once on an `insert`",
+                    ));
+                }
+                if has_returning {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        "`on_conflict` must be called before `returning` on an `insert`",
+                    ));
+                }
+                if let Some(ref tbl_name) = table {
+                    self.mark_table(tbl_name);
+                    for col in target {
+                        self.referenced
+                            .entry(tbl_name.clone())
+                            .or_default()
+                            .insert(col.clone());
+                    }
+                    if let Some(upd) = updater {
+                        if let ExprIrKind::QueryCallback(cb) = &upd.kind
+                            && is_inline_empty_updater(&cb.body)
+                        {
+                            self.errors.push(Diagnostic::error(
+                                self.current_span,
+                                "`on_conflict` callback must assign at least one column",
+                            ));
+                        }
+                        let uv = self.eval_expr(upd, locals, escaped, return_val);
+                        let tbl_rel = RelInfo::from_table(tbl_name, self.catalog);
+                        if let AbsVal::Callback(cb_sum) = &uv
+                            && let Some(lit) = cb_sum.literal
+                        {
+                            let rows = pair_row_map(&lit.param, &tbl_rel, &tbl_rel);
+                            self.check_and_mark_updater(&lit.body, lit, tbl_name, &rows, locals);
+                        } else if let AbsVal::Callback(cb_sum) = &uv {
+                            for f in &cb_sum.pair_fields.0 {
+                                self.mark_field(&tbl_rel, f);
+                            }
+                            for f in &cb_sum.pair_fields.1 {
+                                self.mark_field(&tbl_rel, f);
+                            }
+                        } else {
+                            self.mark_all(&tbl_rel);
+                        }
+                    }
+                } else if let Some(upd) = updater {
+                    let _ = self.eval_expr(upd, locals, escaped, return_val);
+                }
+                AbsVal::Mod {
+                    table,
+                    is_insert,
+                    has_on_conflict: true,
+                    has_returning,
                 }
             }
             ExprIrKind::Returning { base, proj } => {
                 let bv = self.eval_expr(base, locals, escaped, return_val);
-                let (table, already) = match bv {
+                let (table, is_insert, has_on_conflict, already) = match bv {
                     AbsVal::Mod {
                         table,
+                        is_insert,
+                        has_on_conflict,
                         has_returning,
-                    } => (table, has_returning),
-                    _ => (None, false),
+                    } => (table, is_insert, has_on_conflict, has_returning),
+                    _ => (None, false, false, false),
                 };
                 if already {
                     self.errors.push(Diagnostic::error(
@@ -842,6 +968,8 @@ impl<'a> Analyzer<'a> {
                 }
                 AbsVal::Mod {
                     table,
+                    is_insert,
+                    has_on_conflict,
                     has_returning: true,
                 }
             }

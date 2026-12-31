@@ -554,3 +554,93 @@ fn bytea_decodes_postgres_hex_format() {
     assert!(decode_query_args_json(&compiled.module, q, &json!(["\\x123"])).is_err());
     assert!(decode_query_args_json(&compiled.module, q, &json!(["\\xzz"])).is_err());
 }
+
+#[test]
+fn lowers_delete_and_on_conflict_to_valid_postgres_sql() {
+    let ddl = "CREATE TABLE items (id INT PRIMARY KEY, sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL, qty INT NOT NULL);";
+    let src = r#"
+        import schema::items;
+        modify del(id: int) {
+            items.filter(\r -> r.id == id).delete().returning(\r -> { id: r.id, sku: r.sku })
+        }
+        modify ins_ignore(id: int, sku: text, name: text, qty: int) {
+            items.insert({ id: id, sku: sku, name: name, qty: qty }).on_conflict(:sku)
+        }
+        modify upsert(id: int, sku: text, name: text, qty: int) {
+            items
+                .insert({ id: id, sku: sku, name: name, qty: qty })
+                .on_conflict(:sku, \(e, x) -> e { name: x.name, qty: e.qty + x.qty })
+                .returning(\r -> { id: r.id, qty: r.qty })
+        }
+        modify bad_untargeted(id: int, sku: text, name: text, qty: int) {
+            items
+                .insert({ id: id, sku: sku, name: name, qty: qty })
+                .on_conflict(\(e, x) -> e { name: x.name })
+        }
+    "#;
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+
+    let eval_and_lower = |name: &str, args: Vec<Value<PgScalar>>| {
+        let interp = Interpreter::new(&compiled.module, &PgRuntime);
+        let res = interp.eval_modify(name, args).unwrap();
+        let shapes: Vec<ParamShape> = res
+            .params
+            .iter()
+            .map(|p| match p {
+                rpcql_core::ParamValue::List(xs) => ParamShape::List(xs.len()),
+                _ => ParamShape::Scalar,
+            })
+            .collect();
+        rpcql_pg::sql::lower_mod(&res.plan, &shapes)
+    };
+
+    let del = eval_and_lower("del", vec![Value::Scalar(PgScalar::Int(7))])
+        .unwrap()
+        .unwrap();
+    assert!(del.sql.contains("DELETE FROM \"items\" WHERE"), "{}", del.sql);
+    assert!(del.sql.contains("RETURNING"), "{}", del.sql);
+    assert_valid_pg_sql(&del.sql);
+
+    let ign = eval_and_lower(
+        "ins_ignore",
+        vec![
+            Value::Scalar(PgScalar::Int(1)),
+            Value::Scalar(PgScalar::Text("A".into())),
+            Value::Scalar(PgScalar::Text("Item".into())),
+            Value::Scalar(PgScalar::Int(2)),
+        ],
+    )
+    .unwrap()
+    .unwrap();
+    assert!(ign.sql.contains("ON CONFLICT (\"sku\") DO NOTHING"), "{}", ign.sql);
+    assert_valid_pg_sql(&ign.sql);
+
+    let up = eval_and_lower(
+        "upsert",
+        vec![
+            Value::Scalar(PgScalar::Int(1)),
+            Value::Scalar(PgScalar::Text("A".into())),
+            Value::Scalar(PgScalar::Text("Item".into())),
+            Value::Scalar(PgScalar::Int(2)),
+        ],
+    )
+    .unwrap()
+    .unwrap();
+    assert!(up.sql.contains("ON CONFLICT (\"sku\") DO UPDATE SET"), "{}", up.sql);
+    assert!(up.sql.contains("\"excluded\"."), "{}", up.sql);
+    assert!(up.sql.contains("RETURNING"), "{}", up.sql);
+    assert_valid_pg_sql(&up.sql);
+
+    let err = eval_and_lower(
+        "bad_untargeted",
+        vec![
+            Value::Scalar(PgScalar::Int(1)),
+            Value::Scalar(PgScalar::Text("A".into())),
+            Value::Scalar(PgScalar::Text("Item".into())),
+            Value::Scalar(PgScalar::Int(2)),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.0.contains("conflict target"), "{}", err.0);
+}

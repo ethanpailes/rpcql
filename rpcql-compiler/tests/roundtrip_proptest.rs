@@ -697,6 +697,15 @@ fn arb_rel_op(depth: usize) -> BoxedStrategy<RelOpCall> {
         }),
         arb_cb().prop_map(|proj| RelOpCall::Aggregate { proj, span: z() }),
         prop::collection::vec(sort_key, 1..=2).prop_map(|keys| RelOpCall::Sort { keys, span: z() }),
+        (
+            prop::collection::vec(arb_ident(), 0..=2),
+            prop::option::of(arb_expr(depth)),
+        )
+            .prop_map(|(target, updater)| RelOpCall::OnConflict {
+                target,
+                updater: updater.map(Box::new),
+                span: z(),
+            }),
         (arb_rel_op_name(), prop::collection::vec(arb_expr(depth), 0..=2)).prop_map(
             |(name, args)| RelOpCall::Named {
                 name,

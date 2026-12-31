@@ -1,7 +1,7 @@
 use crate::codegen::pg_sql_type;
 use rpcql_core::{
     compute_needed_cols, expand_record, AggKind, BinOp, Catalog, DialectError, JoinKind, Literal,
-    ModPlan, ModPlanKind, ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId,
+    ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId,
     ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp, UnknownsOrder,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -115,9 +115,56 @@ pub fn lower_mod_with_catalog(
         }
     };
 
+    let emit_on_conflict = |oc: &OnConflictClause,
+                            emitter: &mut Emitter<'_>,
+                            table: &str|
+     -> Result<String, DialectError> {
+        let target_sql = if oc.target.is_empty() {
+            String::new()
+        } else {
+            let cols: Vec<String> = oc.target.iter().map(|c| quote_ident(c)).collect();
+            format!(" ({})", cols.join(", "))
+        };
+        match &oc.action {
+            OnConflictAction::DoNothing => Ok(format!(" ON CONFLICT{target_sql} DO NOTHING")),
+            OnConflictAction::DoUpdate {
+                existing_row,
+                excluded_row,
+                assignments,
+            } => {
+                if oc.target.is_empty() {
+                    return Err(DialectError(
+                        "PostgreSQL requires at least one conflict target column for `on_conflict` update (e.g. `on_conflict(:id, \\(existing, excluded) -> ...)`)".to_string(),
+                    ));
+                }
+                if assignments.is_empty() {
+                    return Ok(format!(" ON CONFLICT{target_sql} DO NOTHING"));
+                }
+                let mut rows = HashMap::new();
+                rows.insert(*existing_row, table.to_string());
+                rows.insert(*excluded_row, "excluded".to_string());
+                emitter.cast_text_rows.insert(*existing_row);
+                emitter.cast_text_rows.insert(*excluded_row);
+                let mut set_parts = Vec::with_capacity(assignments.len());
+                for (col, expr) in assignments {
+                    let rhs = emitter.emit_scalar(expr, &rows)?;
+                    set_parts.push(format!("{} = {}", quote_ident(col), wrap_assign(col, rhs)));
+                }
+                Ok(format!(
+                    " ON CONFLICT{target_sql} DO UPDATE SET {}",
+                    set_parts.join(", ")
+                ))
+            }
+        }
+    };
+
     let mut sql = match &plan.kind {
-        ModPlanKind::InsertValues { columns, values } => {
-            if columns.is_empty() {
+        ModPlanKind::InsertValues {
+            columns,
+            values,
+            on_conflict,
+        } => {
+            let mut s = if columns.is_empty() {
                 format!("INSERT INTO {table_sql} DEFAULT VALUES")
             } else {
                 let empty_rows = HashMap::new();
@@ -132,9 +179,17 @@ pub fn lower_mod_with_catalog(
                     cols_sql.join(", "),
                     vals_sql.join(", ")
                 )
+            };
+            if let Some(oc) = on_conflict {
+                s.push_str(&emit_on_conflict(oc, &mut emitter, &plan.table)?);
             }
+            s
         }
-        ModPlanKind::InsertRel { columns, source } => {
+        ModPlanKind::InsertRel {
+            columns,
+            source,
+            on_conflict,
+        } => {
             let sub = lower(source, param_shapes)?;
             emitter.bindings = sub.param_bindings;
             let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
@@ -142,7 +197,7 @@ pub fn lower_mod_with_catalog(
                 .iter()
                 .map(|c| wrap_assign(c, format!("_src.{}", quote_ident(c))))
                 .collect();
-            format!(
+            let mut s = format!(
                 "INSERT INTO {table_sql} ({}) SELECT {} FROM ({}) AS _src",
                 cols_sql.join(", "),
                 if select_sql.is_empty() {
@@ -151,7 +206,11 @@ pub fn lower_mod_with_catalog(
                     select_sql.join(", ")
                 },
                 sub.sql
-            )
+            );
+            if let Some(oc) = on_conflict {
+                s.push_str(&emit_on_conflict(oc, &mut emitter, &plan.table)?);
+            }
+            s
         }
         ModPlanKind::Update {
             predicates,
@@ -183,6 +242,26 @@ pub fn lower_mod_with_catalog(
             format!(
                 "UPDATE {table_sql} SET {} WHERE {}",
                 set_parts.join(", "),
+                if pred_parts.is_empty() {
+                    "TRUE".to_string()
+                } else {
+                    pred_parts.join(" AND ")
+                }
+            )
+        }
+        ModPlanKind::Delete { predicates } => {
+            let mut rows = HashMap::new();
+            for (pred_row, _) in predicates {
+                rows.insert(*pred_row, plan.table.clone());
+                emitter.cast_text_rows.insert(*pred_row);
+            }
+            let mut pred_parts = Vec::with_capacity(predicates.len());
+            for (_, pred) in predicates {
+                let p = emitter.emit_scalar(pred, &rows)?;
+                pred_parts.push(format!("({p})"));
+            }
+            format!(
+                "DELETE FROM {table_sql} WHERE {}",
                 if pred_parts.is_empty() {
                     "TRUE".to_string()
                 } else {

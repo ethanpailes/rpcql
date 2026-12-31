@@ -25,7 +25,8 @@ pub use interface::{
 pub use ir::{
     BlockIr, BuiltinFn, CaptureIr, CaptureKind, CompiledModule, EnumVariantInitIr,
     EnumVariantPatternIr, ExprIr, ExprIrKind, InsertSourceIr, LValueIr, LocalDef, MatchArmIr,
-    ModPlan, ModPlanKind, ParamValue, PathStep, PatternIr, QueryCallbackIr, QueryParamIr, RelGraph,
+    ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamValue, PathStep, PatternIr,
+    QueryCallbackIr, QueryParamIr, RelGraph,
     RelNode, RelNodeKind, RelOpIr, ReturningClause, ScalarIr, ScalarIrKind, ScriptFn, ScriptMod,
     ScriptQuery, SortKeyIr, StmtIr,
 };
