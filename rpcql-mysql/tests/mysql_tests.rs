@@ -480,3 +480,52 @@ query first_upd(id: int) -> First<{ status: text }> {
         "{errs:?}"
     );
 }
+
+#[test]
+fn mysql_filter_join_and_exclude_join_in_queries_and_modifications() {
+    let ddl = r#"
+CREATE TABLE users (id BIGINT PRIMARY KEY, tier VARCHAR(16) NOT NULL);
+CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT, amount BIGINT NOT NULL);
+"#;
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+import schema::users;
+import schema::orders;
+
+query buyers() {
+    users.filter_join(orders, \(u, o) -> u.id == o.user_id).map(\u -> { id: u.id })
+}
+
+modify upgrade(new_tier: text, cur_tier: text, min_amt: int, min_id: int) {
+    users
+        .filter(\u -> u.tier == cur_tier)
+        .filter_join(
+            orders.filter(\o -> o.amount >= min_amt),
+            \(u, o) -> u.id == o.user_id && o.id >= min_id,
+        )
+        .update(\u -> u { tier: new_tier })
+}
+
+modify remove_idle() {
+    users.exclude_join(orders, \(u, o) -> u.id == o.user_id).delete()
+}
+"#;
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let planner = MysqlPlanner::new();
+    let q = planner.plan_query_json(&compiled.module, "buyers", &json!([])).unwrap();
+    assert!(q.sql.contains("EXISTS (SELECT 1 FROM"), "{}", q.sql);
+
+    let upd = planner
+        .plan_mod_json(&compiled.module, "upgrade", &json!(["pro", "free", 50, 10]))
+        .unwrap()
+        .unwrap();
+    assert!(upd.sql.contains("UPDATE `users` SET"), "{}", upd.sql);
+    assert!(upd.sql.contains("EXISTS (SELECT 1 FROM"), "{}", upd.sql);
+    assert_eq!(upd.params.len(), 4);
+
+    let del = planner
+        .plan_mod_json(&compiled.module, "remove_idle", &json!([]))
+        .unwrap()
+        .unwrap();
+    assert!(del.sql.contains("DELETE FROM `users` WHERE NOT EXISTS (SELECT 1 FROM"), "{}", del.sql);
+}

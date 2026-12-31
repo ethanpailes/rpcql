@@ -120,6 +120,16 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
         "Full outer join with `rhs`.",
     ),
     (
+        "filter_join",
+        "filter_join(rhs: rel S, pred: \\(l, r) -> bool) -> rel R",
+        "Keep rows of the left relation that match at least one row in `rhs` (semi-join / `EXISTS`). Never duplicates rows or emits columns from `rhs`. Allowed before `.update(...)` and `.delete()`.",
+    ),
+    (
+        "exclude_join",
+        "exclude_join(rhs: rel S, pred: \\(l, r) -> bool) -> rel R",
+        "Keep rows of the left relation that match no row in `rhs` (anti-join / `NOT EXISTS`; `unknown` counts as no match). Never emits columns from `rhs`. Allowed before `.update(...)` and `.delete()`.",
+    ),
+    (
         "group_by",
         "group_by(:key1, ..., proj: \\row -> S) -> rel S",
         "Group rows by field specifiers and project using aggregates.",

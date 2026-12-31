@@ -458,6 +458,22 @@ q1.cross_join(q2, proj)
 - **Semantics**: Cartesian product of the multisets `q1` and `q2`.
 - **Order**: Reset to **unordered**.
 
+### 6.4b `filter_join` and `exclude_join`
+
+```text
+q1.filter_join(q2, pred)
+q1.exclude_join(q2, pred)
+```
+
+Let `q1: rel R1`, `q2: rel R2`, and `pred: \(R1, R2) -> Bool3`. Both forms take exactly 2 arguments (no projection callback) and return **`rel R1`** (columns from `q2` are never emitted, so shared field names between `R1` and `R2` do not collide).
+
+- **`filter_join`** (semi-join, lowered to `WHERE EXISTS (SELECT 1 FROM ... WHERE ...)`): keeps a row `r1` from `q1` iff there exists at least one row `r2` in `q2` such that `pred(r1, r2)` evaluates to `true`.
+- **`exclude_join`** (anti-join, lowered to `WHERE NOT EXISTS (SELECT 1 FROM ... WHERE ...)`): keeps a row `r1` from `q1` iff there is no row `r2` in `q2` such that `pred(r1, r2)` evaluates to `true`.
+- **3VL (`unknown`)**: `unknown` counts as **not matching**. A row in `q2` whose predicate evaluates to `unknown` does not suppress rows in `exclude_join` (unlike SQL `NOT IN`), and `filter_join` and `exclude_join` are exact complements.
+- **Multiplicity**: Preserves `q1`'s multiplicity without duplicating rows when multiple rows of `q2` match.
+- **Order**: Reset to **unordered**.
+- **Modifications**: Like `filter`, `filter_join` and `exclude_join` preserve the base-table origin and count as filtering the target, so they may be chained freely before `.update(...)` and `.delete()`.
+
 ### 6.5 `group_by`
 
 ```text
@@ -635,7 +651,7 @@ Let `table` be a **base table** imported via `import schema::...` with record ty
 target.update(updater)
 ```
 
-- **Target restriction**: `target` must statically resolve to a single imported base table `table` (of record type `R`) with **at least one** `.filter(...)` applied and **no** other relational operations (`map`, joins, `group_by`, `aggregate`, `sort`, `limit`, `offset`, `distinct`, or set operations). Calling `.update(...)` on an unfiltered base table is a compile-time error to prevent accidental full-table updates; write `table.filter(\_ -> true).update(...)` explicitly when updating every row is intended. Multiple chained `.filter(...)` predicates are combined with `&&`.
+- **Target restriction**: `target` must statically resolve to a single imported base table `table` (of record type `R`) with **at least one** `.filter(...)`, `.filter_join(...)`, or `.exclude_join(...)` applied and **no** other relational operations (`map`, other joins, `group_by`, `aggregate`, `sort`, `limit`, `offset`, `distinct`, or set operations). Calling `.update(...)` on an unfiltered base table is a compile-time error to prevent accidental full-table updates; write `table.filter(\_ -> true).update(...)` explicitly when updating every row is intended. Multiple chained predicates are combined with `&&`.
 - **Updater (`updater`)**: Must have type `\R -> R`. After script-phase callback inlining, `updater`'s body must reduce to the input row parameter `r` followed by zero or more `record_update` assignment clauses (e.g. `r { status: "sold", featured: false }`, or dynamically composed via `prev(r) { col: val }`).
   - Removals (`-col`), renames (`a => b`), unknown column names, and replacing `r` with a fresh `record_lit` are compile-time errors.
   - Every assigned column `col` must **not** be a generated (`GENERATED ALWAYS`) column, and its assigned expression must unify with `R[col]` (including implicit widening `T -> Maybe<T>`).
@@ -650,7 +666,7 @@ target.update(updater)
 target.delete()
 ```
 
-- **Target restriction**: Identical to `update` — `target` must statically resolve to a single imported base table `table` with **at least one** `.filter(...)` applied and no other relational operations. Calling `.delete()` on an unfiltered base table is a compile-time error; write `table.filter(\_ -> true).delete()` explicitly when deleting every row is intended. Multiple chained `.filter(...)` predicates are combined with `&&`.
+- **Target restriction**: Identical to `update` — `target` must statically resolve to a single imported base table `table` with **at least one** `.filter(...)`, `.filter_join(...)`, or `.exclude_join(...)` applied and no other relational operations. Calling `.delete()` on an unfiltered base table is a compile-time error; write `table.filter(\_ -> true).delete()` explicitly when deleting every row is intended. Multiple chained predicates are combined with `&&`.
 - **Type**: `mod int` (evaluates to the number of deleted rows).
 
 ### 7.4 `on_conflict` (upsert)

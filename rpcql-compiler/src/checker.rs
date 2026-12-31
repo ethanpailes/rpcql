@@ -5963,6 +5963,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     self.check_join(JoinKind::Outer, bir, &bty, base.span, args, span)
                 }
                 "cross_join" => self.check_join(JoinKind::Cross, bir, &bty, base.span, args, span),
+                "filter_join" => self.check_join(JoinKind::Filter, bir, &bty, base.span, args, span),
+                "exclude_join" => self.check_join(JoinKind::Exclude, bir, &bty, base.span, args, span),
                 "limit" | "offset" => {
                     if self.expect_rel_any(&bty, base.span, &name.node).is_none() {
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
@@ -6428,20 +6430,33 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             JoinKind::Right => "right_join",
             JoinKind::Outer => "outer_join",
             JoinKind::Cross => "cross_join",
+            JoinKind::Filter => "filter_join",
+            JoinKind::Exclude => "exclude_join",
         };
         let is_cross = kind == JoinKind::Cross;
-        let expected_range = if is_cross { 1..=2 } else { 2..=3 };
-        if !expected_range.contains(&args.len()) {
-            self.error(
-                span,
-                format!(
-                    "`{op_name}` expects {} to {} arguments, found {}",
-                    expected_range.start(),
-                    expected_range.end(),
-                    args.len()
-                ),
-            );
-            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        let is_exists = matches!(kind, JoinKind::Filter | JoinKind::Exclude);
+        if is_exists {
+            if args.len() != 2 {
+                self.error(
+                    span,
+                    format!("`{op_name}` expects 2 arguments (other, pred), found {}", args.len()),
+                );
+                return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
+        } else {
+            let expected_range = if is_cross { 1..=2 } else { 2..=3 };
+            if !expected_range.contains(&args.len()) {
+                self.error(
+                    span,
+                    format!(
+                        "`{op_name}` expects {} to {} arguments, found {}",
+                        expected_range.start(),
+                        expected_range.end(),
+                        args.len()
+                    ),
+                );
+                return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
         }
 
         let Some(r1) = self.expect_rel_record(left_ty, left_span, op_name) else {
@@ -6470,6 +6485,23 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         } else {
             None
         };
+
+        if is_exists {
+            return self.make_expr(
+                ExprIrKind::RelOp {
+                    base: Box::new(left_ir),
+                    op: RelOpIr::Join {
+                        kind,
+                        right: Box::new(right_ir),
+                        pred: pred_ir,
+                        proj: None,
+                        merged_keys: Vec::new(),
+                    },
+                },
+                InfType::rel(InfType::Record(r1)),
+                span,
+            );
+        }
 
         let l_fields = match kind {
             JoinKind::Right | JoinKind::Outer => nullable_fields(&r1),
@@ -6524,7 +6556,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                                     InfType::maybe(base_ty)
                                 }
                             }
-                            JoinKind::Cross => continue,
+                            JoinKind::Cross | JoinKind::Filter | JoinKind::Exclude => continue,
                         };
                         merged.insert(fname, mty);
                     }

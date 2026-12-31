@@ -1,7 +1,7 @@
 use crate::diag::Diagnostic;
 use rpcql_core::{
     BlockIr, BuiltinFn, Catalog, CompiledModule, EnumVariantInitIr, EnumVariantPatternIr, ExprIr,
-    ExprIrKind, FnId, InsertSourceIr, LValueIr, Literal, LocalId, PatternIr, QueryCallbackIr, QueryParamIr, RelOpIr,
+    ExprIrKind, FnId, InsertSourceIr, JoinKind, LValueIr, Literal, LocalId, PatternIr, QueryCallbackIr, QueryParamIr, RelOpIr,
     RowId, ScalarIr, ScalarIrKind, ScriptFn, SetOpKind, Span, StmtIr, TableSchema, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -871,7 +871,7 @@ impl<'a> Analyzer<'a> {
                                 self.errors.push(Diagnostic::error(
                                     self.current_span,
                                     format!(
-                                        "`update` on `{table}` requires at least one `.filter(...)` (use `.filter(\\_ -> true)` to update all rows)"
+                                        "`update` on `{table}` requires at least one `.filter(...)`, `.filter_join(...)`, or `.exclude_join(...)` (use `.filter(\\_ -> true)` to update all rows)"
                                     ),
                                 ));
                                 Some(table.clone())
@@ -928,7 +928,7 @@ impl<'a> Analyzer<'a> {
                             self.errors.push(Diagnostic::error(
                                 self.current_span,
                                 format!(
-                                    "`delete` on `{table}` requires at least one `.filter(...)` (use `.filter(\\_ -> true)` to delete all rows)"
+                                    "`delete` on `{table}` requires at least one `.filter(...)`, `.filter_join(...)`, or `.exclude_join(...)` (use `.filter(\\_ -> true)` to delete all rows)"
                                 ),
                             ));
                             Some(table.clone())
@@ -1157,6 +1157,7 @@ impl<'a> Analyzer<'a> {
                 out
             }
             RelOpIr::Join {
+                kind,
                 right,
                 pred,
                 proj,
@@ -1170,6 +1171,13 @@ impl<'a> Analyzer<'a> {
                 if let Some(p) = pred {
                     let pv = self.eval_expr(p, locals, escaped, return_val);
                     self.apply_pair_pred(&base, &right_rel, &pv, locals);
+                }
+                if matches!(kind, JoinKind::Filter | JoinKind::Exclude) {
+                    let mut out = base;
+                    if let RelOrigin::Base { filtered, .. } = &mut out.origin {
+                        *filtered = true;
+                    }
+                    return out;
                 }
                 let mut out = if let Some(p) = proj {
                     let pv = self.eval_expr(p, locals, escaped, return_val);

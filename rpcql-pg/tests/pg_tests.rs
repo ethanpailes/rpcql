@@ -852,3 +852,57 @@ query share_read() {
         );
     }
 }
+
+#[test]
+fn filter_join_and_exclude_join_lower_in_queries_and_modifications() {
+    let ddl = r#"
+CREATE TABLE users (id BIGINT PRIMARY KEY, tier TEXT NOT NULL);
+CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT, amount BIGINT NOT NULL);
+"#;
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+import schema::users;
+import schema::orders;
+
+query active_lock(min_amt: int) {
+    users
+        .filter_join(orders.filter(\o -> o.amount >= min_amt), \(u, o) -> u.id == o.user_id)
+        .map(\u -> { id: u.id })
+        .lock_for_update()
+}
+
+modify upgrade(new_tier: text, cur_tier: text, min_amt: int, min_id: int) {
+    users
+        .filter(\u -> u.tier == cur_tier)
+        .filter_join(
+            orders.filter(\o -> o.amount >= min_amt),
+            \(u, o) -> u.id == o.user_id && o.id >= min_id,
+        )
+        .update(\u -> u { tier: new_tier })
+}
+
+modify remove_idle() {
+    users.exclude_join(orders, \(u, o) -> u.id == o.user_id).delete()
+}
+"#;
+    let q_sql = lower_query(&cat, src, "active_lock", vec![Value::Scalar(PgScalar::Int(50))]).sql;
+    assert!(q_sql.contains("EXISTS (SELECT 1 FROM"), "{q_sql}");
+    assert!(q_sql.ends_with("FOR UPDATE"), "{q_sql}");
+
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+    let interp = Interpreter::new(&compiled.module, &PgRuntime);
+    let m = compiled.module.modifications.iter().find(|m| m.name == "upgrade").unwrap();
+    let args = rpcql_pg::decode_mod_args_json(&compiled.module, m, &json!(["pro", "free", 50, 10])).unwrap();
+    let ev = interp.eval_modify("upgrade", args).unwrap();
+    let shapes: Vec<ParamShape> = ev.params.iter().map(ParamShape::from_value).collect();
+    let lowered = rpcql_pg::sql::lower_mod(&ev.plan, &shapes).unwrap().unwrap();
+    assert!(lowered.sql.contains("$1") && lowered.sql.contains("$2") && lowered.sql.contains("$3") && lowered.sql.contains("$4"), "{}", lowered.sql);
+    assert_eq!(lowered.param_bindings.len(), 4);
+    assert!(lowered.sql.contains("EXISTS (SELECT 1 FROM"), "{}", lowered.sql);
+
+    let dm = compiled.module.modifications.iter().find(|m| m.name == "remove_idle").unwrap();
+    let dargs = rpcql_pg::decode_mod_args_json(&compiled.module, dm, &json!([])).unwrap();
+    let dev = interp.eval_modify("remove_idle", dargs).unwrap();
+    let dsql = rpcql_pg::sql::lower_mod(&dev.plan, &[]).unwrap().unwrap().sql;
+    assert!(dsql.contains("DELETE FROM \"users\" WHERE NOT EXISTS (SELECT 1 FROM"), "{dsql}");
+}

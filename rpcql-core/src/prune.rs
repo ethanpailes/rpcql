@@ -160,6 +160,7 @@ pub fn compute_needed_cols(
                 }
             }
             RelNodeKind::Join {
+                kind,
                 left,
                 right,
                 left_row,
@@ -167,7 +168,6 @@ pub fn compute_needed_cols(
                 pred,
                 proj,
                 merged_keys,
-                ..
             } => {
                 let mut l_req = BTreeSet::new();
                 let mut r_req = BTreeSet::new();
@@ -175,7 +175,9 @@ pub fn compute_needed_cols(
                     collect_scalar_cols(p, *left_row, &mut l_req);
                     collect_scalar_cols(p, *right_row, &mut r_req);
                 }
-                if let Some(p) = proj {
+                if matches!(kind, crate::JoinKind::Filter | crate::JoinKind::Exclude) {
+                    l_req.extend(out);
+                } else if let Some(p) = proj {
                     let fields = expand_record(p)?;
                     for (k, expr) in &fields {
                         if out.contains(k) {

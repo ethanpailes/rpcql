@@ -1399,3 +1399,125 @@ suite composite_tests {
         );
     }
 }
+
+#[test]
+fn sqlite_filter_join_and_exclude_join_in_queries_update_and_delete() {
+    let ddl = r#"
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, tier TEXT NOT NULL);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER NOT NULL, status TEXT NOT NULL);
+CREATE TABLE bans (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL);
+"#;
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(ddl).unwrap();
+    conn.execute_batch(
+        r#"
+INSERT INTO users VALUES (1, 'alice', 'free'), (2, 'bob', 'free'), (3, 'carol', 'free'), (4, 'dave', 'free');
+-- Multiple orders for alice (must not duplicate), plus a NULL user_id (must not poison exclude_join).
+INSERT INTO orders VALUES
+    (10, 1, 100, 'paid'),
+    (11, 1, 200, 'paid'),
+    (12, 2, 10, 'paid'),
+    (13, 3, 500, 'refunded'),
+    (14, NULL, 999, 'paid');
+INSERT INTO bans VALUES (1, 3);
+"#,
+    )
+    .unwrap();
+    let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+import schema::users;
+import schema::orders;
+import schema::bans;
+
+query users_with_big_paid_orders(min_amt: int) {
+    users
+        .filter_join(
+            orders.filter(\o -> o.status == "paid"),
+            \(u, o) -> u.id == o.user_id && o.amount >= min_amt,
+        )
+        .sort(:id asc)
+        .map(\u -> { id: u.id, name: u.name })
+}
+
+query users_without_paid_orders() {
+    users
+        .exclude_join(orders.filter(\o -> o.status == "paid"), \(u, o) -> u.id == o.user_id)
+        .sort(:id asc)
+        .map(\u -> { id: u.id })
+}
+
+modify upgrade_eligible(new_tier: text, cur_tier: text, min_amt: int, required_status: text) {
+    users
+        .filter(\u -> u.tier == cur_tier)
+        .filter_join(
+            orders.filter(\o -> o.amount >= min_amt),
+            \(u, o) -> u.id == o.user_id && o.status == required_status,
+        )
+        .exclude_join(bans, \(u, b) -> u.id == b.user_id)
+        .update(\u -> u { tier: new_tier })
+        .returning(\u -> { id: u.id, tier: u.tier })
+}
+
+modify prune_unbanned_without_orders() {
+    users
+        .exclude_join(orders, \(u, o) -> u.id == o.user_id)
+        .exclude_join(bans, \(u, b) -> u.id == b.user_id)
+        .delete()
+}
+"#;
+    let compiled = compile(src, &cat, &SqliteDialect).unwrap();
+    let runner = SqliteRunner::new(&conn);
+
+    // Alice appears once despite having 2 matching paid orders; bob (10) & carol (refunded) & dave (none) excluded.
+    let big = runner
+        .execute_value(&compiled.module, "users_with_big_paid_orders", vec![int(50)])
+        .unwrap();
+    assert_eq!(big, serde_json::json!([{ "id": 1, "name": "alice" }]));
+
+    // NULL user_id on order 14 does NOT wipe out exclude_join; carol & dave returned.
+    let no_paid = runner
+        .execute_value(&compiled.module, "users_without_paid_orders", vec![])
+        .unwrap();
+    assert_eq!(no_paid, serde_json::json!([{ "id": 3 }, { "id": 4 }]));
+
+    // UPDATE with interleaved parameters across SET, filter, subquery filter, and filter_join predicate.
+    let upgraded = runner
+        .execute_mod_rows(
+            &compiled.module,
+            "upgrade_eligible",
+            vec![
+                Value::Scalar(SqliteScalar::Text("pro".into())),
+                Value::Scalar(SqliteScalar::Text("free".into())),
+                int(50),
+                Value::Scalar(SqliteScalar::Text("paid".into())),
+            ],
+        )
+        .unwrap();
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(upgraded[0]["id"], int(1));
+    assert_eq!(upgraded[0]["tier"], Value::Scalar(SqliteScalar::Text("pro".into())));
+
+    // DELETE with chained exclude_join (counts as filtered base table); only dave (4) deleted.
+    let deleted = runner
+        .execute_mod_count(&compiled.module, "prune_unbanned_without_orders", vec![])
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    // Reject 3-arg form (no projection callback) and unprojected top-level filter_join.
+    for (bad, needle) in [
+        (
+            "query q() { schema::users.filter_join(schema::orders, \\(u, o) -> u.id == o.user_id, \\(u, o) -> { id: u.id }) }",
+            "expects 2 arguments",
+        ),
+        (
+            "query q() { schema::users.filter_join(schema::orders, \\(u, o) -> u.id == o.user_id) }",
+            "explicitly project",
+        ),
+    ] {
+        let errs = compile(bad, &cat, &SqliteDialect).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains(needle)),
+            "expected `{needle}` for `{bad}`, got: {errs:?}"
+        );
+    }
+}

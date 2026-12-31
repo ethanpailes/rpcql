@@ -1753,35 +1753,82 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         }))
     }
 
-    fn eval_update(&mut self, base: &ExprIr, updater: &ExprIr) -> EvalResult<R::Scalar> {
+    fn extract_mod_target(
+        &mut self,
+        base: &ExprIr,
+        op_name: &str,
+    ) -> Result<
+        (
+            String,
+            RecordType,
+            Vec<(RowId, ScalarIr)>,
+            Vec<rpcql_core::ModExistsFilter>,
+        ),
+        Flow<R::Scalar>,
+    > {
         let bv = self.eval_expr(base)?;
         let Value::Rel(mut cur) = bv else {
-            return Err(Flow::Error(RuntimeError::InternalTypeError(
-                "`update` receiver was not a relation".to_string(),
-            )));
+            return Err(Flow::Error(RuntimeError::InternalTypeError(format!(
+                "`{op_name}` receiver was not a relation"
+            ))));
         };
         let mut predicates = Vec::new();
+        let mut exists_filters = Vec::new();
         let (table, row_type) = loop {
-            match &self.rel_nodes[cur.0 as usize].kind {
+            match self.rel_nodes[cur.0 as usize].kind.clone() {
                 RelNodeKind::Filter { input, row, pred } => {
-                    predicates.push((*row, pred.clone()));
-                    cur = *input;
+                    predicates.push((row, pred));
+                    cur = input;
+                }
+                RelNodeKind::Join {
+                    kind: kind @ (JoinKind::Filter | JoinKind::Exclude),
+                    left,
+                    right,
+                    left_row,
+                    right_row,
+                    pred,
+                    ..
+                } => {
+                    let Some(pred) = pred else {
+                        return Err(Flow::Error(RuntimeError::InternalTypeError(
+                            "`filter_join`/`exclude_join` missing predicate".to_string(),
+                        )));
+                    };
+                    exists_filters.push(rpcql_core::ModExistsFilter {
+                        positive: kind == JoinKind::Filter,
+                        source: RelGraph {
+                            nodes: self.rel_nodes.clone(),
+                            root: right,
+                            row_lock: None,
+                        },
+                        left_row,
+                        right_row,
+                        pred,
+                    });
+                    cur = left;
                 }
                 RelNodeKind::Scan { table } => {
                     let rt = match &self.rel_nodes[cur.0 as usize].row_type {
                         Type::Record(rec) => rec.clone(),
                         _ => RecordType::empty(),
                     };
-                    break (table.clone(), rt);
+                    break (table, rt);
                 }
                 _ => {
-                    return Err(Flow::Error(RuntimeError::InternalTypeError(
-                        "`update` receiver was not a filtered base table".to_string(),
-                    )));
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(format!(
+                        "`{op_name}` receiver was not a filtered base table"
+                    ))));
                 }
             }
         };
         predicates.reverse();
+        exists_filters.reverse();
+        Ok((table, row_type, predicates, exists_filters))
+    }
+
+    fn eval_update(&mut self, base: &ExprIr, updater: &ExprIr) -> EvalResult<R::Scalar> {
+        let (table, row_type, predicates, exists_filters) =
+            self.extract_mod_target(base, "update")?;
 
         let cb = self.expect_callback(updater)?;
         let row = self.single_row(&cb.param);
@@ -1794,6 +1841,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             row_type,
             kind: ModPlanKind::Update {
                 predicates,
+                exists_filters,
                 assignments,
                 row,
             },
@@ -1802,38 +1850,15 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
     }
 
     fn eval_delete(&mut self, base: &ExprIr) -> EvalResult<R::Scalar> {
-        let bv = self.eval_expr(base)?;
-        let Value::Rel(mut cur) = bv else {
-            return Err(Flow::Error(RuntimeError::InternalTypeError(
-                "`delete` receiver was not a relation".to_string(),
-            )));
-        };
-        let mut predicates = Vec::new();
-        let (table, row_type) = loop {
-            match &self.rel_nodes[cur.0 as usize].kind {
-                RelNodeKind::Filter { input, row, pred } => {
-                    predicates.push((*row, pred.clone()));
-                    cur = *input;
-                }
-                RelNodeKind::Scan { table } => {
-                    let rt = match &self.rel_nodes[cur.0 as usize].row_type {
-                        Type::Record(rec) => rec.clone(),
-                        _ => RecordType::empty(),
-                    };
-                    break (table.clone(), rt);
-                }
-                _ => {
-                    return Err(Flow::Error(RuntimeError::InternalTypeError(
-                        "`delete` receiver was not a filtered base table".to_string(),
-                    )));
-                }
-            }
-        };
-        predicates.reverse();
+        let (table, row_type, predicates, exists_filters) =
+            self.extract_mod_target(base, "delete")?;
         Ok(Value::Mod(ModPlan {
             table,
             row_type,
-            kind: ModPlanKind::Delete { predicates },
+            kind: ModPlanKind::Delete {
+                predicates,
+                exists_filters,
+            },
             returning: None,
         }))
     }

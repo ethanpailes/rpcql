@@ -746,13 +746,28 @@ pub enum ModPlanKind {
     },
     Update {
         predicates: Vec<(RowId, ScalarIr)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exists_filters: Vec<ModExistsFilter>,
         assignments: Vec<(String, ScalarIr)>,
         /// RowId referenced by pre-update column reads inside `assignments`.
         row: RowId,
     },
     Delete {
         predicates: Vec<(RowId, ScalarIr)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exists_filters: Vec<ModExistsFilter>,
     },
+}
+
+/// Correlated `EXISTS` (`positive = true`) or `NOT EXISTS` (`positive = false`) predicate attached
+/// to an `UPDATE` or `DELETE` via `.filter_join(...)` / `.exclude_join(...)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModExistsFilter {
+    pub positive: bool,
+    pub source: RelGraph,
+    pub left_row: RowId,
+    pub right_row: RowId,
+    pub pred: ScalarIr,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

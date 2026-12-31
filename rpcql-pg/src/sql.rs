@@ -12,6 +12,32 @@ use std::fmt::Write;
 /// Non-empty `in` list captures emit `((expr) = ANY($k))` with `ParamBinding::Whole(param)`;
 /// empty lists emit `FALSE` (matching SQL `IN` semantics without needing an array cast).
 pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, DialectError> {
+    let mut bindings = Vec::new();
+    let mut next_alias = 0;
+    let mut sql = lower_graph_sql(graph, param_shapes, &mut bindings, &mut next_alias)?;
+    if let Some(lock) = graph.row_lock {
+        match lock.mode {
+            rpcql_core::RowLockMode::Update => sql.push_str(" FOR UPDATE"),
+            rpcql_core::RowLockMode::Share => sql.push_str(" FOR SHARE"),
+        }
+        match lock.wait {
+            rpcql_core::RowLockWait::Wait => {}
+            rpcql_core::RowLockWait::NoWait => sql.push_str(" NOWAIT"),
+            rpcql_core::RowLockWait::SkipLocked => sql.push_str(" SKIP LOCKED"),
+        }
+    }
+    Ok(SqlQuery {
+        sql,
+        param_bindings: bindings,
+    })
+}
+
+fn lower_graph_sql(
+    graph: &RelGraph,
+    param_shapes: &[ParamShape],
+    bindings: &mut Vec<ParamBinding>,
+    next_alias: &mut u32,
+) -> Result<String, DialectError> {
     let mut ref_counts: HashMap<RelId, usize> = HashMap::new();
     let mut visited = HashSet::new();
     count_refs(graph, graph.root, &mut ref_counts, &mut visited);
@@ -40,8 +66,8 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         cte_names,
         emitted_ctes: HashSet::new(),
         needed_cols,
-        bindings: Vec::new(),
-        next_alias: 0,
+        bindings: std::mem::take(bindings),
+        next_alias: *next_alias,
         window_over: None,
         cast_text_rows: HashSet::new(),
     };
@@ -63,22 +89,36 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
 
     let root_sql = emitter.emit_node_ref(graph.root, None)?;
     sql.push_str(&root_sql);
-    if let Some(lock) = graph.row_lock {
-        match lock.mode {
-            rpcql_core::RowLockMode::Update => sql.push_str(" FOR UPDATE"),
-            rpcql_core::RowLockMode::Share => sql.push_str(" FOR SHARE"),
-        }
-        match lock.wait {
-            rpcql_core::RowLockWait::Wait => {}
-            rpcql_core::RowLockWait::NoWait => sql.push_str(" NOWAIT"),
-            rpcql_core::RowLockWait::SkipLocked => sql.push_str(" SKIP LOCKED"),
-        }
-    }
+    *bindings = emitter.bindings;
+    *next_alias = emitter.next_alias;
+    Ok(sql)
+}
 
-    Ok(SqlQuery {
-        sql,
-        param_bindings: emitter.bindings,
-    })
+fn emit_mod_exists_filters(
+    exists_filters: &[rpcql_core::ModExistsFilter],
+    table: &str,
+    param_shapes: &[ParamShape],
+    emitter: &mut Emitter<'_>,
+    rows: &mut HashMap<RowId, String>,
+    pred_parts: &mut Vec<String>,
+) -> Result<(), DialectError> {
+    for ef in exists_filters {
+        let mut bindings = std::mem::take(&mut emitter.bindings);
+        let sub_sql =
+            lower_graph_sql(&ef.source, param_shapes, &mut bindings, &mut emitter.next_alias)?;
+        emitter.bindings = bindings;
+        let r_alias = row_alias(ef.right_row);
+        rows.insert(ef.left_row, table.to_string());
+        rows.insert(ef.right_row, r_alias.clone());
+        emitter.cast_text_rows.insert(ef.left_row);
+        let pred_sql = emitter.emit_scalar(&ef.pred, rows)?;
+        let kw = if ef.positive { "EXISTS" } else { "NOT EXISTS" };
+        pred_parts.push(format!(
+            "{kw} (SELECT 1 FROM ({sub_sql}) AS {} WHERE {pred_sql})",
+            quote_ident(&r_alias)
+        ));
+    }
+    Ok(())
 }
 
 /// Lowers a `ModPlan` into parameterized PostgreSQL SQL without catalog custom-type metadata.
@@ -257,6 +297,7 @@ pub fn lower_mod_with_catalog(
         }
         ModPlanKind::Update {
             predicates,
+            exists_filters,
             assignments,
             row,
         } => {
@@ -277,11 +318,19 @@ pub fn lower_mod_with_catalog(
                 set_parts.push(format!("{} = {}", quote_ident(col), wrap_assign(col, rhs)));
             }
 
-            let mut pred_parts = Vec::with_capacity(predicates.len());
+            let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
             for (_, pred) in predicates {
                 let p = emitter.emit_scalar(pred, &rows)?;
                 pred_parts.push(format!("({p})"));
             }
+            emit_mod_exists_filters(
+                exists_filters,
+                &plan.table,
+                param_shapes,
+                &mut emitter,
+                &mut rows,
+                &mut pred_parts,
+            )?;
             format!(
                 "UPDATE {table_sql} SET {} WHERE {}",
                 set_parts.join(", "),
@@ -292,17 +341,28 @@ pub fn lower_mod_with_catalog(
                 }
             )
         }
-        ModPlanKind::Delete { predicates } => {
+        ModPlanKind::Delete {
+            predicates,
+            exists_filters,
+        } => {
             let mut rows = HashMap::new();
             for (pred_row, _) in predicates {
                 rows.insert(*pred_row, plan.table.clone());
                 emitter.cast_text_rows.insert(*pred_row);
             }
-            let mut pred_parts = Vec::with_capacity(predicates.len());
+            let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
             for (_, pred) in predicates {
                 let p = emitter.emit_scalar(pred, &rows)?;
                 pred_parts.push(format!("({p})"));
             }
+            emit_mod_exists_filters(
+                exists_filters,
+                &plan.table,
+                param_shapes,
+                &mut emitter,
+                &mut rows,
+                &mut pred_parts,
+            )?;
             format!(
                 "DELETE FROM {table_sql} WHERE {}",
                 if pred_parts.is_empty() {
@@ -471,6 +531,38 @@ impl<'a> Emitter<'a> {
                 rows.insert(*left_row, l_alias.clone());
                 rows.insert(*right_row, r_alias.clone());
 
+                if matches!(kind, JoinKind::Filter | JoinKind::Exclude) {
+                    let select = if cols.is_empty() {
+                        "1 AS \"__empty\"".to_string()
+                    } else {
+                        cols.iter()
+                            .map(|c| {
+                                format!(
+                                    "{}.{} AS {}",
+                                    quote_ident(&l_alias),
+                                    quote_ident(c),
+                                    quote_ident(c)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let kw = if matches!(kind, JoinKind::Filter) {
+                        "EXISTS"
+                    } else {
+                        "NOT EXISTS"
+                    };
+                    let pred_expr = pred.as_ref().ok_or_else(|| {
+                        DialectError("filter_join/exclude_join missing predicate".to_string())
+                    })?;
+                    let on_sql = self.emit_scalar(pred_expr, &rows)?;
+                    return Ok(format!(
+                        "SELECT {select} FROM ({l_sub}) AS {} WHERE {kw} (SELECT 1 FROM ({r_sub}) AS {} WHERE {on_sql})",
+                        quote_ident(&l_alias),
+                        quote_ident(&r_alias)
+                    ));
+                }
+
                 let select = if let Some(p) = proj {
                     let fields = expand_record(p)?;
                     self.emit_select_map(&fields, &col_set, &rows)?
@@ -520,6 +612,7 @@ impl<'a> Emitter<'a> {
                     JoinKind::Right => "RIGHT JOIN",
                     JoinKind::Outer => "FULL OUTER JOIN",
                     JoinKind::Cross => "CROSS JOIN",
+                    JoinKind::Filter | JoinKind::Exclude => unreachable!(),
                 };
 
                 let mut out = format!(

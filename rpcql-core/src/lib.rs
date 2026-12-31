@@ -33,7 +33,7 @@ pub use ir::{
     CompiledTest, CompiledTestCase, CompiledTestDb, CompiledTestPlan, CompiledTestSuite,
     EnumVariantInitIr,
     EnumVariantPatternIr, ExprIr, ExprIrKind, InsertSourceIr, LValueIr, LocalDef, MatchArmIr,
-    ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamValue, PathStep, PatternIr,
+    ModExistsFilter, ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamValue, PathStep, PatternIr,
     QueryCallbackIr, QueryParamIr, RelGraph, RelNode, RelNodeKind, RelOpIr, ReturningClause,
     RowLock, RowLockMode, RowLockWait, ScalarIr, ScalarIrKind, ScriptFn, ScriptMod,
     ScriptQuery, SortKeyIr, StmtIr, WindowFnKind, WindowFrame, WindowFrameBound, WindowFrameMode,

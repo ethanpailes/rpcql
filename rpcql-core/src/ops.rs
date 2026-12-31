@@ -93,6 +93,10 @@ pub enum JoinKind {
     Right,
     Outer,
     Cross,
+    /// Semi-join (`EXISTS`): keeps left rows matching at least one right row; emits left columns only.
+    Filter,
+    /// Anti-join (`NOT EXISTS`): keeps left rows matching no right row; emits left columns only.
+    Exclude,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
