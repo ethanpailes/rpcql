@@ -1,0 +1,228 @@
+use rpcql_core::{Dialect, Type};
+use rpcql_mysql::{
+    MysqlColumnInfo, MysqlDialect, MysqlParamJson, MysqlPlanner, MysqlScalar,
+    verify_module_mysql_schema,
+};
+use serde_json::json;
+
+#[test]
+fn ddl_parses_mysql_types_auto_increment_enum_generated_and_alter() {
+    let ddl = r#"
+CREATE TABLE users (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    email VARCHAR(255) NOT NULL,
+    active TINYINT(1) NOT NULL DEFAULT 1,
+    age TINYINT UNSIGNED,
+    role ENUM('admin', 'member') NOT NULL DEFAULT 'member',
+    balance DECIMAL(10, 2) NOT NULL,
+    avatar MEDIUMBLOB,
+    meta JSON,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    full_label VARCHAR(300) GENERATED ALWAYS AS (CONCAT(email, ':', role)) STORED
+);
+ALTER TABLE users ADD COLUMN nickname VARCHAR(64);
+ALTER TABLE users CHANGE COLUMN nickname handle VARCHAR(64) NOT NULL;
+ALTER TABLE users DROP COLUMN age;
+"#;
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let users = catalog.get("users").unwrap();
+    assert_eq!(users.columns.get("id"), Some(&Type::int()));
+    assert!(users.defaults.contains("id"));
+    assert_eq!(users.columns.get("active"), Some(&Type::bool()));
+    assert_eq!(users.columns.get("role"), Some(&Type::scalar("text")));
+    assert_eq!(users.columns.get("balance"), Some(&Type::scalar("numeric")));
+    assert_eq!(
+        users.columns.get("avatar"),
+        Some(&Type::maybe(Type::scalar("blob")))
+    );
+    assert_eq!(
+        users.columns.get("meta"),
+        Some(&Type::maybe(Type::scalar("json")))
+    );
+    assert_eq!(users.columns.get("handle"), Some(&Type::scalar("text")));
+    assert!(!users.columns.contains_key("age"));
+    assert!(users.generated.contains("full_label"));
+}
+
+#[test]
+fn plans_queries_with_in_lists_nulls_order_offset_and_escaping() {
+    let ddl = r#"
+CREATE TABLE items (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    note TEXT
+);
+"#;
+    let src = r#"
+import schema::items;
+
+enum Mode { All, ByNames(List<text>) }
+
+query list_items(mode: Mode, skip: int) {
+    let base = match mode {
+        Mode::All => items,
+        Mode::ByNames(names) => items.filter(\i -> i.name in names),
+    };
+    base
+        .filter(\i -> i.name != "a'b\\c")
+        .sort(:note asc unknowns_last, :id desc)
+        .offset(skip)
+        .map(\i -> { id: i.id, name: i.name, note: i.note })
+}
+"#;
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let planner = MysqlPlanner::new();
+
+    let planned = planner
+        .plan_query_json(&compiled.module, "list_items", &json!([{"ByNames": ["x", "y"]}, 5]))
+        .unwrap();
+    assert!(planned.sql.contains("IN (?, ?)"), "{}", planned.sql);
+    assert!(planned.sql.contains("IS NULL) ASC"), "{}", planned.sql);
+    assert!(planned.sql.contains("LIMIT 18446744073709551615 OFFSET 5"), "{}", planned.sql);
+    assert!(planned.sql.contains("'a''b\\\\c'"), "{}", planned.sql);
+    assert_eq!(
+        planned.params,
+        vec![
+            Some(MysqlScalar::Text("x".to_string())),
+            Some(MysqlScalar::Text("y".to_string())),
+        ]
+    );
+
+    let wire = planned.to_json_wire().unwrap();
+    assert_eq!(
+        wire.params,
+        vec![
+            MysqlParamJson::Text { value: "x".to_string() },
+            MysqlParamJson::Text { value: "y".to_string() },
+        ]
+    );
+
+    let empty = planner
+        .plan_query_json(&compiled.module, "list_items", &json!([{"ByNames": []}, 0]))
+        .unwrap();
+    assert!(empty.sql.contains("FALSE"), "{}", empty.sql);
+    assert!(empty.params.is_empty());
+}
+
+#[test]
+fn plans_modifications_and_rejects_returning_and_full_outer_join() {
+    let ddl = "CREATE TABLE items (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL DEFAULT 'x', data BLOB);";
+    let src = r#"
+import schema::items;
+
+type ItemRow = { id: int, name: text, data: Maybe<blob> };
+
+modify insert_default() {
+    items.insert({})
+}
+
+modify insert_item(name: text, data: Maybe<blob>) {
+    items.insert({ name: name, data: data })
+}
+
+modify insert_returning(name: text) {
+    items.insert({ name: name }).returning(\r -> { id: r.id })
+}
+
+modify patch_item(id: int, new_name: Maybe<text>) {
+    var updater: \ItemRow -> ItemRow = \r -> r;
+    if let n = new_name {
+        updater = \r -> r { name: n };
+    }
+    items.filter(\r -> r.id == id).update(updater)
+}
+
+query full_join() {
+    items.outer_join(items, \(a, b) -> a.id == b.id, \(a, b) -> { id: a.id })
+}
+"#;
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let planner = MysqlPlanner::new();
+
+    let def = planner
+        .plan_mod_json(&compiled.module, "insert_default", &json!([]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(def.sql, "INSERT INTO `items` () VALUES ()");
+
+    let ins = planner
+        .plan_mod_json(&compiled.module, "insert_item", &json!(["hi", "\\xdead"]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ins.sql,
+        "INSERT INTO `items` (`name`, `data`) VALUES (?, ?)"
+    );
+    assert_eq!(ins.params[1], Some(MysqlScalar::Blob(vec![0xde, 0xad])));
+    assert_eq!(
+        ins.to_json_wire().unwrap().params[1],
+        MysqlParamJson::Blob {
+            value: "3q0=".to_string()
+        }
+    );
+
+    let noop = planner
+        .plan_mod_json(&compiled.module, "patch_item", &json!([1, null]))
+        .unwrap();
+    assert!(noop.is_none());
+
+    let upd = planner
+        .plan_mod_json(&compiled.module, "patch_item", &json!([1, "next"]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(upd.sql, "UPDATE `items` SET `name` = ? WHERE ((`items`.`id` = ?))");
+
+    let ret_err = planner
+        .plan_mod_json(&compiled.module, "insert_returning", &json!(["x"]))
+        .unwrap_err();
+    assert!(ret_err.to_string().contains("RETURNING"));
+
+    let join_err = planner
+        .plan_query_json(&compiled.module, "full_join", &json!([]))
+        .unwrap_err();
+    assert!(join_err.to_string().contains("FULL OUTER JOIN"));
+}
+
+#[test]
+fn verifies_schema_compatibly_with_extra_columns() {
+    let ddl = "CREATE TABLE users (id BIGINT PRIMARY KEY, active TINYINT(1) NOT NULL);";
+    let src = "import schema::users;\nquery all() { users.map(\\u -> { id: u.id, active: u.active }) }\n";
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+
+    let live = vec![
+        MysqlColumnInfo {
+            table: "users".to_string(),
+            column: "id".to_string(),
+            data_type: "bigint".to_string(),
+            column_type: "bigint(20)".to_string(),
+            not_null: true,
+        },
+        MysqlColumnInfo {
+            table: "users".to_string(),
+            column: "active".to_string(),
+            data_type: "tinyint".to_string(),
+            column_type: "tinyint(1)".to_string(),
+            not_null: true,
+        },
+        MysqlColumnInfo {
+            table: "users".to_string(),
+            column: "added_later".to_string(),
+            data_type: "varchar".to_string(),
+            column_type: "varchar(50)".to_string(),
+            not_null: false,
+        },
+    ];
+    verify_module_mysql_schema(&compiled.module, &live).unwrap();
+
+    let bad = vec![MysqlColumnInfo {
+        table: "users".to_string(),
+        column: "id".to_string(),
+        data_type: "varchar".to_string(),
+        column_type: "varchar(36)".to_string(),
+        not_null: true,
+    }];
+    assert!(verify_module_mysql_schema(&compiled.module, &bad).is_err());
+}

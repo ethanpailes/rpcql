@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rpcql_core::{Catalog, Dialect, FORMAT_VERSION};
+use rpcql_mysql::MysqlDialect;
 use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
 use std::fs;
@@ -23,6 +24,7 @@ enum Command {
 enum DialectArg {
     Sqlite,
     Postgres,
+    Mysql,
 }
 
 #[derive(Args)]
@@ -123,6 +125,10 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
         DialectArg::Postgres => {
             let catalog = load_catalog(&args, &PgDialect)?;
             rpcql_compiler::compile(&source, &catalog, &PgDialect)
+        }
+        DialectArg::Mysql => {
+            let catalog = load_catalog(&args, &MysqlDialect)?;
+            rpcql_compiler::compile(&source, &catalog, &MysqlDialect)
         }
     }
     .map_err(|errs| {

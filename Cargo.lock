@@ -503,6 +503,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpcql-mysql"
+version = "0.0.1"
+dependencies = [
+ "rpcql-compiler",
+ "rpcql-core",
+ "rpcql-interp",
+ "serde",
+ "serde_json",
+ "sqlparser",
+]
+
+[[package]]
 name = "rpcql-pg"
 version = "0.0.1"
 dependencies = [
@@ -532,6 +544,7 @@ dependencies = [
  "clap",
  "rpcql-compiler",
  "rpcql-core",
+ "rpcql-mysql",
  "rpcql-pg",
  "rpcql-sqlite",
  "serde_json",

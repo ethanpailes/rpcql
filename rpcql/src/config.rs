@@ -11,6 +11,7 @@ pub const CONFIG_FILE_NAME: &str = "rpcql.toml";
 pub enum Dialect {
     Postgres,
     Sqlite,
+    Mysql,
 }
 
 impl Dialect {
@@ -18,6 +19,7 @@ impl Dialect {
         match self {
             Self::Postgres => "postgres",
             Self::Sqlite => "sqlite",
+            Self::Mysql => "mysql",
         }
     }
 }
@@ -326,6 +328,7 @@ pub fn render_init_template(
             (Lang::Kotlin, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
             (Lang::TypeScript, Dialect::Postgres) => "# driver = \"pg\"".to_string(),
             (Lang::TypeScript, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
+            (_, Dialect::Mysql) => "# driver = \"rpcql-mysql\" # plan-only client runtime".to_string(),
         },
     };
     let postgres_section = match dialect {
@@ -335,7 +338,7 @@ sql_out = \"rpcql/sql\"
 versioned = true
 
 ",
-        Dialect::Sqlite => "",
+        Dialect::Sqlite | Dialect::Mysql => "",
     };
 
     let example_type = match (lang, dialect) {
@@ -351,6 +354,12 @@ versioned = true
         (Lang::Kotlin, Dialect::Sqlite) => "text = \"String\"",
         (Lang::TypeScript, Dialect::Postgres) => "int = \"bigint\"",
         (Lang::TypeScript, Dialect::Sqlite) => "int = \"bigint\"",
+        (Lang::Rust, Dialect::Mysql) => "blob = \"Vec<u8>\"",
+        (Lang::Go, Dialect::Mysql) => "text = \"string\"",
+        (Lang::Python, Dialect::Mysql) => "text = \"str\"",
+        (Lang::Java, Dialect::Mysql) => "text = \"String\"",
+        (Lang::Kotlin, Dialect::Mysql) => "text = \"String\"",
+        (Lang::TypeScript, Dialect::Mysql) => "int = \"bigint\"",
     };
 
     format!(

@@ -1,0 +1,17 @@
+[package]
+name = "rpcql-mysql"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+rpcql-core = { path = "../rpcql-core" }
+rpcql-interp = { path = "../rpcql-interp" }
+serde.workspace = true
+serde_json.workspace = true
+sqlparser = "0.53"
+
+[dev-dependencies]
+rpcql-compiler = { path = "../rpcql-compiler" }

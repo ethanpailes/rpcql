@@ -34,6 +34,7 @@ enum LangArg {
 enum DialectArg {
     Sqlite,
     Postgres,
+    Mysql,
 }
 
 impl DialectArg {
@@ -41,6 +42,7 @@ impl DialectArg {
         match self {
             Self::Sqlite => "sqlite",
             Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
         }
     }
 }
@@ -275,7 +277,7 @@ fn invoke_rpcqlc(
         .arg("--interface-out")
         .arg(&iface_path);
 
-    if matches!(dialect, DialectArg::Sqlite) {
+    if matches!(dialect, DialectArg::Sqlite | DialectArg::Mysql) {
         cmd.arg("--module-out").arg(&mod_path);
     }
     for ddl in &cli.ddl {
@@ -317,7 +319,7 @@ fn invoke_rpcqlc(
 
     let iface_raw = fs::read_to_string(&iface_path)
         .map_err(|e| format!("failed to read `rpcqlc` output `{}`: {e}", iface_path.display()))?;
-    let mod_raw = if matches!(dialect, DialectArg::Sqlite) {
+    let mod_raw = if matches!(dialect, DialectArg::Sqlite | DialectArg::Mysql) {
         Some(fs::read_to_string(&mod_path).map_err(|e| {
             format!("failed to read `rpcqlc` module `{}`: {e}", mod_path.display())
         })?)

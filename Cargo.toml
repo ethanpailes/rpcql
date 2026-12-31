@@ -7,6 +7,7 @@ members = [
     "rpcql-interp",
     "rpcql-sqlite",
     "rpcql-pg",
+    "rpcql-mysql",
     "rpcqlc",
     "rpcql-gen",
 ]
@@ -17,6 +18,7 @@ default-members = [
     "rpcql-interp",
     "rpcql-sqlite",
     "rpcql-pg",
+    "rpcql-mysql",
     "rpcqlc",
     "rpcql-gen",
 ]
