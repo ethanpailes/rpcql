@@ -11,6 +11,15 @@ pub struct Config {
     pub python: PythonConfig,
     pub java: JavaConfig,
     pub kotlin: KotlinConfig,
+    pub typescript: TypeScriptConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TypeScriptConfig {
+    pub client_name: Option<String>,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -284,6 +293,45 @@ impl Config {
             "real" => Ok("Double"),
             "text" => Ok("String"),
             "blob" => Ok("ByteArray"),
+            other => Err(format!("unsupported SQLite scalar type `{other}`")),
+        }
+    }
+
+    /// Resolves a PostgreSQL `rpcql` scalar type to its configured TypeScript type name.
+    pub fn ts_pg_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.typescript.postgres.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "boolean",
+            "int" => "number",
+            "float8" => "number",
+            "text" => "string",
+            "bytea" => "Uint8Array",
+            "uuid" => "string",
+            "numeric" => "string",
+            "timestamp" => "string",
+            "timestamptz" => "string",
+            "date" => "string",
+            "time" => "string",
+            "interval" => "string",
+            "json" | "jsonb" => "unknown",
+            "inet" => "string",
+            _ => "string",
+        }
+    }
+
+    /// Resolves a SQLite `rpcql` scalar type to its configured TypeScript type name.
+    pub fn ts_sqlite_scalar<'a>(&'a self, name: &'a str) -> Result<&'a str, String> {
+        if let Some(custom) = self.typescript.sqlite.types.get(name) {
+            return Ok(custom.as_str());
+        }
+        match name {
+            "bool" => Ok("boolean"),
+            "int" => Ok("number"),
+            "real" => Ok("number"),
+            "text" => Ok("string"),
+            "blob" => Ok("Uint8Array"),
             other => Err(format!("unsupported SQLite scalar type `{other}`")),
         }
     }

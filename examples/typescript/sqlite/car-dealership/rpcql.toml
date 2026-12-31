@@ -1,0 +1,8 @@
+dialect = "sqlite"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "typescript"
+# driver = "rpcql-sqlite" # default for typescript + sqlite
+# out = "src/rpcql"       # default for typescript

@@ -1,0 +1,209 @@
+use super::{
+    emit_jsdoc, format_params_sig, row_interface_name, to_camel_case, ts_param_ident, ts_prop_name,
+    ts_string_literal,
+};
+use crate::backend::GenContext;
+use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+pub(super) fn emit_client(
+    out: &mut String,
+    client_name: &str,
+    ctx: &GenContext<'_>,
+    needs_json_helper: &mut bool,
+) -> Result<(), String> {
+    if ctx.driver != "rpcql-sqlite" {
+        return Err(format!(
+            "unsupported TypeScript SQLite driver `{}` (expected `rpcql-sqlite`)",
+            ctx.driver
+        ));
+    }
+    let module_json = ctx.module_json.ok_or_else(|| {
+        "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+            .to_string()
+    })?;
+
+    let mut needs_base64 = false;
+
+    out.push_str(concat!(
+        "/** Satisfied by `Database` and `Transaction` from `rpcqlsqlite`. */\n",
+        "export interface Executor {\n",
+        "  queryJson(moduleJson: string, query: string, argsJson: string): string;\n",
+        "  modCountJson(moduleJson: string, modify: string, argsJson: string): number;\n",
+        "  modRowsJson(moduleJson: string, modify: string, argsJson: string): string;\n",
+        "}\n\n",
+    ));
+
+    let lit = ts_string_literal(module_json);
+    let _ = writeln!(out, "const _RPCQL_MODULE_JSON: string = {lit};\n");
+
+    let _ = writeln!(out, "export class {client_name} {{");
+    out.push_str(concat!(
+        "  readonly #executor: Executor;\n",
+        "\n",
+        "  constructor(executor: Executor) {\n",
+        "    this.#executor = executor;\n",
+        "  }\n",
+    ));
+
+    for q in &ctx.interface.queries {
+        emit_rows_method(
+            out,
+            "queryJson",
+            &q.name,
+            q.doc.as_deref(),
+            &q.params,
+            &q.returns.fields,
+            ctx,
+            needs_json_helper,
+            &mut needs_base64,
+        )?;
+    }
+
+    for m in &ctx.interface.modifications {
+        match &m.returns {
+            InterfaceModReturn::Count => {
+                out.push('\n');
+                emit_jsdoc(out, m.doc.as_deref(), "  ");
+                let sig = format_params_sig(&m.params, ctx)?;
+                let method = ts_prop_name(&to_camel_case(&m.name));
+                let _ = writeln!(out, "  {method}({sig}): number {{");
+                let args_expr = format_args_expr(&m.params, needs_json_helper);
+                let _ = writeln!(
+                    out,
+                    "    return this.#executor.modCountJson(_RPCQL_MODULE_JSON, {}, {args_expr});",
+                    ts_string_literal(&m.name)
+                );
+                out.push_str("  }\n");
+            }
+            InterfaceModReturn::Rows { fields } => {
+                emit_rows_method(
+                    out,
+                    "modRowsJson",
+                    &m.name,
+                    m.doc.as_deref(),
+                    &m.params,
+                    fields,
+                    ctx,
+                    needs_json_helper,
+                    &mut needs_base64,
+                )?;
+            }
+        }
+    }
+
+    out.push_str("}\n\n");
+
+    if needs_base64 {
+        out.push_str(concat!(
+            "function _rpcqlDecodeBase64(value: string): Uint8Array {\n",
+            "  const bin = atob(value);\n",
+            "  const bytes = new Uint8Array(bin.length);\n",
+            "  for (let i = 0; i < bin.length; i++) {\n",
+            "    bytes[i] = bin.charCodeAt(i);\n",
+            "  }\n",
+            "  return bytes;\n",
+            "}\n\n",
+        ));
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rows_method(
+    out: &mut String,
+    exec_method: &str,
+    name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    fields: &BTreeMap<String, InterfaceType>,
+    ctx: &GenContext<'_>,
+    needs_json_helper: &mut bool,
+    needs_base64: &mut bool,
+) -> Result<(), String> {
+    out.push('\n');
+    emit_jsdoc(out, doc, "  ");
+    let sig = format_params_sig(params, ctx)?;
+    let method = ts_prop_name(&to_camel_case(name));
+    let row_name = row_interface_name(name);
+    let _ = writeln!(out, "  {method}({sig}): {row_name}[] {{");
+    let args_expr = format_args_expr(params, needs_json_helper);
+    let _ = writeln!(
+        out,
+        "    const _rpcqlRaw = this.#executor.{exec_method}(_RPCQL_MODULE_JSON, {}, {args_expr});",
+        ts_string_literal(name)
+    );
+
+    let mut needs_map = false;
+    for cty in fields.values() {
+        if let InterfaceType::Scalar { name: sname } = cty.unwrap_maybe() {
+            let mapped = ctx.config.ts_sqlite_scalar(sname)?;
+            if (sname == "blob" && mapped == "Uint8Array") || mapped == "bigint" {
+                needs_map = true;
+            }
+        }
+    }
+
+    if !needs_map {
+        let _ = writeln!(out, "    return JSON.parse(_rpcqlRaw) as {row_name}[];");
+    } else {
+        out.push_str(
+            "    const _rpcqlRows = JSON.parse(_rpcqlRaw) as Record<string, unknown>[];\n",
+        );
+        let _ = writeln!(out, "    return _rpcqlRows.map((_rpcqlRow): {row_name} => ({{");
+        for (cname, cty) in fields {
+            let prop = ts_prop_name(cname);
+            let expr = decode_row_field(cname, cty, ctx, needs_base64)?;
+            let _ = writeln!(out, "      {prop}: {expr},");
+        }
+        out.push_str("    }));\n");
+    }
+    out.push_str("  }\n");
+    Ok(())
+}
+
+fn format_args_expr(params: &[InterfaceField], needs_json_helper: &mut bool) -> String {
+    if params.is_empty() {
+        return "\"[]\"".to_string();
+    }
+    *needs_json_helper = true;
+    let items: Vec<String> = params
+        .iter()
+        .map(|p| ts_param_ident(&to_camel_case(&p.name)))
+        .collect();
+    format!("_rpcqlStringify([{}])", items.join(", "))
+}
+
+fn decode_row_field(
+    cname: &str,
+    ty: &InterfaceType,
+    ctx: &GenContext<'_>,
+    needs_base64: &mut bool,
+) -> Result<String, String> {
+    let access = format!("_rpcqlRow[{}]", ts_string_literal(cname));
+    let nullable = ty.is_maybe();
+    let scalar_name = match ty.unwrap_maybe() {
+        InterfaceType::Scalar { name } => name.as_str(),
+        _ => return Ok(access),
+    };
+    let mapped = ctx.config.ts_sqlite_scalar(scalar_name)?;
+    let expr = match (scalar_name, mapped, nullable) {
+        ("blob", "Uint8Array", false) => {
+            *needs_base64 = true;
+            format!("_rpcqlDecodeBase64({access} as string)")
+        }
+        ("blob", "Uint8Array", true) => {
+            *needs_base64 = true;
+            format!("{access} === null ? null : _rpcqlDecodeBase64({access} as string)")
+        }
+        (_, "bigint", false) => format!("BigInt({access} as number | string)"),
+        (_, "bigint", true) => {
+            format!("{access} === null ? null : BigInt({access} as number | string)")
+        }
+        (_, other, false) => format!("{access} as {other}"),
+        (_, other, true) => format!("{access} as {other} | null"),
+    };
+    Ok(expr)
+}

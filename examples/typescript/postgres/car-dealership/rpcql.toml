@@ -1,0 +1,12 @@
+dialect = "postgres"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[postgres]
+sql_out = "rpcql/sql"
+versioned = true
+
+[codegen]
+lang = "typescript"
+# driver = "pg"     # default for typescript + postgres
+# out = "src/rpcql" # default for typescript

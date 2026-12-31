@@ -227,6 +227,11 @@ fn run_gen(
                 validate_py_mod_stem(&q.stem, &q.path)?;
             }
         }
+        Lang::TypeScript => {
+            for q in &queries {
+                validate_ts_mod_stem(&q.stem, &q.path)?;
+            }
+        }
         Lang::Java | Lang::Kotlin => {
             let client_override = match lang {
                 Lang::Java => project.config.codegen.java.client_name.as_deref(),
@@ -277,7 +282,7 @@ fn run_gen(
         let mut errors = Vec::new();
         for q in &queries {
             let code_name = match lang {
-                Lang::Rust | Lang::Python => format!("{}.{ext}", q.stem),
+                Lang::Rust | Lang::Python | Lang::TypeScript => format!("{}.{ext}", q.stem),
                 Lang::Go => format!("{}/{}.{ext}", q.stem, q.stem),
                 Lang::Java | Lang::Kotlin => {
                     let client_override = match lang {
@@ -368,6 +373,11 @@ fn run_gen(
             fs::write(stage_code.join("__init__.py"), init_py)
                 .map_err(|e| format!("failed to write staged `__init__.py`: {e}"))?;
             expected_code.insert("__init__.py".to_string());
+        } else if lang == Lang::TypeScript {
+            let index_ts = render_ts_index_ts(&queries);
+            fs::write(stage_code.join("index.ts"), index_ts)
+                .map_err(|e| format!("failed to write staged `index.ts`: {e}"))?;
+            expected_code.insert("index.ts".to_string());
         }
     }
 
@@ -783,6 +793,48 @@ fn java_client_class_name(stem: &str, override_name: Option<&str>) -> String {
         out.push_str("Module");
     }
     out.push_str("Client");
+    out
+}
+
+fn validate_ts_mod_stem(stem: &str, path: &Path) -> Result<(), String> {
+    if stem == "index" {
+        return Err(format!(
+            "query file `{}` collides with generated `index.ts`",
+            path.display()
+        ));
+    }
+    let mut chars = stem.chars();
+    let valid = match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+    let is_kw = matches!(
+        stem,
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
+            | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
+            | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null"
+            | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
+            | "var" | "void" | "while" | "with" | "yield" | "let" | "static" | "implements"
+            | "interface" | "package" | "private" | "protected" | "public" | "await"
+    );
+    if !valid || is_kw {
+        return Err(format!(
+            "query file `{}` is not a valid TypeScript module identifier",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn render_ts_index_ts(queries: &[QueryFile]) -> String {
+    let mut out = String::new();
+    out.push_str(MOD_RS_HEADER);
+    out.push_str("\n\n");
+    for q in queries {
+        out.push_str(&format!("export * as {} from \"./{}.ts\";\n", q.stem, q.stem));
+    }
     out
 }
 

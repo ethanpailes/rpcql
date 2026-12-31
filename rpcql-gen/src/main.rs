@@ -6,6 +6,7 @@ mod java;
 mod kotlin;
 mod python;
 mod rust;
+mod typescript;
 
 use backend::{GenContext, LanguageBackend};
 use clap::{Parser, ValueEnum};
@@ -25,6 +26,8 @@ enum LangArg {
     Python,
     Java,
     Kotlin,
+    #[value(name = "typescript")]
+    TypeScript,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -68,7 +71,7 @@ struct Cli {
     #[arg(long, value_enum)]
     dialect: Option<DialectArg>,
 
-    /// Target database driver (e.g. `rusqlite`/`rpcql-sqlite`; `tokio-postgres`/`postgres`/`sqlx`; `pgx`/`database-sql`; `psycopg`/`psycopg-async`; `jdbc`).
+    /// Target database driver (e.g. `rusqlite`/`rpcql-sqlite`; `tokio-postgres`/`postgres`/`sqlx`; `pgx`/`database-sql`; `psycopg`/`psycopg-async`; `jdbc`; `pg`).
     #[arg(long)]
     driver: Option<String>,
 
@@ -190,6 +193,7 @@ fn run(cli: Cli) -> Result<(), String> {
         LangArg::Python => &python::PythonBackend,
         LangArg::Java => &java::JavaBackend,
         LangArg::Kotlin => &kotlin::KotlinBackend,
+        LangArg::TypeScript => &typescript::TypeScriptBackend,
     };
     let driver = match &cli.driver {
         Some(d) => d.as_str(),
