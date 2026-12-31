@@ -2,17 +2,23 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"errors"
 	"fmt"
+	"html/template"
 	"log"
+	"net/http"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 
-	"example.com/car-dealership-pg/internal/db"
 	"example.com/car-dealership-pg/internal/rpcql/inventory"
 	"example.com/car-dealership-pg/internal/rpcql/sales"
+	"example.com/car-dealership-pg/internal/rpcql/showroom"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 //go:embed schema.sql
@@ -30,17 +36,198 @@ var showroomSQL string
 //go:embed rpcql/sql/sales.sql
 var salesSQL string
 
-func formatDollars(cents int64) string {
-	rem := cents % 100
-	if rem < 0 {
-		rem = -rem
-	}
-	return fmt.Sprintf("$%d.%02d", cents/100, rem)
+var templates = template.Must(template.New("").Funcs(template.FuncMap{
+	"dollars": func(cents int64) string {
+		rem := cents % 100
+		if rem < 0 {
+			rem = -rem
+		}
+		return fmt.Sprintf("$%d.%02d", cents/100, rem)
+	},
+	"optDollars": func(cents *int64) string {
+		if cents == nil {
+			return "$0.00"
+		}
+		rem := *cents % 100
+		if rem < 0 {
+			rem = -rem
+		}
+		return fmt.Sprintf("$%d.%02d", *cents/100, rem)
+	},
+	"optStr": func(value *string, fallback string) string {
+		if value == nil {
+			return fallback
+		}
+		return *value
+	},
+}).Parse(htmlTemplates))
+
+const htmlTemplates = `
+{{define "head"}}<!doctype html>
+<html><head><meta charset="utf-8"><title>{{.}} — Car Dealership</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 960px; margin: 1.5rem auto; padding: 0 1rem; line-height: 1.4; }
+nav { margin-bottom: 1.5rem; border-bottom: 1px solid #ccc; padding-bottom: 0.5rem; }
+nav a { margin-right: 1rem; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; }
+form.inline > * { margin-right: 0.5rem; margin-bottom: 0.5rem; }
+fieldset { margin: 1rem 0; }
+label { display: inline-block; margin-right: 0.75rem; margin-bottom: 0.4rem; }
+</style></head><body>
+<nav><a href="/">Inventory</a><a href="/staff">Staff Dashboard</a></nav>
+{{end}}
+
+{{define "index"}}
+{{template "head" "Inventory"}}
+<h1>Inventory</h1>
+<form class="inline" method="get" action="/">
+  <select name="make">
+    <option value="">All makes</option>
+    {{range .Makes}}<option value="{{.Make}}" {{if eq $.SelectedMake .Make}}selected{{end}}>{{.Make}} ({{.VehicleCount}})</option>{{end}}
+  </select>
+  <select name="body_style">
+    <option value="">All body styles</option>
+    {{range .Styles}}<option value="{{.BodyStyle}}" {{if eq $.SelectedStyle .BodyStyle}}selected{{end}}>{{.BodyStyle}} ({{.VehicleCount}})</option>{{end}}
+  </select>
+  <select name="fuel">
+    <option value="">All fuels</option>
+    {{range .Fuels}}<option value="{{.}}" {{if eq $.SelectedFuel .}}selected{{end}}>{{.}}</option>{{end}}
+  </select>
+  <input type="number" name="max_price" placeholder="Max price ($)" value="{{.MaxPrice}}" min="0">
+  <select name="location_id">
+    <option value="">All locations</option>
+    {{range .Locations}}<option value="{{.Id}}" {{if eq $.SelectedLocation (printf "%d" .Id)}}selected{{end}}>{{.Name}} ({{.AvailableVehicles}})</option>{{end}}
+  </select>
+  <select name="sort">
+    <option value="featured" {{if eq .Sort "featured"}}selected{{end}}>Featured</option>
+    <option value="price_asc" {{if eq .Sort "price_asc"}}selected{{end}}>Price: low to high</option>
+    <option value="price_desc" {{if eq .Sort "price_desc"}}selected{{end}}>Price: high to low</option>
+    <option value="year_desc" {{if eq .Sort "year_desc"}}selected{{end}}>Newest</option>
+    <option value="mileage_asc" {{if eq .Sort "mileage_asc"}}selected{{end}}>Lowest mileage</option>
+  </select>
+  <button type="submit">Filter</button>
+  <a href="/">Reset</a>
+</form>
+
+<table>
+  <tr><th>Vehicle</th><th>Style</th><th>Fuel</th><th>Condition</th><th>Mileage</th><th>Price</th><th>Location</th></tr>
+  {{range .Vehicles}}
+  <tr>
+    <td><a href="/vehicles/{{.Id}}">{{.Year}} {{.Make}} {{.Model}}</a>{{if .Featured}} ★{{end}}</td>
+    <td>{{.BodyStyle}}</td><td>{{.Fuel}}</td><td>{{.Condition}}</td>
+    <td>{{.Mileage}}</td><td>{{dollars .PriceCents}}</td><td>{{.LocationName}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="7">No matching vehicles.</td></tr>
+  {{end}}
+</table>
+
+<h2>Locations</h2>
+<ul>{{range .Locations}}<li>{{.Name}} — {{.City}}, {{.State}} ({{.Phone}}): {{.AvailableVehicles}} available</li>{{end}}</ul>
+</body></html>
+{{end}}
+
+{{define "vehicle"}}
+{{template "head" (printf "%d %s %s" .Year .Make .Model)}}
+<h1>{{.Year}} {{.Make}} {{.Model}}</h1>
+<p><strong>Status:</strong> {{.Status}} | <strong>Price:</strong> {{dollars .PriceCents}} | <strong>Mileage:</strong> {{.Mileage}} mi</p>
+<p><strong>VIN:</strong> {{.Vin}} | <strong>Color:</strong> {{.Color}} | <strong>Condition:</strong> {{.Condition}} | <strong>Fuel:</strong> {{.Fuel}} | <strong>Style:</strong> {{.BodyStyle}}</p>
+<p><strong>Notes:</strong> {{optStr .Notes "None"}}</p>
+<p><strong>Location:</strong> {{.LocationName}}, {{.LocationCity}}, {{.LocationState}} ({{.LocationPhone}})</p>
+
+<fieldset><legend>Update Listing</legend>
+<form method="post" action="/vehicles/{{.Id}}/patch">
+  <label>Price ($): <input type="number" name="price" placeholder="leave blank to keep"></label>
+  <label>Notes: <input type="text" name="notes" placeholder="leave blank to keep"></label>
+  <label><input type="checkbox" name="clear_notes" value="1"> Clear notes</label>
+  <button type="submit">Save</button>
+</form>
+</fieldset>
+
+{{if eq .Status "available"}}
+<fieldset><legend>Book a Test Drive</legend>
+<form method="post" action="/vehicles/{{.Id}}/test-drives">
+  <label>Name: <input type="text" name="name" required></label>
+  <label>Email: <input type="email" name="email" required></label>
+  <label>Phone: <input type="text" name="phone"></label>
+  <label>When (ISO): <input type="text" name="scheduled_for" value="2026-03-01T14:00:00Z" required></label>
+  <button type="submit">Schedule</button>
+</form>
+</fieldset>
+
+<fieldset><legend>Record Sale</legend>
+<form method="post" action="/vehicles/{{.Id}}/sell">
+  <label>Buyer Name: <input type="text" name="name" required></label>
+  <label>Buyer Email: <input type="email" name="email" required></label>
+  <label>Salesperson ID: <input type="number" name="salesperson_id" value="1" required></label>
+  <label>Sale Price ($): <input type="number" name="sale_price" value="{{.PriceDollars}}" required></label>
+  <button type="submit">Complete Sale</button>
+</form>
+</fieldset>
+{{end}}
+</body></html>
+{{end}}
+
+{{define "staff"}}
+{{template "head" "Staff Dashboard"}}
+<h1>Staff Dashboard</h1>
+
+<h2>Scheduled Test Drives</h2>
+<table>
+  <tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th></tr>
+  {{range .Drives}}
+  <tr>
+    <td>{{.ScheduledFor}}</td>
+    <td><a href="/vehicles/{{.VehicleId}}">{{.VehicleYear}} {{.Make}} {{.Model}}</a></td>
+    <td>{{.CustomerName}} ({{.CustomerEmail}})</td>
+    <td>{{.LocationName}}</td>
+    <td>{{optStr .SalespersonName "unassigned"}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="5">No scheduled test drives.</td></tr>
+  {{end}}
+</table>
+
+<h2>Salesperson Leaderboard</h2>
+<p>Sort: <a href="/staff?sort=revenue">Revenue</a> | <a href="/staff?sort=deals">Deals</a> | <a href="/staff?sort=name">Name</a> |
+{{if .ShowAll}}<a href="/staff?sort={{.Sort}}">Active only</a>{{else}}<a href="/staff?sort={{.Sort}}&all=1">Include inactive</a>{{end}}</p>
+<table>
+  <tr><th>Name</th><th>Location</th><th>Deals</th><th>Revenue</th></tr>
+  {{range .Board}}
+  <tr><td>{{.FullName}}</td><td>{{.LocationName}}</td><td>{{.DealsClosed}}</td><td>{{optDollars .TotalRevenueCents}}</td></tr>
+  {{end}}
+</table>
+
+<h2>Recent Sales</h2>
+<table>
+  <tr><th>Sold At</th><th>Vehicle</th><th>Buyer</th><th>Salesperson</th><th>Price</th></tr>
+  {{range .Sales}}
+  <tr><td>{{.SoldAt}}</td><td>{{.Year}} {{.Make}} {{.Model}}</td><td>{{.CustomerName}}</td><td>{{.SalespersonName}}</td><td>{{dollars .SalePriceCents}}</td></tr>
+  {{else}}
+  <tr><td colspan="5">No sales yet.</td></tr>
+  {{end}}
+</table>
+</body></html>
+{{end}}
+`
+
+func newUUID() string {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
 }
 
-func assert(cond bool, msg string) {
-	if !cond {
-		log.Fatalf("assertion failed: %s", msg)
+func ptr[T any](value T) *T {
+	return &value
+}
+
+func render(writer http.ResponseWriter, name string, data any) {
+	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := templates.ExecuteTemplate(writer, name, data); err != nil {
+		log.Printf("template %s: %v", name, err)
 	}
 }
 
@@ -52,157 +239,301 @@ func main() {
 		databaseURL = "postgres://postgres@127.0.0.1:5432/car_dealership"
 	}
 
-	conn, err := pgx.Connect(ctx, databaseURL)
+	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer conn.Close(ctx)
+	defer pool.Close()
 
-	store := db.New(conn)
 	if setup {
 		for _, script := range []string{
 			"CREATE EXTENSION IF NOT EXISTS rpcql_pg_ext;",
 			schemaSQL,
 			seedSQL,
 		} {
-			if err := store.Exec(ctx, script); err != nil {
+			if _, err := pool.Exec(ctx, script); err != nil {
 				log.Fatal(err)
 			}
 		}
-		fmt.Println("Applied schema.sql and seed.sql.")
 	}
 	for _, script := range []string{inventorySQL, showroomSQL, salesSQL} {
-		if err := store.Exec(ctx, script); err != nil {
+		if _, err := pool.Exec(ctx, script); err != nil {
 			log.Fatal(err)
 		}
 	}
-	fmt.Println("Installed versioned rpcql modules.")
-	fmt.Println()
 
-	// Homepage: dealership locations and category counts
-	locations, err := store.ListLocations(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("== Locations ==")
-	for _, loc := range locations {
-		fmt.Printf("  %s (%s, %s) — %d available\n", loc.Name, loc.City, loc.State, loc.AvailableVehicles)
-	}
-	assert(len(locations) == 3, "expected 3 locations")
-	assert(locations[0].Name == "Downtown Showroom" && locations[0].AvailableVehicles == 3, "downtown count")
-	assert(locations[2].Name == "Northside EV Center" && locations[2].AvailableVehicles == 0, "northside count")
+	mux := http.NewServeMux()
 
-	makes, err := store.CountsByMake(ctx, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(len(makes) == 4, "expected 4 makes")
-
-	styles, err := store.CountsByBodyStyle(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(len(styles) == 3, "expected 3 body styles")
-
-	// Public inventory search
-	allAvailable, err := store.SearchInventory(ctx, db.DefaultInventoryFilter())
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("\n== All Available Vehicles (%d) ==\n", len(allAvailable))
-	for _, vehicle := range allAvailable {
-		fmt.Printf("  %d %s %s [%s] — %s (%d mi) @ %s\n",
-			vehicle.Year, vehicle.Make, vehicle.Model, vehicle.Fuel,
-			formatDollars(vehicle.PriceCents), vehicle.Mileage, vehicle.LocationName)
-	}
-	assert(len(allAvailable) == 5 && allAvailable[0].Featured, "all available")
-
-	filter := db.DefaultInventoryFilter()
-	filter.Makes = []string{"Toyota", "Honda"}
-	filter.MaxPriceCents = db.Ptr(int64(3_100_000))
-	filter.Sort = inventory.InventorySortPriceAsc
-	filtered, err := store.SearchInventory(ctx, filter)
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(len(filtered) == 2 && filtered[0].Model == "Civic" && filtered[1].Model == "RAV4", "filtered search")
-
-	// Vehicle detail page
-	rivianID := "00000000-0000-4000-8000-000000000105"
-	detail, err := store.GetVehicle(ctx, rivianID)
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(detail != nil && detail.Status == "available", "rivian available")
-
-	// Write flow: patch vehicle, create customer, schedule test drive, complete sale
-	patch := db.DefaultVehiclePatch()
-	patch.PriceCents = inventory.PatchSet[int64]{Value: 7_900_000}
-	patch.Notes = inventory.PatchSet[*string]{Value: db.Ptr("Price reduced; quad-motor AWD.")}
-	patched, err := store.UpdateVehicle(ctx, rivianID, patch)
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(patched != nil && patched.PriceCents == 7_900_000 && patched.Notes != nil, "patched vehicle")
-
-	clearPatch := db.DefaultVehiclePatch()
-	clearPatch.Notes = inventory.PatchSet[*string]{Value: nil}
-	cleared, err := store.UpdateVehicle(ctx, rivianID, clearPatch)
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(cleared != nil && cleared.Notes == nil && cleared.PriceCents == 7_900_000, "cleared notes")
-
-	customerID := "00000000-0000-4000-8000-000000000299"
-	createdID, err := store.CreateCustomer(ctx, customerID, "Morgan Lee", "morgan@example.com", db.Ptr("503-555-0177"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(createdID == customerID, "created customer id")
-
-	err = store.ScheduleTestDrive(ctx, "00000000-0000-4000-8000-000000000399", rivianID, customerID, db.Ptr(int64(2)), "2026-02-03T18:00:00Z")
-	if err != nil {
-		log.Fatal(err)
-	}
-	drives, err := store.ListTestDrives(ctx, db.Ptr(int64(1)), db.Ptr("scheduled"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(len(drives) == 2 && drives[0].SalespersonName == nil && *drives[1].SalespersonName == "Devon Brooks", "scheduled drives")
-
-	saleID := "00000000-0000-4000-8000-000000000499"
-	if err := store.CompleteSale(ctx, saleID, rivianID, customerID, 2, 7_850_000); err != nil {
-		log.Fatal(err)
-	}
-	dupErr := store.CompleteSale(ctx, "00000000-0000-4000-8000-000000000498", rivianID, customerID, 2, 7_850_000)
-	assert(errors.Is(dupErr, db.ErrVehicleNotAvailable), "duplicate sale should fail")
-
-	remainingDrives, err := store.ListTestDrives(ctx, db.Ptr(int64(1)), db.Ptr("scheduled"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(len(remainingDrives) == 0, "scheduled drives should be cancelled")
-
-	// Staff dashboard: leaderboard and recent sales
-	board, err := store.SalespersonLeaderboard(ctx, nil, true, sales.LeaderboardSortRevenueDesc)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("\n== Active Salesperson Leaderboard ==")
-	for _, row := range board {
-		rev := "$0.00"
-		if row.TotalRevenueCents != nil {
-			rev = formatDollars(*row.TotalRevenueCents)
+	mux.HandleFunc("GET /{$}", func(writer http.ResponseWriter, req *http.Request) {
+		reqCtx := req.Context()
+		query := req.URL.Query()
+		filter := inventory.InventoryFilter{Sort: inventory.InventorySortFeaturedFirst}
+		if makeName := query.Get("make"); makeName != "" {
+			filter.Makes = []string{makeName}
 		}
-		fmt.Printf("  %s (%s) — %d deal(s), %s\n", row.FullName, row.LocationName, row.DealsClosed, rev)
-	}
-	assert(len(board) == 3 && board[0].FullName == "Devon Brooks" && *board[0].TotalRevenueCents == 7_850_000, "leaderboard")
+		if style := query.Get("body_style"); style != "" {
+			filter.BodyStyles = []string{style}
+		}
+		if fuel := query.Get("fuel"); fuel != "" {
+			filter.FuelTypes = []string{fuel}
+		}
+		if maxPriceStr := query.Get("max_price"); maxPriceStr != "" {
+			if dollars, parseErr := strconv.ParseInt(maxPriceStr, 10, 64); parseErr == nil {
+				filter.MaxPriceCents = ptr(dollars * 100)
+			}
+		}
+		if locStr := query.Get("location_id"); locStr != "" {
+			if locID, parseErr := strconv.ParseInt(locStr, 10, 64); parseErr == nil {
+				filter.LocationId = ptr(locID)
+			}
+		}
+		sortKey := query.Get("sort")
+		switch sortKey {
+		case "price_asc":
+			filter.Sort = inventory.InventorySortPriceAsc
+		case "price_desc":
+			filter.Sort = inventory.InventorySortPriceDesc
+		case "year_desc":
+			filter.Sort = inventory.InventorySortYearDesc
+		case "mileage_asc":
+			filter.Sort = inventory.InventorySortMileageAsc
+		default:
+			sortKey = "featured"
+		}
 
-	recent, err := store.RecentSales(ctx, 5)
-	if err != nil {
-		log.Fatal(err)
-	}
-	assert(len(recent) == 2 && recent[0].SaleId == saleID, "recent sales")
+		invClient := inventory.NewClient(pool)
+		vehicles, err := invClient.SearchInventory(reqCtx, filter)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		makes, err := invClient.CountsByMake(reqCtx, nil)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		styles, err := invClient.CountsByBodyStyle(reqCtx)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		locations, err := showroom.NewClient(pool).ListLocations(reqCtx)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
 
-	fmt.Println("\nAll checks passed.")
+		render(writer, "index", map[string]any{
+			"Vehicles":         vehicles,
+			"Makes":            makes,
+			"Styles":           styles,
+			"Locations":        locations,
+			"Fuels":            []string{"gasoline", "hybrid", "electric", "diesel"},
+			"SelectedMake":     query.Get("make"),
+			"SelectedStyle":    query.Get("body_style"),
+			"SelectedFuel":     query.Get("fuel"),
+			"MaxPrice":         query.Get("max_price"),
+			"SelectedLocation": query.Get("location_id"),
+			"Sort":             sortKey,
+		})
+	})
+
+	mux.HandleFunc("GET /vehicles/{id}", func(writer http.ResponseWriter, req *http.Request) {
+		rows, err := inventory.NewClient(pool).GetVehicle(req.Context(), req.PathValue("id"))
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if len(rows) == 0 {
+			http.NotFound(writer, req)
+			return
+		}
+		render(writer, "vehicle", struct {
+			inventory.GetVehicleRow
+			PriceDollars int64
+		}{
+			GetVehicleRow: rows[0],
+			PriceDollars:  rows[0].PriceCents / 100,
+		})
+	})
+
+	mux.HandleFunc("POST /vehicles/{id}/patch", func(writer http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		vehicleID := req.PathValue("id")
+		patch := inventory.VehiclePatch{
+			PriceCents: inventory.PatchKeep[int64]{},
+			Mileage:    inventory.PatchKeep[int64]{},
+			Featured:   inventory.PatchKeep[bool]{},
+			Notes:      inventory.PatchKeep[*string]{},
+		}
+		if priceStr := strings.TrimSpace(req.FormValue("price")); priceStr != "" {
+			dollars, err := strconv.ParseInt(priceStr, 10, 64)
+			if err != nil {
+				http.Error(writer, "invalid price", http.StatusBadRequest)
+				return
+			}
+			patch.PriceCents = inventory.PatchSet[int64]{Value: dollars * 100}
+		}
+		if req.FormValue("clear_notes") == "1" {
+			patch.Notes = inventory.PatchSet[*string]{Value: nil}
+		} else if notes := strings.TrimSpace(req.FormValue("notes")); notes != "" {
+			patch.Notes = inventory.PatchSet[*string]{Value: ptr(notes)}
+		}
+		if _, err := inventory.NewClient(pool).UpdateVehicle(req.Context(), vehicleID, patch); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(writer, req, "/vehicles/"+vehicleID, http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("POST /vehicles/{id}/test-drives", func(writer http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		reqCtx := req.Context()
+		vehicleID := req.PathValue("id")
+		var phone *string
+		if rawPhone := strings.TrimSpace(req.FormValue("phone")); rawPhone != "" {
+			phone = ptr(rawPhone)
+		}
+
+		tx, err := pool.Begin(reqCtx)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer tx.Rollback(reqCtx)
+
+		var one int
+		err = tx.QueryRow(reqCtx, "SELECT 1 FROM vehicles WHERE id = $1::uuid AND status = 'available' FOR UPDATE", vehicleID).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(writer, "vehicle is not available", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		customerID := newUUID()
+		showroomClient := showroom.NewClient(tx)
+		if _, err := showroomClient.CreateCustomer(reqCtx, customerID, req.FormValue("name"), req.FormValue("email"), phone); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if _, err := showroomClient.InsertTestDrive(reqCtx, newUUID(), vehicleID, customerID, nil, req.FormValue("scheduled_for")); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := tx.Commit(reqCtx); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(writer, req, "/staff", http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("POST /vehicles/{id}/sell", func(writer http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		reqCtx := req.Context()
+		vehicleID := req.PathValue("id")
+		salespersonID, err := strconv.ParseInt(req.FormValue("salesperson_id"), 10, 64)
+		if err != nil {
+			http.Error(writer, "invalid salesperson_id", http.StatusBadRequest)
+			return
+		}
+		saleDollars, err := strconv.ParseInt(req.FormValue("sale_price"), 10, 64)
+		if err != nil {
+			http.Error(writer, "invalid sale_price", http.StatusBadRequest)
+			return
+		}
+
+		tx, err := pool.Begin(reqCtx)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer tx.Rollback(reqCtx)
+
+		updated, err := inventory.NewClient(tx).MarkVehicleSold(reqCtx, vehicleID)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if updated == 0 {
+			http.Error(writer, "vehicle is not available", http.StatusConflict)
+			return
+		}
+		customerID := newUUID()
+		showroomClient := showroom.NewClient(tx)
+		if _, err := showroomClient.CreateCustomer(reqCtx, customerID, req.FormValue("name"), req.FormValue("email"), nil); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if _, err := sales.NewClient(tx).RecordSale(reqCtx, newUUID(), vehicleID, customerID, salespersonID, saleDollars*100); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if _, err := showroomClient.CancelScheduledTestDrives(reqCtx, vehicleID); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := tx.Commit(reqCtx); err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(writer, req, "/staff", http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("GET /staff", func(writer http.ResponseWriter, req *http.Request) {
+		reqCtx := req.Context()
+		query := req.URL.Query()
+		showAll := query.Get("all") == "1"
+		sortKey := query.Get("sort")
+		sortOrder := sales.LeaderboardSortRevenueDesc
+		switch sortKey {
+		case "deals":
+			sortOrder = sales.LeaderboardSortDealsDesc
+		case "name":
+			sortOrder = sales.LeaderboardSortNameAsc
+		default:
+			sortKey = "revenue"
+		}
+
+		drives, err := showroom.NewClient(pool).ListTestDrives(reqCtx, nil, ptr("scheduled"))
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		salesClient := sales.NewClient(pool)
+		board, err := salesClient.SalespersonLeaderboard(reqCtx, nil, !showAll, sortOrder)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		recent, err := salesClient.RecentSales(reqCtx, 10)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		render(writer, "staff", map[string]any{
+			"Drives":  drives,
+			"Board":   board,
+			"Sales":   recent,
+			"Sort":    sortKey,
+			"ShowAll": showAll,
+		})
+	})
+
+	addr := os.Getenv("ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+	fmt.Printf("Listening on http://%s\n", addr)
+	log.Fatal(http.ListenAndServe(addr, mux))
 }

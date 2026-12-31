@@ -1,35 +1,35 @@
 # Car Dealership Example (Go + SQLite)
 
-End-to-end Go example backed by embedded SQLite via the generic `rpcql-sqlite` C API (`go/rpcqlsqlite`).
+Minimal Go (`net/http` + `html/template`) web app backed by embedded SQLite via the generic `rpcql-sqlite` C API (`go/rpcqlsqlite`).
 
-## Prerequisites
+HTTP handlers in [main.go](./main.go) call the generated `internal/rpcql/<module>` clients directly (no separate `db` wrapper package).
 
-Build `rpcql-sqlite` (which produces `target/debug/librpcql_sqlite.so` / `.a`) from the repository root:
+## Routes
+- `GET /` — searchable, sortable inventory listing with make/body-style facet counts and locations
+- `GET /vehicles/{id}` — vehicle detail page with forms to update price/notes, book a test drive, or record a sale
+- `POST /vehicles/{id}/patch` — partial update via `UpdateVehicle`
+- `POST /vehicles/{id}/test-drives` — transactional test-drive booking
+- `POST /vehicles/{id}/sell` — transactional sale completion
+- `GET /staff` — staff dashboard (scheduled test drives, salesperson leaderboard, recent sales)
+
+## Prerequisites & Running
+
+Build `rpcql-sqlite` from the repository root:
 
 ```bash
 cargo build -p rpcql-sqlite
 ```
 
-## Regenerating Code
-
-From this directory (with `rpcql`, `rpcqlc`, and `rpcql-gen` built in `target/debug` or on `PATH`):
-
-```bash
-../../../../target/debug/rpcql gen
-```
-
-Each `rpcql/queries/<module>.rpcql` file is generated into its own Go subpackage under `internal/rpcql/<module>/<module>.go`.
-
-## Running
-
-Runs in-memory by default (applying `schema.sql` and `seed.sql` automatically):
+Run the server (in-memory DB with `schema.sql` and `seed.sql` applied automatically):
 
 ```bash
 go run .
 ```
 
-Or persist to a file:
+Optional env vars: `ADDR` (default `127.0.0.1:8080`), `DATABASE_PATH` (pass `--setup` on first run to apply schema and seed).
+
+To regenerate `internal/rpcql/`:
 
 ```bash
-DATABASE_PATH=./dealership.db go run . --setup
+../../../../target/debug/rpcql gen
 ```

@@ -1,27 +1,30 @@
 # Car Dealership Example (Go + PostgreSQL)
 
-End-to-end Go example backed by PostgreSQL (`github.com/jackc/pgx/v5`) and `rpcql-pg-ext`.
+Minimal Go (`net/http` + `html/template`) web app backed by PostgreSQL (`github.com/jackc/pgx/v5/pgxpool`) and `rpcql-pg-ext`.
 
-## Regenerating Code
+HTTP handlers in [main.go](./main.go) call the generated `internal/rpcql/<module>` clients directly (no separate `db` wrapper package). Multi-statement handlers pass a `pgx.Tx` straight into the same generated clients.
 
-From this directory (with `rpcql`, `rpcqlc`, and `rpcql-gen` built in `target/debug` or on `PATH`):
+## Routes
+- `GET /` — searchable, sortable inventory listing with make/body-style facet counts and locations
+- `GET /vehicles/{id}` — vehicle detail page with forms to update price/notes, book a test drive, or record a sale
+- `POST /vehicles/{id}/patch` — partial update via `UpdateVehicle`
+- `POST /vehicles/{id}/test-drives` — transactional test-drive booking (with `SELECT ... FOR UPDATE` row lock)
+- `POST /vehicles/{id}/sell` — transactional sale completion
+- `GET /staff` — staff dashboard (scheduled test drives, salesperson leaderboard, recent sales)
 
-```bash
-../../../../target/debug/rpcql gen
-```
-
-Each `rpcql/queries/<module>.rpcql` file is generated into:
-- `internal/rpcql/<module>/<module>.go` (its own Go subpackage)
-- `rpcql/sql/<module>.sql` (versioned `rpcql_<hash12>` PostgreSQL wrapper functions)
-
-Set `driver = "database-sql"` under `[codegen]` in `rpcql.toml` to emit stdlib `database/sql` shims instead of `pgx/v5`.
-
-## Running Against PostgreSQL
+## Running
 
 Requires PostgreSQL with `rpcql-pg-ext` installed (see the repository's `TESTING.md`):
 
 ```bash
-go mod tidy
 createdb car_dealership
 DATABASE_URL="postgres://postgres@127.0.0.1:5432/car_dealership" go run . --setup
+```
+
+Optional env var: `ADDR` (default `127.0.0.1:8080`).
+
+To regenerate `internal/rpcql/` and `rpcql/sql/`:
+
+```bash
+../../../../target/debug/rpcql gen
 ```
