@@ -181,6 +181,9 @@ fn generate_module(
         format!("class {client_name} private constructor()")
     } else {
         for q in &ctx.interface.queries {
+            if q.return_type.is_some() {
+                continue;
+            }
             let row_name = row_class_name(&q.name);
             let doc = format!("Output row for query `{}`.", q.name);
             emit_row_class(&mut body, &row_name, &doc, &q.returns.fields, ctx, mod_ctx)?;
@@ -197,6 +200,7 @@ fn generate_module(
         let ctor_sig = match ctx.interface.dialect.as_str() {
             "postgres" => postgres::emit_client(
                 &mut body,
+                &mut companion,
                 ctx,
                 mod_ctx,
                 &mut imports,
@@ -495,6 +499,9 @@ fn emit_json_writer(
     ));
 
     for st in &ctx.all_interface.structs {
+        if st.output_only {
+            continue;
+        }
         let name = resolve_kt_type_name(&st.module, &st.name, mod_ctx);
         let star = fmt_stars(st.type_params.len());
         let _ = writeln!(out, "            if (value is {name}{star}) {{");
@@ -514,6 +521,9 @@ fn emit_json_writer(
     }
 
     for en in &ctx.all_interface.enums {
+        if en.output_only {
+            continue;
+        }
         let name = resolve_kt_type_name(&en.module, &en.name, mod_ctx);
         if is_unit_enum(en) {
             let _ = writeln!(
@@ -794,6 +804,694 @@ fn fmt_covariant_type_params(params: &[String]) -> String {
         let parts: Vec<String> = params.iter().map(|p| format!("out {p}")).collect();
         format!("<{}>", parts.join(", "))
     }
+}
+
+fn fmt_fn_type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}> ", params.join(", "))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ValueDialect {
+    Sqlite,
+    Postgres,
+    Mysql,
+}
+
+#[derive(Default)]
+pub(super) struct DecoderNeeds {
+    pub(super) as_list: bool,
+    pub(super) as_map: bool,
+    pub(super) as_string: bool,
+    pub(super) base64: bool,
+    pub(super) pg_bytea: bool,
+    pub(super) mysql_bool: bool,
+    pub(super) mysql_blob: bool,
+    pub(super) json_writer: bool,
+}
+
+pub(super) struct ValueDecoderCollector {
+    dialect: ValueDialect,
+    pub(super) needs: DecoderNeeds,
+    structs_queued: BTreeSet<(Vec<String>, String)>,
+    enums_queued: BTreeSet<(Vec<String>, String)>,
+    struct_order: Vec<(Vec<String>, String)>,
+    enum_order: Vec<(Vec<String>, String)>,
+    depth: usize,
+}
+
+impl ValueDecoderCollector {
+    pub(super) fn new(dialect: ValueDialect) -> Self {
+        Self {
+            dialect,
+            needs: DecoderNeeds::default(),
+            structs_queued: BTreeSet::new(),
+            enums_queued: BTreeSet::new(),
+            struct_order: Vec::new(),
+            enum_order: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    fn fresh_var(&mut self) -> String {
+        let v = format!("_rpcqlV{}", self.depth);
+        self.depth += 1;
+        v
+    }
+
+    fn queue_struct(&mut self, module: &[String], name: &str) {
+        let key = (module.to_vec(), name.to_string());
+        if self.structs_queued.insert(key.clone()) {
+            self.struct_order.push(key);
+        }
+    }
+
+    fn queue_enum(&mut self, module: &[String], name: &str) {
+        let key = (module.to_vec(), name.to_string());
+        if self.enums_queued.insert(key.clone()) {
+            self.enum_order.push(key);
+        }
+    }
+
+    pub(super) fn decode_root_expr(
+        &mut self,
+        ty: &InterfaceType,
+        raw: &str,
+        ctx: &GenContext<'_>,
+        mod_ctx: KotlinModuleCtx<'_>,
+    ) -> Result<String, String> {
+        self.depth = 0;
+        let empty = BTreeMap::new();
+        self.decode_expr(ty, raw, &empty, ctx, mod_ctx)
+    }
+
+    fn decode_expr(
+        &mut self,
+        ty: &InterfaceType,
+        raw: &str,
+        tp_map: &BTreeMap<&str, String>,
+        ctx: &GenContext<'_>,
+        mod_ctx: KotlinModuleCtx<'_>,
+    ) -> Result<String, String> {
+        match ty {
+            InterfaceType::Scalar { name } => self.decode_scalar(name, raw, ctx),
+            InterfaceType::Maybe { inner } => {
+                let v = self.fresh_var();
+                let inner_expr = self.decode_expr(inner, &v, tp_map, ctx, mod_ctx)?;
+                Ok(format!("({raw})?.let {{ {v} -> {inner_expr} }}"))
+            }
+            InterfaceType::List { inner } => {
+                self.needs.as_list = true;
+                let v = self.fresh_var();
+                let inner_expr = self.decode_expr(inner, &v, tp_map, ctx, mod_ctx)?;
+                Ok(format!("_rpcqlAsList({raw}).map {{ {v} -> {inner_expr} }}"))
+            }
+            InterfaceType::Unit => Ok("null".to_string()),
+            InterfaceType::Tuple { items } => {
+                if items.is_empty() {
+                    return Ok("emptyList<Any?>()".to_string());
+                }
+                self.needs.as_list = true;
+                let arr = self.fresh_var();
+                let mut parts = Vec::with_capacity(items.len());
+                for (i, it) in items.iter().enumerate() {
+                    parts.push(self.decode_expr(it, &format!("{arr}[{i}]"), tp_map, ctx, mod_ctx)?);
+                }
+                Ok(format!(
+                    "_rpcqlAsList({raw}).let {{ {arr} -> listOf<Any?>({}) }}",
+                    parts.join(", ")
+                ))
+            }
+            InterfaceType::Struct { module, name, args } => {
+                self.queue_struct(module, name);
+                let fn_name = decoder_fn_name("S", module, name);
+                self.decode_named_call(&fn_name, raw, args, tp_map, ctx, mod_ctx)
+            }
+            InterfaceType::Enum { module, name, args } => {
+                self.queue_enum(module, name);
+                let fn_name = decoder_fn_name("E", module, name);
+                self.decode_named_call(&fn_name, raw, args, tp_map, ctx, mod_ctx)
+            }
+            InterfaceType::TypeParam { name } => {
+                let param_fn = tp_map.get(name.as_str()).ok_or_else(|| {
+                    format!("unbound type parameter `{name}` in Kotlin value decoder")
+                })?;
+                Ok(format!("{param_fn}({raw})"))
+            }
+            InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+                "composite/single-row relation types must be normalized before Kotlin codegen"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn decode_named_call(
+        &mut self,
+        fn_name: &str,
+        raw: &str,
+        args: &[InterfaceType],
+        tp_map: &BTreeMap<&str, String>,
+        ctx: &GenContext<'_>,
+        mod_ctx: KotlinModuleCtx<'_>,
+    ) -> Result<String, String> {
+        if args.is_empty() {
+            return Ok(format!("{fn_name}({raw})"));
+        }
+        let mut kt_args = Vec::with_capacity(args.len());
+        let mut arg_fns = Vec::with_capacity(args.len());
+        for a in args {
+            kt_args.push(format_kt_type(a, ctx, mod_ctx)?);
+            let v = self.fresh_var();
+            let ae = self.decode_expr(a, &v, tp_map, ctx, mod_ctx)?;
+            arg_fns.push(format!("{{ {v} -> {ae} }}"));
+        }
+        Ok(format!(
+            "{fn_name}<{}>({raw}, {})",
+            kt_args.join(", "),
+            arg_fns.join(", ")
+        ))
+    }
+
+    fn decode_scalar(
+        &mut self,
+        name: &str,
+        raw: &str,
+        ctx: &GenContext<'_>,
+    ) -> Result<String, String> {
+        let expr = match self.dialect {
+            ValueDialect::Sqlite => {
+                let mapped = ctx.config.kotlin_sqlite_scalar(name)?;
+                match (name, mapped) {
+                    (_, "Boolean") => format!("({raw} as Boolean)"),
+                    (_, "Long") => format!("({raw} as Number).toLong()"),
+                    (_, "Double") => format!("({raw} as Number).toDouble()"),
+                    ("blob", "ByteArray") => {
+                        self.needs.base64 = true;
+                        format!("Base64.getDecoder().decode({raw} as String)")
+                    }
+                    (_, "String") => format!("({raw} as String)"),
+                    (_, other) => format!("({raw} as {other})"),
+                }
+            }
+            ValueDialect::Postgres => {
+                let mapped = ctx.config.kotlin_pg_scalar(name);
+                match (name, mapped) {
+                    (_, "Boolean") => format!("({raw} as Boolean)"),
+                    (_, "Long") => format!("({raw} as Number).toLong()"),
+                    (_, "Double") => format!("({raw} as Number).toDouble()"),
+                    ("bytea", "ByteArray") => {
+                        self.needs.pg_bytea = true;
+                        format!("_rpcqlDecodePgBytea({raw})")
+                    }
+                    ("json" | "jsonb", "String") => {
+                        self.needs.json_writer = true;
+                        format!("toJson({raw})")
+                    }
+                    ("numeric", "String") => {
+                        self.needs.as_string = true;
+                        format!("_rpcqlAsString({raw})")
+                    }
+                    (_, "String") => format!("({raw} as String)"),
+                    (_, other) => format!("({raw} as {other})"),
+                }
+            }
+            ValueDialect::Mysql => {
+                let mapped = ctx.config.kotlin_mysql_scalar(name);
+                match (name, mapped) {
+                    (_, "Boolean") => {
+                        self.needs.mysql_bool = true;
+                        format!("_rpcqlAsBool({raw})")
+                    }
+                    (_, "Long") => format!("({raw} as Number).toLong()"),
+                    (_, "Double") => format!("({raw} as Number).toDouble()"),
+                    ("blob", "ByteArray") => {
+                        self.needs.mysql_blob = true;
+                        format!("_rpcqlDecodeMysqlBlob({raw})")
+                    }
+                    ("json", "String") => {
+                        self.needs.json_writer = true;
+                        format!("toJson({raw})")
+                    }
+                    ("numeric", "String") => {
+                        self.needs.as_string = true;
+                        format!("_rpcqlAsString({raw})")
+                    }
+                    (_, "String") => format!("({raw} as String)"),
+                    (_, other) => format!("({raw} as {other})"),
+                }
+            }
+        };
+        Ok(expr)
+    }
+
+    pub(super) fn emit(
+        mut self,
+        out: &mut String,
+        ctx: &GenContext<'_>,
+        mod_ctx: KotlinModuleCtx<'_>,
+        imports: &mut BTreeSet<String>,
+        needs_json_writer: &mut bool,
+    ) -> Result<(), String> {
+        let mut s_idx = 0;
+        let mut e_idx = 0;
+        let mut body = String::new();
+        while s_idx < self.struct_order.len() || e_idx < self.enum_order.len() {
+            while s_idx < self.struct_order.len() {
+                let (module, name) = self.struct_order[s_idx].clone();
+                s_idx += 1;
+                let st = ctx
+                    .all_interface
+                    .structs
+                    .iter()
+                    .find(|s| s.module == module && s.name == name)
+                    .ok_or_else(|| format!("unknown struct `{name}` in Kotlin value decoder"))?;
+                self.emit_struct_decoder(&mut body, st, ctx, mod_ctx)?;
+            }
+            while e_idx < self.enum_order.len() {
+                let (module, name) = self.enum_order[e_idx].clone();
+                e_idx += 1;
+                let en = ctx
+                    .all_interface
+                    .enums
+                    .iter()
+                    .find(|e| e.module == module && e.name == name)
+                    .ok_or_else(|| format!("unknown enum `{name}` in Kotlin value decoder"))?;
+                self.emit_enum_decoder(&mut body, en, ctx, mod_ctx)?;
+            }
+        }
+
+        if self.needs.base64 || self.needs.mysql_blob {
+            imports.insert("java.util.Base64".to_string());
+        }
+        if self.needs.pg_bytea {
+            imports.insert("java.util.HexFormat".to_string());
+        }
+        if self.needs.json_writer {
+            *needs_json_writer = true;
+        }
+
+        if self.needs.as_list {
+            out.push_str(concat!(
+                "        @Suppress(\"UNCHECKED_CAST\")\n",
+                "        fun _rpcqlAsList(v: Any?): List<Any?> = v as List<Any?>\n\n",
+            ));
+        }
+        if self.needs.as_map {
+            out.push_str(concat!(
+                "        @Suppress(\"UNCHECKED_CAST\")\n",
+                "        fun _rpcqlAsMap(v: Any?): Map<String, Any?> = v as Map<String, Any?>\n\n",
+            ));
+        }
+        if self.needs.as_string {
+            out.push_str(concat!(
+                "        fun _rpcqlAsString(v: Any?): String = if (v is String) v else v!!.toString()\n\n",
+            ));
+        }
+        if self.needs.pg_bytea {
+            out.push_str(concat!(
+                "        fun _rpcqlDecodePgBytea(v: Any?): ByteArray {\n",
+                "            val s = v as String\n",
+                "            val hex = if (s.startsWith(\"\\\\x\") || s.startsWith(\"\\\\X\")) s.substring(2) else s\n",
+                "            return HexFormat.of().parseHex(hex)\n",
+                "        }\n\n",
+            ));
+        }
+        if self.needs.mysql_bool {
+            out.push_str(concat!(
+                "        fun _rpcqlAsBool(v: Any?): Boolean = when (v) {\n",
+                "            is Boolean -> v\n",
+                "            is Number -> v.toLong() != 0L\n",
+                "            is ByteArray -> v.isNotEmpty() && v[0].toInt() != 0\n",
+                "            else -> v as Boolean\n",
+                "        }\n\n",
+            ));
+        }
+        if self.needs.mysql_blob {
+            out.push_str(concat!(
+                "        fun _rpcqlDecodeMysqlBlob(v: Any?): ByteArray = when (v) {\n",
+                "            is ByteArray -> v\n",
+                "            is String -> Base64.getDecoder().decode(v)\n",
+                "            else -> v as ByteArray\n",
+                "        }\n\n",
+            ));
+        }
+
+        out.push_str(&body);
+        Ok(())
+    }
+
+    fn emit_struct_decoder(
+        &mut self,
+        out: &mut String,
+        st: &InterfaceStruct,
+        ctx: &GenContext<'_>,
+        mod_ctx: KotlinModuleCtx<'_>,
+    ) -> Result<(), String> {
+        self.depth = 0;
+        let kt_name = resolve_kt_type_name(&st.module, &st.name, mod_ctx);
+        let fn_name = decoder_fn_name("S", &st.module, &st.name);
+        let fn_tp = fmt_fn_type_params(&st.type_params);
+        let ret_type = if st.type_params.is_empty() {
+            kt_name.clone()
+        } else {
+            format!("{kt_name}<{}>", st.type_params.join(", "))
+        };
+        let mut params = vec!["v: Any?".to_string()];
+        let mut tp_map: BTreeMap<&str, String> = BTreeMap::new();
+        for (i, tp) in st.type_params.iter().enumerate() {
+            let p = format!("_rpcqlTp{i}");
+            params.push(format!("{p}: (Any?) -> {tp}"));
+            tp_map.insert(tp.as_str(), p);
+        }
+        if st.fields.is_empty() {
+            let _ = writeln!(
+                out,
+                "        fun {fn_tp}{fn_name}({}): {ret_type} = {kt_name}()\n",
+                params.join(", ")
+            );
+            return Ok(());
+        }
+        self.needs.as_map = true;
+        let _ = writeln!(
+            out,
+            "        fun {fn_tp}{fn_name}({}): {ret_type} {{",
+            params.join(", ")
+        );
+        out.push_str("            val _m = _rpcqlAsMap(v)\n");
+        let _ = writeln!(out, "            return {kt_name}(");
+        for (idx, f) in st.fields.iter().enumerate() {
+            let key = kotlin_string_literal(&f.name);
+            let expr = self.decode_expr(&f.ty, &format!("_m[{key}]"), &tp_map, ctx, mod_ctx)?;
+            let comma = if idx + 1 < st.fields.len() { "," } else { "" };
+            let _ = writeln!(out, "                {expr}{comma}");
+        }
+        out.push_str("            )\n        }\n\n");
+        Ok(())
+    }
+
+    fn emit_enum_decoder(
+        &mut self,
+        out: &mut String,
+        en: &InterfaceEnum,
+        ctx: &GenContext<'_>,
+        mod_ctx: KotlinModuleCtx<'_>,
+    ) -> Result<(), String> {
+        self.depth = 0;
+        let kt_name = resolve_kt_type_name(&en.module, &en.name, mod_ctx);
+        let fn_name = decoder_fn_name("E", &en.module, &en.name);
+        let fn_tp = fmt_fn_type_params(&en.type_params);
+        let ret_type = if en.type_params.is_empty() {
+            kt_name.clone()
+        } else {
+            format!("{kt_name}<{}>", en.type_params.join(", "))
+        };
+        let mut params = vec!["v: Any?".to_string()];
+        let mut tp_map: BTreeMap<&str, String> = BTreeMap::new();
+        for (i, tp) in en.type_params.iter().enumerate() {
+            let p = format!("_rpcqlTp{i}");
+            params.push(format!("{p}: (Any?) -> {tp}"));
+            tp_map.insert(tp.as_str(), p);
+        }
+        if en.variants.is_empty() {
+            let _ = writeln!(
+                out,
+                "        fun {fn_tp}{fn_name}({}): {ret_type} = error({})\n",
+                params.join(", "),
+                kotlin_string_literal(&format!("cannot decode empty enum {}", en.name))
+            );
+            return Ok(());
+        }
+        let unknown_prefix = kotlin_string_literal(&format!("unknown {} variant: ", en.name));
+        let _ = writeln!(
+            out,
+            "        fun {fn_tp}{fn_name}({}): {ret_type} {{",
+            params.join(", ")
+        );
+        if is_unit_enum(en) {
+            out.push_str("            return when (val _s = v as String) {\n");
+            for v in &en.variants {
+                let vname = kt_ident(&to_screaming_snake_case(&v.name));
+                let _ = writeln!(
+                    out,
+                    "                {} -> {kt_name}.{vname}",
+                    kotlin_string_literal(&v.name)
+                );
+            }
+            let _ = writeln!(out, "                else -> error({unknown_prefix} + _s)");
+            out.push_str("            }\n        }\n\n");
+            return Ok(());
+        }
+
+        let unit_variants: Vec<_> = en
+            .variants
+            .iter()
+            .filter(|v| matches!(v.kind, InterfaceVariantKind::Unit))
+            .collect();
+        let tagged_variants: Vec<_> = en
+            .variants
+            .iter()
+            .filter(|v| !matches!(v.kind, InterfaceVariantKind::Unit))
+            .collect();
+
+        if !unit_variants.is_empty() {
+            out.push_str("            if (v is String) {\n");
+            out.push_str("                return when (v) {\n");
+            for v in &unit_variants {
+                let vname = kt_ident(&to_pascal_case(&v.name));
+                let _ = writeln!(
+                    out,
+                    "                    {} -> {kt_name}.{vname}",
+                    kotlin_string_literal(&v.name)
+                );
+            }
+            let _ = writeln!(
+                out,
+                "                    else -> error({unknown_prefix} + v)"
+            );
+            out.push_str("                }\n            }\n");
+        }
+
+        if tagged_variants.is_empty() {
+            let _ = writeln!(
+                out,
+                "            error({})",
+                kotlin_string_literal(&format!("expected string for enum {}", en.name))
+            );
+            out.push_str("        }\n\n");
+            return Ok(());
+        }
+
+        self.needs.as_map = true;
+        out.push_str("            val _m = _rpcqlAsMap(v)\n");
+        let _ = writeln!(
+            out,
+            "            val _e = _m.entries.firstOrNull() ?: error({})",
+            kotlin_string_literal(&format!("empty {} enum object", en.name))
+        );
+        out.push_str("            return when (_e.key) {\n");
+        for v in tagged_variants {
+            let vlit = kotlin_string_literal(&v.name);
+            let vname = kt_ident(&to_pascal_case(&v.name));
+            match &v.kind {
+                InterfaceVariantKind::Unit => unreachable!(),
+                InterfaceVariantKind::Tuple { fields } if fields.is_empty() => {
+                    let _ = writeln!(out, "                {vlit} -> {kt_name}.{vname}");
+                }
+                InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
+                    let expr = self.decode_expr(&fields[0], "_e.value", &tp_map, ctx, mod_ctx)?;
+                    let _ = writeln!(out, "                {vlit} -> {kt_name}.{vname}({expr})");
+                }
+                InterfaceVariantKind::Tuple { fields } => {
+                    self.needs.as_list = true;
+                    let _ = writeln!(out, "                {vlit} -> {{");
+                    out.push_str("                    val _a = _rpcqlAsList(_e.value)\n");
+                    let _ = writeln!(out, "                    {kt_name}.{vname}(");
+                    for (i, fty) in fields.iter().enumerate() {
+                        let expr =
+                            self.decode_expr(fty, &format!("_a[{i}]"), &tp_map, ctx, mod_ctx)?;
+                        let comma = if i + 1 < fields.len() { "," } else { "" };
+                        let _ = writeln!(out, "                        {expr}{comma}");
+                    }
+                    out.push_str("                    )\n                }\n");
+                }
+                InterfaceVariantKind::Struct { fields } if fields.is_empty() => {
+                    let _ = writeln!(out, "                {vlit} -> {kt_name}.{vname}");
+                }
+                InterfaceVariantKind::Struct { fields } => {
+                    self.needs.as_map = true;
+                    let _ = writeln!(out, "                {vlit} -> {{");
+                    out.push_str("                    val _f = _rpcqlAsMap(_e.value)\n");
+                    let _ = writeln!(out, "                    {kt_name}.{vname}(");
+                    for (idx, f) in fields.iter().enumerate() {
+                        let key = kotlin_string_literal(&f.name);
+                        let expr =
+                            self.decode_expr(&f.ty, &format!("_f[{key}]"), &tp_map, ctx, mod_ctx)?;
+                        let comma = if idx + 1 < fields.len() { "," } else { "" };
+                        let _ = writeln!(out, "                        {expr}{comma}");
+                    }
+                    out.push_str("                    )\n                }\n");
+                }
+            }
+        }
+        let _ = writeln!(out, "                else -> error({unknown_prefix} + _e.key)");
+        out.push_str("            }\n        }\n\n");
+        Ok(())
+    }
+}
+
+fn decoder_fn_name(kind: &str, module: &[String], name: &str) -> String {
+    let escaped_name = name.replace('_', "_u");
+    if module.is_empty() {
+        format!("_rpcqlDecode{kind}_{escaped_name}")
+    } else {
+        let mod_part: Vec<String> = module.iter().map(|s| s.replace('_', "_u")).collect();
+        format!("_rpcqlDecode{kind}_{}__{escaped_name}", mod_part.join("__"))
+    }
+}
+
+pub(super) fn emit_json_parser(out: &mut String, needs_base64: bool, public_parse_value: bool) {
+    if needs_base64 {
+        out.push_str(concat!(
+            "        fun decodeBase64Nullable(value: Any?): ByteArray? {\n",
+            "            if (value == null) return null\n",
+            "            return Base64.getDecoder().decode(value as String)\n",
+            "        }\n\n",
+        ));
+    }
+    out.push_str(concat!(
+        "        class JsonParser(private val input: String) {\n",
+        "            private var pos: Int = 0\n",
+        "\n",
+        "            fun parseArray(): List<Any?> {\n",
+        "                skipWs()\n",
+        "                expect('[')\n",
+        "                val list = ArrayList<Any?>()\n",
+        "                skipWs()\n",
+        "                if (peek() == ']') {\n",
+        "                    pos++\n",
+        "                    return list\n",
+        "                }\n",
+        "                while (true) {\n",
+        "                    list.add(parseValue())\n",
+        "                    skipWs()\n",
+        "                    when (peek()) {\n",
+        "                        ',' -> pos++\n",
+        "                        ']' -> { pos++; return list }\n",
+        "                        else -> error(\"expected ',' or ']' at \\$pos\")\n",
+        "                    }\n",
+        "                }\n",
+        "            }\n",
+        "\n",
+        "            private fun parseObject(): Map<String, Any?> {\n",
+        "                expect('{')\n",
+        "                val map = LinkedHashMap<String, Any?>()\n",
+        "                skipWs()\n",
+        "                if (peek() == '}') {\n",
+        "                    pos++\n",
+        "                    return map\n",
+        "                }\n",
+        "                while (true) {\n",
+        "                    skipWs()\n",
+        "                    val key = parseString()\n",
+        "                    skipWs()\n",
+        "                    expect(':')\n",
+        "                    map[key] = parseValue()\n",
+        "                    skipWs()\n",
+        "                    when (peek()) {\n",
+        "                        ',' -> pos++\n",
+        "                        '}' -> { pos++; return map }\n",
+        "                        else -> error(\"expected ',' or '}' at \\$pos\")\n",
+        "                    }\n",
+        "                }\n",
+        "            }\n",
+        "\n",
+    ));
+    let parse_value_vis = if public_parse_value { "" } else { "private " };
+    let _ = writeln!(out, "            {parse_value_vis}fun parseValue(): Any? {{");
+    out.push_str(concat!(
+        "                skipWs()\n",
+        "                return when (peek()) {\n",
+        "                    '\"' -> parseString()\n",
+        "                    '{' -> parseObject()\n",
+        "                    '[' -> parseArray()\n",
+        "                    't' -> { expectLiteral(\"true\"); true }\n",
+        "                    'f' -> { expectLiteral(\"false\"); false }\n",
+        "                    'n' -> { expectLiteral(\"null\"); null }\n",
+        "                    else -> parseNumber()\n",
+        "                }\n",
+        "            }\n",
+        "\n",
+        "            private fun parseString(): String {\n",
+        "                expect('\"')\n",
+        "                val sb = StringBuilder()\n",
+        "                while (pos < input.length) {\n",
+        "                    val ch = input[pos++]\n",
+        "                    if (ch == '\"') return sb.toString()\n",
+        "                    if (ch == '\\\\') {\n",
+        "                        when (val esc = input[pos++]) {\n",
+        "                            '\"', '\\\\', '/' -> sb.append(esc)\n",
+        "                            'b' -> sb.append('\\b')\n",
+        "                            'f' -> sb.append('\\u000c')\n",
+        "                            'n' -> sb.append('\\n')\n",
+        "                            'r' -> sb.append('\\r')\n",
+        "                            't' -> sb.append('\\t')\n",
+        "                            'u' -> {\n",
+        "                                sb.append(input.substring(pos, pos + 4).toInt(16).toChar())\n",
+        "                                pos += 4\n",
+        "                            }\n",
+        "                            else -> error(\"bad escape at \\$pos\")\n",
+        "                        }\n",
+        "                    } else {\n",
+        "                        sb.append(ch)\n",
+        "                    }\n",
+        "                }\n",
+        "                error(\"unterminated JSON string\")\n",
+        "            }\n",
+        "\n",
+        "            private fun parseNumber(): Number {\n",
+        "                val start = pos\n",
+        "                if (peek() == '-') pos++\n",
+        "                while (pos < input.length && input[pos].isDigit()) pos++\n",
+        "                var isFloat = false\n",
+        "                if (pos < input.length && input[pos] == '.') {\n",
+        "                    isFloat = true\n",
+        "                    pos++\n",
+        "                    while (pos < input.length && input[pos].isDigit()) pos++\n",
+        "                }\n",
+        "                if (pos < input.length && (input[pos] == 'e' || input[pos] == 'E')) {\n",
+        "                    isFloat = true\n",
+        "                    pos++\n",
+        "                    if (pos < input.length && (input[pos] == '+' || input[pos] == '-')) pos++\n",
+        "                    while (pos < input.length && input[pos].isDigit()) pos++\n",
+        "                }\n",
+        "                val token = input.substring(start, pos)\n",
+        "                return if (isFloat) token.toDouble() else token.toLong()\n",
+        "            }\n",
+        "\n",
+        "            private fun skipWs() {\n",
+        "                while (pos < input.length && input[pos] <= ' ') pos++\n",
+        "            }\n",
+        "\n",
+        "            private fun peek(): Char {\n",
+        "                if (pos >= input.length) error(\"unexpected end of JSON\")\n",
+        "                return input[pos]\n",
+        "            }\n",
+        "\n",
+        "            private fun expect(expected: Char) {\n",
+        "                val actual = peek()\n",
+        "                if (actual != expected) error(\"expected '\\$expected' at \\$pos\")\n",
+        "                pos++\n",
+        "            }\n",
+        "\n",
+        "            private fun expectLiteral(lit: String) {\n",
+        "                if (!input.startsWith(lit, pos)) error(\"expected '\\$lit' at \\$pos\")\n",
+        "                pos += lit.length\n",
+        "            }\n",
+        "        }\n\n",
+    ));
 }
 
 fn fmt_stars(count: usize) -> String {

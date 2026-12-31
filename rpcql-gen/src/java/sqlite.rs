@@ -1,5 +1,6 @@
 use super::{
-    ModuleLayout, emit_build_module_json, emit_javadoc, format_params_sig, java_ident,
+    Base64Mode, DecodeNeeds, ModuleLayout, emit_build_module_json, emit_javadoc, emit_json_parser,
+    emit_value_decoders, format_decode_expr, format_java_type, format_params_sig, java_ident,
     java_param_ident, java_string_literal, row_record_name, to_camel_case,
 };
 use crate::backend::GenContext;
@@ -32,8 +33,11 @@ pub(super) fn emit_client(
 
     imports.insert("rpcqlsqlite.Executor".to_string());
 
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
     let mut has_rows_method = false;
+    let mut needs_value_parser = false;
     let mut needs_base64 = false;
+    let mut decode_needs = DecodeNeeds::default();
 
     if let Some(expr) = ctx.shared_module_expr {
         let _ = writeln!(out, "    private static final String MODULE_JSON = {expr};\n");
@@ -47,8 +51,25 @@ pub(super) fn emit_client(
     );
 
     for q in &ctx.interface.queries {
-        has_rows_method = true;
         let runtime_name = q.runtime_name();
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                &q.name,
+                &runtime_name,
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                layout,
+                imports,
+                needs_json_writer,
+                &mut needs_value_parser,
+                &mut decode_needs,
+            )?;
+            continue;
+        }
+        has_rows_method = true;
         emit_rows_method(
             out,
             "queryJson",
@@ -105,17 +126,81 @@ pub(super) fn emit_client(
         emit_build_module_json(out, module_json);
     }
 
-    if has_rows_method {
-        imports.insert("java.util.ArrayList".to_string());
-        imports.insert("java.util.LinkedHashMap".to_string());
-        imports.insert("java.util.List".to_string());
-        imports.insert("java.util.Map".to_string());
-        if needs_base64 {
-            imports.insert("java.util.Base64".to_string());
-        }
-        emit_json_parser(out, needs_base64);
+    if has_value_queries {
+        emit_value_decoders(
+            out,
+            ctx,
+            layout,
+            imports,
+            needs_json_writer,
+            &mut decode_needs,
+        )?;
     }
 
+    if has_rows_method || needs_value_parser {
+        let base64_mode = if needs_base64 || decode_needs.base64 {
+            Base64Mode::StringOnly
+        } else {
+            Base64Mode::None
+        };
+        emit_json_parser(out, imports, base64_mode, needs_value_parser);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    name: &str,
+    runtime_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+    imports: &mut BTreeSet<String>,
+    needs_json_writer: &mut bool,
+    needs_value_parser: &mut bool,
+    decode_needs: &mut DecodeNeeds,
+) -> Result<(), String> {
+    emit_javadoc(out, doc, "    ");
+    let sig = format_params_sig(params, ctx, layout, imports)?;
+    let method = java_ident(&to_camel_case(name));
+    let is_unit = matches!(return_type, InterfaceType::Unit);
+    let ret_ty = if is_unit {
+        "void".to_string()
+    } else {
+        format_java_type(return_type, false, ctx, layout, imports)?
+    };
+    let _ = writeln!(out, "    public {ret_ty} {method}({sig}) {{");
+    emit_args_json(out, params, needs_json_writer);
+    if is_unit {
+        let _ = writeln!(
+            out,
+            "        executor.queryValueJson(MODULE_JSON, {}, _rpcqlArgs);",
+            java_string_literal(runtime_name)
+        );
+    } else {
+        *needs_value_parser = true;
+        let _ = writeln!(
+            out,
+            "        String _rpcqlRaw = executor.queryValueJson(MODULE_JSON, {}, _rpcqlArgs);",
+            java_string_literal(runtime_name)
+        );
+        out.push_str("        Object _rpcqlVal = new JsonParser(_rpcqlRaw).parseValue();\n");
+        let mut var_counter = 0usize;
+        let expr = format_decode_expr(
+            return_type,
+            "_rpcqlVal",
+            false,
+            ctx,
+            &mut var_counter,
+            decode_needs,
+        )?;
+        let _ = writeln!(out, "        return {expr};");
+    }
+    out.push_str("    }\n\n");
     Ok(())
 }
 
@@ -217,162 +302,4 @@ fn decode_row_field(
         (_, other, _) => format!("({other}) {raw}"),
     };
     Ok(expr)
-}
-
-fn emit_json_parser(out: &mut String, needs_base64: bool) {
-    if needs_base64 {
-        out.push_str(concat!(
-            "    private static byte[] decodeBase64(Object value) {\n",
-            "        if (value == null) return null;\n",
-            "        return Base64.getDecoder().decode((String) value);\n",
-            "    }\n\n",
-        ));
-    }
-    out.push_str(concat!(
-        "    private static final class JsonParser {\n",
-        "        private final String input;\n",
-        "        private int pos;\n",
-        "\n",
-        "        JsonParser(String input) {\n",
-        "            this.input = input;\n",
-        "        }\n",
-        "\n",
-        "        List<Object> parseArray() {\n",
-        "            skipWs();\n",
-        "            expect('[');\n",
-        "            List<Object> list = new ArrayList<>();\n",
-        "            skipWs();\n",
-        "            if (peek() == ']') {\n",
-        "                pos++;\n",
-        "                return list;\n",
-        "            }\n",
-        "            while (true) {\n",
-        "                list.add(parseValue());\n",
-        "                skipWs();\n",
-        "                char ch = peek();\n",
-        "                if (ch == ',') {\n",
-        "                    pos++;\n",
-        "                } else if (ch == ']') {\n",
-        "                    pos++;\n",
-        "                    return list;\n",
-        "                } else {\n",
-        "                    throw new IllegalStateException(\"expected ',' or ']' at \" + pos);\n",
-        "                }\n",
-        "            }\n",
-        "        }\n",
-        "\n",
-        "        private Map<String, Object> parseObject() {\n",
-        "            expect('{');\n",
-        "            Map<String, Object> map = new LinkedHashMap<>();\n",
-        "            skipWs();\n",
-        "            if (peek() == '}') {\n",
-        "                pos++;\n",
-        "                return map;\n",
-        "            }\n",
-        "            while (true) {\n",
-        "                skipWs();\n",
-        "                String key = parseString();\n",
-        "                skipWs();\n",
-        "                expect(':');\n",
-        "                map.put(key, parseValue());\n",
-        "                skipWs();\n",
-        "                char ch = peek();\n",
-        "                if (ch == ',') {\n",
-        "                    pos++;\n",
-        "                } else if (ch == '}') {\n",
-        "                    pos++;\n",
-        "                    return map;\n",
-        "                } else {\n",
-        "                    throw new IllegalStateException(\"expected ',' or '}' at \" + pos);\n",
-        "                }\n",
-        "            }\n",
-        "        }\n",
-        "\n",
-        "        private Object parseValue() {\n",
-        "            skipWs();\n",
-        "            char ch = peek();\n",
-        "            return switch (ch) {\n",
-        "                case '\"' -> parseString();\n",
-        "                case '{' -> parseObject();\n",
-        "                case '[' -> parseArray();\n",
-        "                case 't' -> { expectLiteral(\"true\"); yield Boolean.TRUE; }\n",
-        "                case 'f' -> { expectLiteral(\"false\"); yield Boolean.FALSE; }\n",
-        "                case 'n' -> { expectLiteral(\"null\"); yield null; }\n",
-        "                default -> parseNumber();\n",
-        "            };\n",
-        "        }\n",
-        "\n",
-        "        private String parseString() {\n",
-        "            expect('\"');\n",
-        "            StringBuilder sb = new StringBuilder();\n",
-        "            while (pos < input.length()) {\n",
-        "                char ch = input.charAt(pos++);\n",
-        "                if (ch == '\"') return sb.toString();\n",
-        "                if (ch == '\\\\') {\n",
-        "                    char esc = input.charAt(pos++);\n",
-        "                    switch (esc) {\n",
-        "                        case '\"', '\\\\', '/' -> sb.append(esc);\n",
-        "                        case 'b' -> sb.append('\\b');\n",
-        "                        case 'f' -> sb.append('\\f');\n",
-        "                        case 'n' -> sb.append('\\n');\n",
-        "                        case 'r' -> sb.append('\\r');\n",
-        "                        case 't' -> sb.append('\\t');\n",
-        "                        case 'u' -> {\n",
-        "                            sb.append((char) Integer.parseInt(input.substring(pos, pos + 4), 16));\n",
-        "                            pos += 4;\n",
-        "                        }\n",
-        "                        default -> throw new IllegalStateException(\"bad escape at \" + pos);\n",
-        "                    }\n",
-        "                } else {\n",
-        "                    sb.append(ch);\n",
-        "                }\n",
-        "            }\n",
-        "            throw new IllegalStateException(\"unterminated JSON string\");\n",
-        "        }\n",
-        "\n",
-        "        private Number parseNumber() {\n",
-        "            int start = pos;\n",
-        "            if (peek() == '-') pos++;\n",
-        "            while (pos < input.length() && Character.isDigit(input.charAt(pos))) pos++;\n",
-        "            boolean isFloat = false;\n",
-        "            if (pos < input.length() && input.charAt(pos) == '.') {\n",
-        "                isFloat = true;\n",
-        "                pos++;\n",
-        "                while (pos < input.length() && Character.isDigit(input.charAt(pos))) pos++;\n",
-        "            }\n",
-        "            if (pos < input.length() && (input.charAt(pos) == 'e' || input.charAt(pos) == 'E')) {\n",
-        "                isFloat = true;\n",
-        "                pos++;\n",
-        "                if (pos < input.length() && (input.charAt(pos) == '+' || input.charAt(pos) == '-')) pos++;\n",
-        "                while (pos < input.length() && Character.isDigit(input.charAt(pos))) pos++;\n",
-        "            }\n",
-        "            String token = input.substring(start, pos);\n",
-        "            return isFloat ? Double.parseDouble(token) : Long.parseLong(token);\n",
-        "        }\n",
-        "\n",
-        "        private void skipWs() {\n",
-        "            while (pos < input.length() && input.charAt(pos) <= ' ') pos++;\n",
-        "        }\n",
-        "\n",
-        "        private char peek() {\n",
-        "            if (pos >= input.length()) throw new IllegalStateException(\"unexpected end of JSON\");\n",
-        "            return input.charAt(pos);\n",
-        "        }\n",
-        "\n",
-        "        private void expect(char expected) {\n",
-        "            char actual = peek();\n",
-        "            if (actual != expected) {\n",
-        "                throw new IllegalStateException(\"expected '\" + expected + \"' at \" + pos);\n",
-        "            }\n",
-        "            pos++;\n",
-        "        }\n",
-        "\n",
-        "        private void expectLiteral(String lit) {\n",
-        "            if (!input.startsWith(lit, pos)) {\n",
-        "                throw new IllegalStateException(\"expected '\" + lit + \"' at \" + pos);\n",
-        "            }\n",
-        "            pos += lit.length();\n",
-        "        }\n",
-        "    }\n\n",
-    ));
 }

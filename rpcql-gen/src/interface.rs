@@ -29,6 +29,9 @@ pub struct InterfaceStruct {
     pub doc: Option<String>,
     #[serde(default)]
     pub fields: Vec<InterfaceField>,
+    /// True for synthesized row structs or user structs containing staged relations (never used as query inputs).
+    #[serde(skip)]
+    pub output_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +45,9 @@ pub struct InterfaceEnum {
     pub doc: Option<String>,
     #[serde(default)]
     pub variants: Vec<InterfaceVariant>,
+    /// True for user enums containing staged relations (never used as query inputs).
+    #[serde(skip)]
+    pub output_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

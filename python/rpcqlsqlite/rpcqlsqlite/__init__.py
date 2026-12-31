@@ -91,6 +91,16 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.rpcql_sqlite_query_json.restype = c_int
 
+    lib.rpcql_sqlite_query_value_json.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_char_p,
+        c_char_p,
+        POINTER(c_void_p),
+        POINTER(c_void_p),
+    ]
+    lib.rpcql_sqlite_query_value_json.restype = c_int
+
     lib.rpcql_sqlite_mod_count_json.argtypes = [
         c_void_p,
         c_void_p,
@@ -168,6 +178,9 @@ class Tx:
 
     def query_json(self, module_json: str, query: str, args_json: str | bytes) -> str:
         return self._db.query_json(module_json, query, args_json)
+
+    def query_value_json(self, module_json: str, query: str, args_json: str | bytes) -> str:
+        return self._db.query_value_json(module_json, query, args_json)
 
     def mod_count_json(self, module_json: str, modify: str, args_json: str | bytes) -> int:
         return self._db.mod_count_json(module_json, modify, args_json)
@@ -264,6 +277,27 @@ class DB:
                 msg = _take_c_string(self._lib, err_ptr) or "rpcqlsqlite: unknown error"
                 raise RpcqlSqliteError(msg)
             return _take_c_string(self._lib, rows_ptr)
+
+    def query_value_json(self, module_json: str, query: str, args_json: str | bytes) -> str:
+        """Executes any ``query`` entry point and returns the raw serialized JSON value."""
+        with self._lock:
+            db_ptr = self._require_open()
+            mod_ptr = self._load_module_locked(module_json)
+            val_ptr = c_void_p()
+            err_ptr = c_void_p()
+            rc = self._lib.rpcql_sqlite_query_value_json(
+                db_ptr,
+                mod_ptr,
+                query.encode("utf-8"),
+                _encode_json_bytes(args_json),
+                byref(val_ptr),
+                byref(err_ptr),
+            )
+            if rc != 0:
+                self._lib.rpcql_sqlite_string_free(val_ptr)
+                msg = _take_c_string(self._lib, err_ptr) or "rpcqlsqlite: unknown error"
+                raise RpcqlSqliteError(msg)
+            return _take_c_string(self._lib, val_ptr)
 
     def mod_count_json(self, module_json: str, modify: str, args_json: str | bytes) -> int:
         """Executes a ``modify`` entry point returning an affected-row count."""

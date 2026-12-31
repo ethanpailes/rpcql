@@ -30,6 +30,7 @@ public final class Planner {
     private static final class NativeBindings {
         final MethodHandle moduleLoad;
         final MethodHandle planQueryJson;
+        final MethodHandle planQueryValueJson;
         final MethodHandle planModJson;
         final MethodHandle verifySchemaJson;
         final MethodHandle introspectSql;
@@ -40,6 +41,9 @@ public final class Planner {
             this.moduleLoad = downcall(linker, lookup, "rpcql_mysql_module_load",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             this.planQueryJson = downcall(linker, lookup, "rpcql_mysql_plan_query_json",
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            this.planQueryValueJson = downcall(linker, lookup, "rpcql_mysql_plan_query_value_json",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             this.planModJson = downcall(linker, lookup, "rpcql_mysql_plan_mod_json",
@@ -87,6 +91,11 @@ public final class Planner {
             throw new RpcqlMysqlException("rpcqlmysql: unexpected null query plan");
         }
         return parsed;
+    }
+
+    public static String planQueryValueJson(String moduleJson, String query, String argsJson) {
+        NativeBindings lib = getDefaultBindings();
+        return invokePlan(lib, lib.planQueryValueJson, moduleJson, query, argsJson);
     }
 
     /** Returns {@code null} when a dynamically composed {@code update} assigns zero columns. */

@@ -40,6 +40,18 @@ int rpcql_sqlite_query_json(
     char **out_err
 );
 
+/* Executes any `query` entry point (including `First<R>`, `One<R>`, and composite returns)
+ * and writes the serialized JSON value to `*out_value_json` (free with `rpcql_sqlite_string_free`).
+ */
+int rpcql_sqlite_query_value_json(
+    RpcqlSqliteDb *db,
+    const RpcqlSqliteModule *mod,
+    const char *query,
+    const char *args_json,
+    char **out_value_json,
+    char **out_err
+);
+
 /* Executes a `modify` entry point returning an affected-row count (`mod int`). */
 int rpcql_sqlite_mod_count_json(
     RpcqlSqliteDb *db,

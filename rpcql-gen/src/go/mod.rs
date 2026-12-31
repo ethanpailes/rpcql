@@ -153,19 +153,44 @@ fn generate_file(ctx: &GenContext<'_>, emit_client: bool) -> Result<String, Stri
     }
 
     let graph = TypeGraph::build(ctx.all_interface);
+    let any_value_queries = ctx
+        .all_interface
+        .queries
+        .iter()
+        .any(|q| q.return_type.is_some());
+    let mut helpers = DecodeHelpers::default();
     let mut imports: BTreeSet<String> = BTreeSet::new();
     let mut body = String::new();
 
     for st in &ctx.interface.structs {
-        emit_struct(&mut body, st, &graph, ctx, &mut imports)?;
+        emit_struct(
+            &mut body,
+            st,
+            &graph,
+            any_value_queries,
+            ctx,
+            &mut imports,
+            &mut helpers,
+        )?;
     }
 
     for en in &ctx.interface.enums {
-        emit_enum(&mut body, en, &graph, ctx, &mut imports)?;
+        emit_enum(
+            &mut body,
+            en,
+            &graph,
+            any_value_queries,
+            ctx,
+            &mut imports,
+            &mut helpers,
+        )?;
     }
 
     if emit_client {
         for q in &ctx.interface.queries {
+            if q.return_type.is_some() {
+                continue;
+            }
             let row_name = row_struct_name(&q.name);
             let _ = writeln!(body, "// {row_name} is an output row for query `{}`.", q.name);
             emit_row_struct(&mut body, &row_name, &q.returns.fields, ctx, &mut imports)?;
@@ -180,12 +205,20 @@ fn generate_file(ctx: &GenContext<'_>, emit_client: bool) -> Result<String, Stri
         }
 
         match ctx.interface.dialect.as_str() {
-            "postgres" => postgres::emit_client(&mut body, &client_name, ctx, &mut imports)?,
-            "sqlite" => sqlite::emit_client(&mut body, &client_name, ctx, &mut imports)?,
-            "mysql" => mysql::emit_client(&mut body, &client_name, ctx, &mut imports)?,
+            "postgres" => {
+                postgres::emit_client(&mut body, &client_name, ctx, &mut imports, &mut helpers)?
+            }
+            "sqlite" => {
+                sqlite::emit_client(&mut body, &client_name, ctx, &mut imports, &mut helpers)?
+            }
+            "mysql" => {
+                mysql::emit_client(&mut body, &client_name, ctx, &mut imports, &mut helpers)?
+            }
             other => return Err(format!("unsupported dialect `{other}` for Go backend")),
         }
     }
+
+    helpers.emit(&mut body, &mut imports);
 
     let mut out = String::new();
     let _ = writeln!(
@@ -232,8 +265,10 @@ fn emit_struct(
     out: &mut String,
     st: &InterfaceStruct,
     graph: &TypeGraph,
+    any_value_queries: bool,
     ctx: &GenContext<'_>,
     imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
 ) -> Result<(), String> {
     emit_doc(out, st.doc.as_deref(), "");
     let name = to_pascal_case(&st.name);
@@ -253,7 +288,7 @@ fn emit_struct(
     out.push_str("}\n\n");
 
     // Normalize nil slices to empty JSON arrays `[]` so Go's zero-value slices match `List<T>`.
-    if !list_fields.is_empty() {
+    if !st.output_only && !list_fields.is_empty() {
         imports.insert("encoding/json".to_string());
         let tp_use = fmt_type_params_use(&st.type_params);
         let _ = writeln!(
@@ -268,6 +303,10 @@ fn emit_struct(
         }
         out.push_str("\treturn json.Marshal(alias(v))\n}\n\n");
     }
+
+    if any_value_queries && struct_needs_unmarshal_fn(st, ctx, &mut HashSet::new()) {
+        emit_struct_unmarshal(out, st, graph, ctx, imports, helpers)?;
+    }
     Ok(())
 }
 
@@ -275,14 +314,12 @@ fn emit_enum(
     out: &mut String,
     en: &InterfaceEnum,
     graph: &TypeGraph,
+    any_value_queries: bool,
     ctx: &GenContext<'_>,
     imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
 ) -> Result<(), String> {
-    let is_all_unit = en.type_params.is_empty()
-        && en
-            .variants
-            .iter()
-            .all(|v| matches!(v.kind, InterfaceVariantKind::Unit));
+    let is_all_unit = is_all_unit_enum(en);
     let name = to_pascal_case(&en.name);
 
     if is_all_unit {
@@ -298,7 +335,9 @@ fn emit_enum(
         return Ok(());
     }
 
-    imports.insert("encoding/json".to_string());
+    if !en.output_only {
+        imports.insert("encoding/json".to_string());
+    }
     let tp_decl = fmt_type_params_decl(&en.type_params);
     let tp_use = fmt_type_params_use(&en.type_params);
     let marker = format!("is{name}");
@@ -306,7 +345,10 @@ fn emit_enum(
     emit_doc(out, en.doc.as_deref(), "");
     let _ = writeln!(out, "type {name}{tp_decl} interface {{");
     let _ = writeln!(out, "\t{marker}()");
-    out.push_str("\tjson.Marshaler\n}\n\n");
+    if !en.output_only {
+        out.push_str("\tjson.Marshaler\n");
+    }
+    out.push_str("}\n\n");
 
     for v in &en.variants {
         let vname = format!("{name}{}", to_pascal_case(&v.name));
@@ -315,22 +357,26 @@ fn emit_enum(
             InterfaceVariantKind::Unit => {
                 let _ = writeln!(out, "type {vname}{tp_decl} struct{{}}\n");
                 let _ = writeln!(out, "func ({vname}{tp_use}) {marker}() {{}}\n");
-                let _ = writeln!(
-                    out,
-                    "func ({vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\treturn json.Marshal({:?})\n}}\n",
-                    v.name
-                );
+                if !en.output_only {
+                    let _ = writeln!(
+                        out,
+                        "func ({vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\treturn json.Marshal({:?})\n}}\n",
+                        v.name
+                    );
+                }
             }
             InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
                 let boxed = graph.needs_ptr(&en.module, &en.name, &fields[0]);
                 let ty_str = format_go_type(&fields[0], boxed, ctx, imports)?;
                 let _ = writeln!(out, "type {vname}{tp_decl} struct {{\n\tValue {ty_str}\n}}\n");
                 let _ = writeln!(out, "func ({vname}{tp_use}) {marker}() {{}}\n");
-                let _ = writeln!(
-                    out,
-                    "func (v {vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\treturn json.Marshal(struct {{\n\t\tPayload {ty_str} `json:{:?}`\n\t}}{{Payload: v.Value}})\n}}\n",
-                    v.name
-                );
+                if !en.output_only {
+                    let _ = writeln!(
+                        out,
+                        "func (v {vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\treturn json.Marshal(struct {{\n\t\tPayload {ty_str} `json:{:?}`\n\t}}{{Payload: v.Value}})\n}}\n",
+                        v.name
+                    );
+                }
             }
             InterfaceVariantKind::Tuple { fields } => {
                 let _ = writeln!(out, "type {vname}{tp_decl} struct {{");
@@ -341,13 +387,15 @@ fn emit_enum(
                 }
                 out.push_str("}\n\n");
                 let _ = writeln!(out, "func ({vname}{tp_use}) {marker}() {{}}\n");
-                let items: Vec<String> = (0..fields.len()).map(|i| format!("v.Field{i}")).collect();
-                let _ = writeln!(
-                    out,
-                    "func (v {vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\treturn json.Marshal(struct {{\n\t\tPayload []any `json:{:?}`\n\t}}{{Payload: []any{{{}}}}})\n}}\n",
-                    v.name,
-                    items.join(", ")
-                );
+                if !en.output_only {
+                    let items: Vec<String> = (0..fields.len()).map(|i| format!("v.Field{i}")).collect();
+                    let _ = writeln!(
+                        out,
+                        "func (v {vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\treturn json.Marshal(struct {{\n\t\tPayload []any `json:{:?}`\n\t}}{{Payload: []any{{{}}}}})\n}}\n",
+                        v.name,
+                        items.join(", ")
+                    );
+                }
             }
             InterfaceVariantKind::Struct { fields } => {
                 let _ = writeln!(out, "type {vname}{tp_decl} struct {{");
@@ -359,13 +407,19 @@ fn emit_enum(
                 }
                 out.push_str("}\n\n");
                 let _ = writeln!(out, "func ({vname}{tp_use}) {marker}() {{}}\n");
-                let _ = writeln!(
-                    out,
-                    "func (v {vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\ttype payload {vname}{tp_use}\n\treturn json.Marshal(struct {{\n\t\tPayload payload `json:{:?}`\n\t}}{{Payload: payload(v)}})\n}}\n",
-                    v.name
-                );
+                if !en.output_only {
+                    let _ = writeln!(
+                        out,
+                        "func (v {vname}{tp_use}) MarshalJSON() ([]byte, error) {{\n\ttype payload {vname}{tp_use}\n\treturn json.Marshal(struct {{\n\t\tPayload payload `json:{:?}`\n\t}}{{Payload: payload(v)}})\n}}\n",
+                        v.name
+                    );
+                }
             }
         }
+    }
+
+    if any_value_queries {
+        emit_enum_unmarshal(out, en, graph, ctx, imports, helpers)?;
     }
     Ok(())
 }
@@ -437,7 +491,7 @@ pub(super) fn format_go_type(
         InterfaceType::Struct { module, name, args }
         | InterfaceType::Enum { module, name, args } => {
             let mut gname = to_pascal_case(name);
-            if module.as_slice() != ctx.current_module {
+            if module != ctx.current_module {
                 gname = format!("{}.{gname}", foreign_mod_alias(module));
             }
             if args.is_empty() {
@@ -679,4 +733,703 @@ fn collect_direct_deps(ty: &InterfaceType, enums: &HashSet<TypeKey>, out: &mut V
         }
         _ => {}
     }
+}
+
+#[derive(Default)]
+pub(super) struct DecodeHelpers {
+    pub(super) need_is_null: bool,
+    pub(super) need_bytea: bool,
+    pub(super) need_numeric: bool,
+    pub(super) need_bool: bool,
+}
+
+impl DecodeHelpers {
+    fn emit(&self, out: &mut String, imports: &mut BTreeSet<String>) {
+        let emit_is_null = self.need_is_null || self.need_bytea;
+        if emit_is_null {
+            imports.insert("bytes".to_string());
+            imports.insert("encoding/json".to_string());
+            out.push_str(
+                "func rpcqlIsNull(raw json.RawMessage) bool {\n\
+\tt := bytes.TrimSpace(raw)\n\
+\treturn len(t) == 0 || bytes.Equal(t, []byte(\"null\"))\n\
+}\n\n",
+            );
+        }
+        if self.need_bytea {
+            imports.insert("encoding/hex".to_string());
+            imports.insert("encoding/json".to_string());
+            imports.insert("fmt".to_string());
+            imports.insert("strings".to_string());
+            out.push_str(
+                "func rpcqlDecodeBytea(raw json.RawMessage) ([]byte, error) {\n\
+\tif rpcqlIsNull(raw) {\n\
+\t\treturn nil, nil\n\
+\t}\n\
+\tvar s string\n\
+\tif err := json.Unmarshal(raw, &s); err != nil {\n\
+\t\treturn nil, err\n\
+\t}\n\
+\tif !strings.HasPrefix(s, \"\\\\x\") {\n\
+\t\treturn nil, fmt.Errorf(\"invalid bytea hex string %q\", s)\n\
+\t}\n\
+\treturn hex.DecodeString(s[2:])\n\
+}\n\n",
+            );
+        }
+        if self.need_numeric {
+            imports.insert("bytes".to_string());
+            imports.insert("encoding/json".to_string());
+            out.push_str(
+                "func rpcqlDecodeNumeric(raw json.RawMessage) (string, error) {\n\
+\tt := bytes.TrimSpace(raw)\n\
+\tif len(t) == 0 || bytes.Equal(t, []byte(\"null\")) {\n\
+\t\treturn \"\", nil\n\
+\t}\n\
+\tif t[0] == '\"' {\n\
+\t\tvar s string\n\
+\t\tif err := json.Unmarshal(t, &s); err != nil {\n\
+\t\t\treturn \"\", err\n\
+\t\t}\n\
+\t\treturn s, nil\n\
+\t}\n\
+\treturn string(t), nil\n\
+}\n\n",
+            );
+        }
+        if self.need_bool {
+            imports.insert("bytes".to_string());
+            imports.insert("encoding/json".to_string());
+            imports.insert("fmt".to_string());
+            out.push_str(
+                "func rpcqlDecodeBool(raw json.RawMessage) (bool, error) {\n\
+\tt := bytes.TrimSpace(raw)\n\
+\tvar b bool\n\
+\tif err := json.Unmarshal(t, &b); err == nil {\n\
+\t\treturn b, nil\n\
+\t}\n\
+\tvar n int64\n\
+\tif err := json.Unmarshal(t, &n); err == nil {\n\
+\t\treturn n != 0, nil\n\
+\t}\n\
+\treturn false, fmt.Errorf(\"cannot decode %s as bool\", string(t))\n\
+}\n\n",
+            );
+        }
+    }
+}
+
+fn is_all_unit_enum(en: &InterfaceEnum) -> bool {
+    en.type_params.is_empty()
+        && en
+            .variants
+            .iter()
+            .all(|v| matches!(v.kind, InterfaceVariantKind::Unit))
+}
+
+fn unmarshal_fn_name(module: &[String], name: &str, ctx: &GenContext<'_>) -> String {
+    let fname = format!("Unmarshal{}", to_pascal_case(name));
+    if module != ctx.current_module {
+        format!("{}.{fname}", foreign_mod_alias(module))
+    } else {
+        fname
+    }
+}
+
+fn is_custom_scalar(name: &str, ctx: &GenContext<'_>) -> Option<&'static str> {
+    match ctx.interface.dialect.as_str() {
+        "postgres" => {
+            if name == "bytea" && ctx.config.go_pg_scalar(name) == "[]byte" {
+                Some("bytea")
+            } else if name == "numeric" && ctx.config.go_pg_scalar(name) == "string" {
+                Some("numeric")
+            } else {
+                None
+            }
+        }
+        "mysql" => {
+            if name == "bool" && ctx.config.go_mysql_scalar(name) == "bool" {
+                Some("bool")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn struct_needs_unmarshal_fn(
+    st: &InterfaceStruct,
+    ctx: &GenContext<'_>,
+    visited: &mut HashSet<TypeKey>,
+) -> bool {
+    let key = (st.module.clone(), st.name.clone());
+    if !visited.insert(key) {
+        return false;
+    }
+    st.fields
+        .iter()
+        .any(|f| needs_custom_decode_inner(&f.ty, ctx, visited))
+}
+
+fn needs_custom_decode(ty: &InterfaceType, ctx: &GenContext<'_>) -> bool {
+    needs_custom_decode_inner(ty, ctx, &mut HashSet::new())
+}
+
+fn needs_custom_decode_inner(
+    ty: &InterfaceType,
+    ctx: &GenContext<'_>,
+    visited: &mut HashSet<TypeKey>,
+) -> bool {
+    match ty {
+        InterfaceType::Scalar { name } => is_custom_scalar(name, ctx).is_some(),
+        InterfaceType::Maybe { inner } | InterfaceType::List { inner } => {
+            needs_custom_decode_inner(inner, ctx, visited)
+        }
+        InterfaceType::Unit => false,
+        InterfaceType::Tuple { .. } | InterfaceType::TypeParam { .. } => true,
+        InterfaceType::Struct { module, name, .. } => ctx
+            .all_interface
+            .structs
+            .iter()
+            .find(|s| s.module == *module && s.name == *name)
+            .is_some_and(|s| struct_needs_unmarshal_fn(s, ctx, visited)),
+        InterfaceType::Enum { module, name, .. } => ctx
+            .all_interface
+            .enums
+            .iter()
+            .find(|e| e.module == *module && e.name == *name)
+            .is_some_and(|e| !is_all_unit_enum(e)),
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => true,
+    }
+}
+
+fn fmt_unmarshal_params(type_params: &[String], imports: &mut BTreeSet<String>) -> String {
+    let mut params = vec!["data []byte".to_string()];
+    if !type_params.is_empty() {
+        imports.insert("encoding/json".to_string());
+        for p in type_params {
+            params.push(format!("decode{p} func(json.RawMessage) ({p}, error)"));
+        }
+    }
+    params.join(", ")
+}
+
+fn emit_struct_unmarshal(
+    out: &mut String,
+    st: &InterfaceStruct,
+    graph: &TypeGraph,
+    ctx: &GenContext<'_>,
+    imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
+) -> Result<(), String> {
+    imports.insert("encoding/json".to_string());
+    let name = to_pascal_case(&st.name);
+    let tp_decl = fmt_type_params_decl(&st.type_params);
+    let tp_use = fmt_type_params_use(&st.type_params);
+    let params = fmt_unmarshal_params(&st.type_params, imports);
+    let _ = writeln!(
+        out,
+        "// Unmarshal{name} decodes a {name} from rpcql wire JSON.\n\
+func Unmarshal{name}{tp_decl}({params}) (_zero {name}{tp_use}, err error) {{"
+    );
+    out.push_str("\tvar _obj map[string]json.RawMessage\n");
+    out.push_str("\tif err := json.Unmarshal(data, &_obj); err != nil {\n\t\treturn _zero, err\n\t}\n");
+    let _ = writeln!(out, "\tvar out {name}{tp_use}");
+    let mut counter = 0usize;
+    for f in &st.fields {
+        let fname = to_pascal_case(&f.name);
+        let boxed = graph.needs_ptr(&st.module, &st.name, &f.ty);
+        let fvar = format!("_f{counter}");
+        counter += 1;
+        let _ = writeln!(out, "\t{fvar} := _obj[{:?}]", f.name);
+        emit_decode_field_assign(
+            out,
+            "\t",
+            &fvar,
+            &format!("out.{fname}"),
+            &f.ty,
+            boxed,
+            "_zero",
+            ctx,
+            imports,
+            helpers,
+            &mut counter,
+        )?;
+    }
+    out.push_str("\treturn out, nil\n}\n\n");
+    Ok(())
+}
+
+fn emit_enum_unmarshal(
+    out: &mut String,
+    en: &InterfaceEnum,
+    graph: &TypeGraph,
+    ctx: &GenContext<'_>,
+    imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
+) -> Result<(), String> {
+    imports.insert("encoding/json".to_string());
+    imports.insert("fmt".to_string());
+    let name = to_pascal_case(&en.name);
+    let tp_decl = fmt_type_params_decl(&en.type_params);
+    let tp_use = fmt_type_params_use(&en.type_params);
+    let params = fmt_unmarshal_params(&en.type_params, imports);
+    let _ = writeln!(
+        out,
+        "// Unmarshal{name} decodes a {name} from externally tagged rpcql wire JSON.\n\
+func Unmarshal{name}{tp_decl}({params}) (_zero {name}{tp_use}, err error) {{"
+    );
+
+    let unit_variants: Vec<_> = en
+        .variants
+        .iter()
+        .filter(|v| matches!(v.kind, InterfaceVariantKind::Unit))
+        .collect();
+    let data_variants: Vec<_> = en
+        .variants
+        .iter()
+        .filter(|v| !matches!(v.kind, InterfaceVariantKind::Unit))
+        .collect();
+
+    if !unit_variants.is_empty() {
+        imports.insert("bytes".to_string());
+        out.push_str("\t_trimmed := bytes.TrimSpace(data)\n");
+        out.push_str("\tif len(_trimmed) > 0 && _trimmed[0] == '\"' {\n");
+        out.push_str("\t\tvar _tag string\n");
+        out.push_str("\t\tif err := json.Unmarshal(_trimmed, &_tag); err != nil {\n\t\t\treturn _zero, err\n\t\t}\n");
+        out.push_str("\t\tswitch _tag {\n");
+        for v in &unit_variants {
+            let vname = format!("{name}{}", to_pascal_case(&v.name));
+            let _ = writeln!(out, "\t\tcase {:?}:\n\t\t\treturn {vname}{tp_use}{{}}, nil", v.name);
+        }
+        let _ = writeln!(
+            out,
+            "\t\tdefault:\n\t\t\treturn _zero, fmt.Errorf(\"unknown {name} variant %q\", _tag)\n\t\t}}\n\t}}"
+        );
+    }
+
+    if data_variants.is_empty() {
+        if unit_variants.is_empty() {
+            let _ = writeln!(out, "\treturn _zero, fmt.Errorf(\"cannot decode empty enum {name}\")\n}}\n");
+        } else {
+            let _ = writeln!(out, "\treturn _zero, fmt.Errorf(\"decode {name}: expected string variant\")\n}}\n");
+        }
+        return Ok(());
+    }
+
+    out.push_str("\tvar _obj map[string]json.RawMessage\n");
+    out.push_str("\tif err := json.Unmarshal(data, &_obj); err != nil {\n");
+    let _ = writeln!(out, "\t\treturn _zero, fmt.Errorf(\"decode {name}: %w\", err)\n\t}}");
+    out.push_str("\tif len(_obj) != 1 {\n");
+    let _ = writeln!(
+        out,
+        "\t\treturn _zero, fmt.Errorf(\"decode {name}: expected 1 variant key, got %d\", len(_obj))\n\t}}"
+    );
+    out.push_str("\tfor _k, _raw := range _obj {\n\t\tswitch _k {\n");
+    let mut counter = 0usize;
+    for v in &data_variants {
+        let vname = format!("{name}{}", to_pascal_case(&v.name));
+        let _ = writeln!(out, "\t\tcase {:?}:", v.name);
+        match &v.kind {
+            InterfaceVariantKind::Unit => unreachable!(),
+            InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
+                let boxed = graph.needs_ptr(&en.module, &en.name, &fields[0]);
+                let vvar = format!("_v{counter}");
+                counter += 1;
+                let _ = writeln!(out, "\t\t\tvar {vvar} {vname}{tp_use}");
+                emit_decode_field_assign(
+                    out,
+                    "\t\t\t",
+                    "_raw",
+                    &format!("{vvar}.Value"),
+                    &fields[0],
+                    boxed,
+                    "_zero",
+                    ctx,
+                    imports,
+                    helpers,
+                    &mut counter,
+                )?;
+                let _ = writeln!(out, "\t\t\treturn {vvar}, nil");
+            }
+            InterfaceVariantKind::Tuple { fields } => {
+                let items_var = format!("_items{counter}");
+                let vvar = format!("_v{counter}");
+                counter += 1;
+                let _ = writeln!(out, "\t\t\tvar {items_var} []json.RawMessage");
+                let _ = writeln!(
+                    out,
+                    "\t\t\tif err := json.Unmarshal(_raw, &{items_var}); err != nil {{\n\t\t\t\treturn _zero, err\n\t\t\t}}"
+                );
+                let _ = writeln!(
+                    out,
+                    "\t\t\tif len({items_var}) != {} {{\n\t\t\t\treturn _zero, fmt.Errorf(\"decode {name}.{}: expected {} elements, got %d\", len({items_var}))\n\t\t\t}}",
+                    fields.len(),
+                    v.name,
+                    fields.len()
+                );
+                let _ = writeln!(out, "\t\t\tvar {vvar} {vname}{tp_use}");
+                for (i, fty) in fields.iter().enumerate() {
+                    let boxed = graph.needs_ptr(&en.module, &en.name, fty);
+                    emit_decode_field_assign(
+                        out,
+                        "\t\t\t",
+                        &format!("{items_var}[{i}]"),
+                        &format!("{vvar}.Field{i}"),
+                        fty,
+                        boxed,
+                        "_zero",
+                        ctx,
+                        imports,
+                        helpers,
+                        &mut counter,
+                    )?;
+                }
+                let _ = writeln!(out, "\t\t\treturn {vvar}, nil");
+            }
+            InterfaceVariantKind::Struct { fields } => {
+                let vvar = format!("_v{counter}");
+                counter += 1;
+                if fields.iter().any(|f| needs_custom_decode(&f.ty, ctx)) {
+                    let vobj = format!("_vobj{counter}");
+                    counter += 1;
+                    let _ = writeln!(out, "\t\t\tvar {vobj} map[string]json.RawMessage");
+                    let _ = writeln!(
+                        out,
+                        "\t\t\tif err := json.Unmarshal(_raw, &{vobj}); err != nil {{\n\t\t\t\treturn _zero, err\n\t\t\t}}"
+                    );
+                    let _ = writeln!(out, "\t\t\tvar {vvar} {vname}{tp_use}");
+                    for f in fields {
+                        let fname = to_pascal_case(&f.name);
+                        let boxed = graph.needs_ptr(&en.module, &en.name, &f.ty);
+                        let fvar = format!("_f{counter}");
+                        counter += 1;
+                        let _ = writeln!(out, "\t\t\t{fvar} := {vobj}[{:?}]", f.name);
+                        emit_decode_field_assign(
+                            out,
+                            "\t\t\t",
+                            &fvar,
+                            &format!("{vvar}.{fname}"),
+                            &f.ty,
+                            boxed,
+                            "_zero",
+                            ctx,
+                            imports,
+                            helpers,
+                            &mut counter,
+                        )?;
+                    }
+                    let _ = writeln!(out, "\t\t\treturn {vvar}, nil");
+                } else {
+                    let _ = writeln!(out, "\t\t\tvar {vvar} {vname}{tp_use}");
+                    let _ = writeln!(
+                        out,
+                        "\t\t\tif err := json.Unmarshal(_raw, &{vvar}); err != nil {{\n\t\t\t\treturn _zero, err\n\t\t\t}}"
+                    );
+                    let _ = writeln!(out, "\t\t\treturn {vvar}, nil");
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\t\tdefault:\n\t\t\treturn _zero, fmt.Errorf(\"unknown {name} variant %q\", _k)\n\t\t}}\n\t}}"
+    );
+    let _ = writeln!(
+        out,
+        "\treturn _zero, fmt.Errorf(\"decode {name}: empty object\")\n}}\n"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_decode_field_assign(
+    out: &mut String,
+    indent: &str,
+    raw_expr: &str,
+    lhs: &str,
+    ty: &InterfaceType,
+    boxed: bool,
+    err_ret: &str,
+    ctx: &GenContext<'_>,
+    imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
+    counter: &mut usize,
+) -> Result<(), String> {
+    let val_var = format!("_val{}", *counter);
+    *counter += 1;
+    if boxed {
+        helpers.need_is_null = true;
+        let _ = writeln!(out, "{indent}if !rpcqlIsNull({raw_expr}) {{");
+        emit_decode_stmt(
+            out,
+            &format!("{indent}\t"),
+            raw_expr,
+            &val_var,
+            ty,
+            err_ret,
+            ctx,
+            imports,
+            helpers,
+            counter,
+        )?;
+        let _ = writeln!(out, "{indent}\t{lhs} = &{val_var}");
+        let _ = writeln!(out, "{indent}}}");
+    } else {
+        emit_decode_stmt(
+            out,
+            indent,
+            raw_expr,
+            &val_var,
+            ty,
+            err_ret,
+            ctx,
+            imports,
+            helpers,
+            counter,
+        )?;
+        let _ = writeln!(out, "{indent}{lhs} = {val_var}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_decode_stmt(
+    out: &mut String,
+    indent: &str,
+    raw_expr: &str,
+    target_var: &str,
+    ty: &InterfaceType,
+    err_ret: &str,
+    ctx: &GenContext<'_>,
+    imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
+    counter: &mut usize,
+) -> Result<(), String> {
+    if !needs_custom_decode(ty, ctx) {
+        imports.insert("encoding/json".to_string());
+        let ty_str = format_go_type(ty, false, ctx, imports)?;
+        if matches!(ty, InterfaceType::List { .. }) {
+            helpers.need_is_null = true;
+            let _ = writeln!(out, "{indent}{target_var} := {ty_str}{{}}");
+            let _ = writeln!(out, "{indent}if !rpcqlIsNull({raw_expr}) {{");
+            let _ = writeln!(
+                out,
+                "{indent}\tif err := json.Unmarshal({raw_expr}, &{target_var}); err != nil {{\n{indent}\t\treturn {err_ret}, err\n{indent}\t}}"
+            );
+            let _ = writeln!(out, "{indent}}}");
+        } else if matches!(ty, InterfaceType::Maybe { .. }) {
+            helpers.need_is_null = true;
+            let _ = writeln!(out, "{indent}var {target_var} {ty_str}");
+            let _ = writeln!(out, "{indent}if !rpcqlIsNull({raw_expr}) {{");
+            let _ = writeln!(
+                out,
+                "{indent}\tif err := json.Unmarshal({raw_expr}, &{target_var}); err != nil {{\n{indent}\t\treturn {err_ret}, err\n{indent}\t}}"
+            );
+            let _ = writeln!(out, "{indent}}}");
+        } else {
+            let _ = writeln!(out, "{indent}var {target_var} {ty_str}");
+            let _ = writeln!(
+                out,
+                "{indent}if err := json.Unmarshal({raw_expr}, &{target_var}); err != nil {{\n{indent}\treturn {err_ret}, err\n{indent}}}"
+            );
+        }
+        return Ok(());
+    }
+
+    match ty {
+        InterfaceType::Scalar { name } => {
+            let helper_fn = match is_custom_scalar(name, ctx) {
+                Some("bytea") => {
+                    helpers.need_bytea = true;
+                    "rpcqlDecodeBytea"
+                }
+                Some("numeric") => {
+                    helpers.need_numeric = true;
+                    "rpcqlDecodeNumeric"
+                }
+                Some("bool") => {
+                    helpers.need_bool = true;
+                    "rpcqlDecodeBool"
+                }
+                _ => unreachable!("non-custom scalar handled above"),
+            };
+            let _ = writeln!(out, "{indent}{target_var}, err := {helper_fn}({raw_expr})");
+            let _ = writeln!(
+                out,
+                "{indent}if err != nil {{\n{indent}\treturn {err_ret}, err\n{indent}}}"
+            );
+        }
+        InterfaceType::Maybe { inner } => {
+            helpers.need_is_null = true;
+            let ty_str = format_go_type(ty, false, ctx, imports)?;
+            let inner_var = format!("_inner{}", *counter);
+            *counter += 1;
+            let _ = writeln!(out, "{indent}var {target_var} {ty_str}");
+            let _ = writeln!(out, "{indent}if !rpcqlIsNull({raw_expr}) {{");
+            emit_decode_stmt(
+                out,
+                &format!("{indent}\t"),
+                raw_expr,
+                &inner_var,
+                inner,
+                err_ret,
+                ctx,
+                imports,
+                helpers,
+                counter,
+            )?;
+            let _ = writeln!(out, "{indent}\t{target_var} = &{inner_var}");
+            let _ = writeln!(out, "{indent}}}");
+        }
+        InterfaceType::List { inner } => {
+            helpers.need_is_null = true;
+            imports.insert("encoding/json".to_string());
+            let ty_str = format_go_type(ty, false, ctx, imports)?;
+            let items_var = format!("_items{}", *counter);
+            let idx_var = format!("_i{}", *counter);
+            let item_var = format!("_item{}", *counter);
+            let elem_var = format!("_elem{}", *counter);
+            *counter += 1;
+            let _ = writeln!(out, "{indent}{target_var} := {ty_str}{{}}");
+            let _ = writeln!(out, "{indent}if !rpcqlIsNull({raw_expr}) {{");
+            let _ = writeln!(out, "{indent}\tvar {items_var} []json.RawMessage");
+            let _ = writeln!(
+                out,
+                "{indent}\tif err := json.Unmarshal({raw_expr}, &{items_var}); err != nil {{\n{indent}\t\treturn {err_ret}, err\n{indent}\t}}"
+            );
+            let _ = writeln!(out, "{indent}\t{target_var} = make({ty_str}, len({items_var}))");
+            let _ = writeln!(
+                out,
+                "{indent}\tfor {idx_var}, {item_var} := range {items_var} {{"
+            );
+            emit_decode_stmt(
+                out,
+                &format!("{indent}\t\t"),
+                &item_var,
+                &elem_var,
+                inner,
+                err_ret,
+                ctx,
+                imports,
+                helpers,
+                counter,
+            )?;
+            let _ = writeln!(out, "{indent}\t\t{target_var}[{idx_var}] = {elem_var}");
+            let _ = writeln!(out, "{indent}\t}}");
+            let _ = writeln!(out, "{indent}}}");
+        }
+        InterfaceType::Tuple { items } => {
+            imports.insert("encoding/json".to_string());
+            imports.insert("fmt".to_string());
+            let ty_str = format_go_type(ty, false, ctx, imports)?;
+            let items_var = format!("_tup{}", *counter);
+            *counter += 1;
+            let _ = writeln!(out, "{indent}var {items_var} []json.RawMessage");
+            let _ = writeln!(
+                out,
+                "{indent}if err := json.Unmarshal({raw_expr}, &{items_var}); err != nil {{\n{indent}\treturn {err_ret}, err\n{indent}}}"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}if len({items_var}) != {} {{\n{indent}\treturn {err_ret}, fmt.Errorf(\"expected tuple of length {}, got %d\", len({items_var}))\n{indent}}}",
+                items.len(),
+                items.len()
+            );
+            let _ = writeln!(out, "{indent}var {target_var} {ty_str}");
+            for (i, it) in items.iter().enumerate() {
+                let elem_var = format!("_te{}", *counter);
+                *counter += 1;
+                emit_decode_stmt(
+                    out,
+                    indent,
+                    &format!("{items_var}[{i}]"),
+                    &elem_var,
+                    it,
+                    err_ret,
+                    ctx,
+                    imports,
+                    helpers,
+                    counter,
+                )?;
+                let _ = writeln!(out, "{indent}{target_var}.F{i} = {elem_var}");
+            }
+        }
+        InterfaceType::TypeParam { name } => {
+            let _ = writeln!(out, "{indent}{target_var}, err := decode{name}({raw_expr})");
+            let _ = writeln!(
+                out,
+                "{indent}if err != nil {{\n{indent}\treturn {err_ret}, err\n{indent}}}"
+            );
+        }
+        InterfaceType::Struct { module, name, args }
+        | InterfaceType::Enum { module, name, args } => {
+            let fn_name = unmarshal_fn_name(module, name, ctx);
+            let mut call_args = vec![raw_expr.to_string()];
+            let mut type_args = Vec::with_capacity(args.len());
+            for a in args {
+                type_args.push(format_go_type(a, false, ctx, imports)?);
+                call_args.push(format_decode_closure(a, ctx, imports, helpers, counter)?);
+            }
+            let targs = if type_args.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", type_args.join(", "))
+            };
+            let _ = writeln!(
+                out,
+                "{indent}{target_var}, err := {fn_name}{targs}({})",
+                call_args.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "{indent}if err != nil {{\n{indent}\treturn {err_ret}, err\n{indent}}}"
+            );
+        }
+        InterfaceType::Unit => unreachable!("unit handled above"),
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => {
+            return Err(
+                "unnormalized record/relation type reached Go decoder generation".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn format_decode_closure(
+    ty: &InterfaceType,
+    ctx: &GenContext<'_>,
+    imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
+    counter: &mut usize,
+) -> Result<String, String> {
+    if let InterfaceType::TypeParam { name } = ty {
+        return Ok(format!("decode{name}"));
+    }
+    imports.insert("encoding/json".to_string());
+    let ty_str = format_go_type(ty, false, ctx, imports)?;
+    let raw_var = format!("_cr{}", *counter);
+    let val_var = format!("_cv{}", *counter);
+    *counter += 1;
+    let mut body = String::new();
+    let _ = writeln!(
+        body,
+        "func({raw_var} json.RawMessage) (_cz {ty_str}, err error) {{"
+    );
+    emit_decode_stmt(
+        &mut body,
+        "\t",
+        &raw_var,
+        &val_var,
+        ty,
+        "_cz",
+        ctx,
+        imports,
+        helpers,
+        counter,
+    )?;
+    let _ = writeln!(body, "\treturn {val_var}, nil");
+    body.push('}');
+    Ok(body)
 }

@@ -82,6 +82,15 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.rpcql_mysql_plan_query_json.restype = c_int
 
+    lib.rpcql_mysql_plan_query_value_json.argtypes = [
+        c_void_p,
+        c_char_p,
+        c_char_p,
+        POINTER(c_void_p),
+        POINTER(c_void_p),
+    ]
+    lib.rpcql_mysql_plan_query_value_json.restype = c_int
+
     lib.rpcql_mysql_plan_mod_json.argtypes = [
         c_void_p,
         c_char_p,
@@ -217,6 +226,23 @@ class _Planner:
                 raise RpcqlMysqlError("rpcqlmysql: unexpected null query plan")
             return decoded
 
+    def plan_query_value_json(self, module_json: str, query: str, args_json: str) -> str:
+        with self._lock:
+            mod_ptr = self._load_module_locked(module_json)
+            plan_ptr = c_void_p()
+            err_ptr = c_void_p()
+            rc = self._lib.rpcql_mysql_plan_query_value_json(
+                mod_ptr,
+                query.encode("utf-8"),
+                args_json.encode("utf-8"),
+                byref(plan_ptr),
+                byref(err_ptr),
+            )
+            if rc != 0:
+                self._lib.rpcql_mysql_string_free(plan_ptr)
+                raise RpcqlMysqlError(_take_c_string(self._lib, err_ptr) or "rpcqlmysql: unknown error")
+            return _take_c_string(self._lib, plan_ptr)
+
     def plan_mod(self, module_json: str, modify: str, args_json: str) -> tuple[str, list[Any]] | None:
         with self._lock:
             mod_ptr = self._load_module_locked(module_json)
@@ -268,6 +294,10 @@ def plan_query(module_json: str, query: str, args_json: str) -> tuple[str, list[
     return _get_planner().plan_query(module_json, query, args_json)
 
 
+def plan_query_value_json(module_json: str, query: str, args_json: str) -> str:
+    return _get_planner().plan_query_value_json(module_json, query, args_json)
+
+
 def plan_mod(module_json: str, modify: str, args_json: str) -> tuple[str, list[Any]] | None:
     return _get_planner().plan_mod(module_json, modify, args_json)
 
@@ -280,6 +310,7 @@ __all__ = [
     "RpcqlMysqlError",
     "introspect_sql",
     "plan_query",
+    "plan_query_value_json",
     "plan_mod",
     "qmark_to_pyformat",
     "verify_schema",

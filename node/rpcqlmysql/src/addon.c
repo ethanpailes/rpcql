@@ -131,6 +131,10 @@ static napi_value fn_plan_query_json(napi_env env, napi_callback_info info) {
     return invoke_plan(env, info, rpcql_mysql_plan_query_json);
 }
 
+static napi_value fn_plan_query_value_json(napi_env env, napi_callback_info info) {
+    return invoke_plan(env, info, rpcql_mysql_plan_query_value_json);
+}
+
 static napi_value fn_plan_mod_json(napi_env env, napi_callback_info info) {
     return invoke_plan(env, info, rpcql_mysql_plan_mod_json);
 }
@@ -166,6 +170,7 @@ static napi_value init(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
         {"moduleLoad", NULL, fn_module_load, NULL, NULL, NULL, napi_default, NULL},
         {"planQueryJson", NULL, fn_plan_query_json, NULL, NULL, NULL, napi_default, NULL},
+        {"planQueryValueJson", NULL, fn_plan_query_value_json, NULL, NULL, NULL, napi_default, NULL},
         {"planModJson", NULL, fn_plan_mod_json, NULL, NULL, NULL, napi_default, NULL},
         {"verifySchemaJson", NULL, fn_verify_schema_json, NULL, NULL, NULL, napi_default, NULL},
         {"introspectSql", NULL, fn_introspect_sql, NULL, NULL, NULL, napi_default, NULL},

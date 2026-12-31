@@ -26,6 +26,8 @@ pub(super) struct PyImports {
     pub from: BTreeMap<String, BTreeSet<String>>,
     /// Relative imports rendered one per line (e.g. `from . import foo as _rpcql_mod_foo`).
     pub relative: BTreeSet<String>,
+    /// Foreign non-root module paths referenced during generation.
+    pub foreign_modules: BTreeSet<Vec<String>>,
     /// Root-module Python type names referenced from a submodule.
     pub root_types: BTreeSet<String>,
 }
@@ -50,6 +52,10 @@ impl PyImports {
 
     pub(super) fn add_relative(&mut self, line: String) {
         self.relative.insert(line);
+    }
+
+    pub(super) fn add_foreign_module(&mut self, module: &[String]) {
+        self.foreign_modules.insert(module.to_vec());
     }
 
     pub(super) fn add_root_type(&mut self, py_name: &str) {
@@ -220,6 +226,7 @@ fn generate_module(
     let mut imports = PyImports::default();
     let mut type_vars = BTreeSet::new();
     let mut needs_json_helper = false;
+    let mut decoders = PyDecoders::default();
     let mut body = String::new();
 
     if import_shared_module {
@@ -239,8 +246,14 @@ fn generate_module(
     }
 
     for st in &ctx.interface.structs {
-        needs_json_helper = true;
-        emit_struct(&mut body, st, ctx, &mut imports, &mut type_vars)?;
+        emit_struct(
+            &mut body,
+            st,
+            ctx,
+            &mut imports,
+            &mut type_vars,
+            &mut needs_json_helper,
+        )?;
     }
 
     for en in &ctx.interface.enums {
@@ -255,6 +268,9 @@ fn generate_module(
     }
 
     for q in &ctx.interface.queries {
+        if q.return_type.is_some() {
+            continue;
+        }
         let row_name = row_class_name(&q.name);
         let doc = format!("Output row for query `{}`.", q.name);
         emit_row_class(&mut body, &row_name, &doc, &q.returns.fields, ctx, &mut imports)?;
@@ -276,6 +292,7 @@ fn generate_module(
                 ctx,
                 &mut imports,
                 &mut needs_json_helper,
+                &mut decoders,
             )?,
             "sqlite" => sqlite::emit_client(
                 &mut body,
@@ -283,6 +300,7 @@ fn generate_module(
                 ctx,
                 &mut imports,
                 &mut needs_json_helper,
+                &mut decoders,
             )?,
             "mysql" => mysql::emit_client(
                 &mut body,
@@ -290,8 +308,21 @@ fn generate_module(
                 ctx,
                 &mut imports,
                 &mut needs_json_helper,
+                &mut decoders,
             )?,
             other => return Err(format!("unsupported dialect `{other}` for Python backend")),
+        }
+    }
+
+    emit_decoders(&mut body, &mut decoders, ctx, &mut imports)?;
+
+    for target in std::mem::take(&mut imports.foreign_modules) {
+        if let Some((last, parent)) = target.split_last() {
+            let parent_dotted = parent.join(".");
+            let alias = foreign_mod_alias(&target);
+            imports.add_relative(format!(
+                "from {dots}{parent_dotted} import {last} as {alias}"
+            ));
         }
     }
 
@@ -363,9 +394,13 @@ fn emit_struct(
     ctx: &GenContext<'_>,
     imports: &mut PyImports,
     type_vars: &mut BTreeSet<String>,
+    needs_json_helper: &mut bool,
 ) -> Result<(), String> {
     imports.add_from("dataclasses", "dataclass");
-    imports.add_from("typing", "Any");
+    if !st.output_only {
+        *needs_json_helper = true;
+        imports.add_from("typing", "Any");
+    }
     let name = py_ident(&to_pascal_case(&st.name));
     let generic_base = if st.type_params.is_empty() {
         String::new()
@@ -389,6 +424,14 @@ fn emit_struct(
         let ty_str = format_py_type(&f.ty, ctx, imports)?;
         let _ = writeln!(out, "    {fname}: {ty_str}");
         emit_docstring(out, f.doc.as_deref(), "    ");
+    }
+
+    if st.output_only {
+        if st.fields.is_empty() && st.doc.is_none() {
+            out.push_str("    pass\n");
+        }
+        out.push_str("\n\n");
+        return Ok(());
     }
 
     if !st.fields.is_empty() || st.doc.is_some() {
@@ -420,11 +463,7 @@ fn emit_enum(
     type_vars: &mut BTreeSet<String>,
     needs_json_helper: &mut bool,
 ) -> Result<(), String> {
-    let is_all_unit = en.type_params.is_empty()
-        && en
-            .variants
-            .iter()
-            .all(|v| matches!(v.kind, InterfaceVariantKind::Unit));
+    let is_all_unit = is_all_unit_enum(en);
     let name = py_ident(&to_pascal_case(&en.name));
 
     if is_all_unit {
@@ -446,7 +485,9 @@ fn emit_enum(
         return Ok(());
     }
 
-    *needs_json_helper = true;
+    if !en.output_only {
+        *needs_json_helper = true;
+    }
     imports.add_from("dataclasses", "dataclass");
     imports.add_from("typing", "TypeAlias");
     for tp in &en.type_params {
@@ -518,28 +559,43 @@ fn emit_enum(
         emit_docstring(out, v.doc.as_deref(), "    ");
         match &v.kind {
             InterfaceVariantKind::Unit => {
-                if v.doc.is_some() {
-                    out.push('\n');
+                if en.output_only {
+                    if v.doc.is_none() {
+                        out.push_str("    pass\n");
+                    }
+                    out.push_str("\n\n");
+                } else {
+                    if v.doc.is_some() {
+                        out.push('\n');
+                    }
+                    out.push_str("    def _to_rpcql_json(self) -> str:\n");
+                    let _ = writeln!(out, "        return {:?}\n\n", v.name);
                 }
-                out.push_str("    def _to_rpcql_json(self) -> str:\n");
-                let _ = writeln!(out, "        return {:?}\n\n", v.name);
             }
             InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
-                imports.add_from("typing", "Any");
+                if !en.output_only {
+                    imports.add_from("typing", "Any");
+                }
                 if v.doc.is_some() {
                     out.push('\n');
                 }
                 let ty_str = format_py_type(&fields[0], ctx, imports)?;
-                let _ = writeln!(out, "    value: {ty_str}\n");
-                out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
-                let _ = writeln!(
-                    out,
-                    "        return {{{:?}: _to_rpcql_json(self.value)}}\n\n",
-                    v.name
-                );
+                if en.output_only {
+                    let _ = writeln!(out, "    value: {ty_str}\n\n");
+                } else {
+                    let _ = writeln!(out, "    value: {ty_str}\n");
+                    out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
+                    let _ = writeln!(
+                        out,
+                        "        return {{{:?}: _to_rpcql_json(self.value)}}\n\n",
+                        v.name
+                    );
+                }
             }
             InterfaceVariantKind::Tuple { fields } => {
-                imports.add_from("typing", "Any");
+                if !en.output_only {
+                    imports.add_from("typing", "Any");
+                }
                 if v.doc.is_some() && !fields.is_empty() {
                     out.push('\n');
                 }
@@ -547,22 +603,31 @@ fn emit_enum(
                     let ty_str = format_py_type(fty, ctx, imports)?;
                     let _ = writeln!(out, "    field{i}: {ty_str}");
                 }
-                if !fields.is_empty() || v.doc.is_some() {
-                    out.push('\n');
+                if en.output_only {
+                    if fields.is_empty() && v.doc.is_none() {
+                        out.push_str("    pass\n");
+                    }
+                    out.push_str("\n\n");
+                } else {
+                    if !fields.is_empty() || v.doc.is_some() {
+                        out.push('\n');
+                    }
+                    let items: Vec<String> = (0..fields.len())
+                        .map(|i| format!("_to_rpcql_json(self.field{i})"))
+                        .collect();
+                    out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
+                    let _ = writeln!(
+                        out,
+                        "        return {{{:?}: [{}]}}\n\n",
+                        v.name,
+                        items.join(", ")
+                    );
                 }
-                let items: Vec<String> = (0..fields.len())
-                    .map(|i| format!("_to_rpcql_json(self.field{i})"))
-                    .collect();
-                out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
-                let _ = writeln!(
-                    out,
-                    "        return {{{:?}: [{}]}}\n\n",
-                    v.name,
-                    items.join(", ")
-                );
             }
             InterfaceVariantKind::Struct { fields } => {
-                imports.add_from("typing", "Any");
+                if !en.output_only {
+                    imports.add_from("typing", "Any");
+                }
                 if v.doc.is_some() && !fields.is_empty() {
                     out.push('\n');
                 }
@@ -572,23 +637,30 @@ fn emit_enum(
                     let _ = writeln!(out, "    {fname}: {ty_str}");
                     emit_docstring(out, f.doc.as_deref(), "    ");
                 }
-                if !fields.is_empty() || v.doc.is_some() {
-                    out.push('\n');
-                }
-                out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
-                if fields.is_empty() {
-                    let _ = writeln!(out, "        return {{{:?}: {{}}}}\n\n", v.name);
-                } else {
-                    let _ = writeln!(out, "        return {{{:?}: {{", v.name);
-                    for f in fields {
-                        let fname = py_ident(&f.name);
-                        let _ = writeln!(
-                            out,
-                            "            {:?}: _to_rpcql_json(self.{fname}),",
-                            f.name
-                        );
+                if en.output_only {
+                    if fields.is_empty() && v.doc.is_none() {
+                        out.push_str("    pass\n");
                     }
-                    out.push_str("        }}\n\n");
+                    out.push_str("\n\n");
+                } else {
+                    if !fields.is_empty() || v.doc.is_some() {
+                        out.push('\n');
+                    }
+                    out.push_str("    def _to_rpcql_json(self) -> dict[str, Any]:\n");
+                    if fields.is_empty() {
+                        let _ = writeln!(out, "        return {{{:?}: {{}}}}\n\n", v.name);
+                    } else {
+                        let _ = writeln!(out, "        return {{{:?}: {{", v.name);
+                        for f in fields {
+                            let fname = py_ident(&f.name);
+                            let _ = writeln!(
+                                out,
+                                "            {:?}: _to_rpcql_json(self.{fname}),",
+                                f.name
+                            );
+                        }
+                        out.push_str("        }}\n\n");
+                    }
                 }
             }
         }
@@ -714,16 +786,7 @@ pub(super) fn format_py_type(
         }
         InterfaceType::Struct { module, name, args } | InterfaceType::Enum { module, name, args } => {
             let py_name = py_ident(&to_pascal_case(name));
-            let base = if module.as_slice() != ctx.current_module {
-                if module.is_empty() {
-                    imports.add_root_type(&py_name);
-                    format!("_rpcql_root_{py_name}")
-                } else {
-                    format!("{}.{py_name}", foreign_mod_alias(module))
-                }
-            } else {
-                py_name
-            };
+            let base = qualify_py_name(module, &py_name, ctx, imports);
             if args.is_empty() {
                 Ok(base)
             } else {
@@ -739,6 +802,525 @@ pub(super) fn format_py_type(
             "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
         ),
     }
+}
+
+fn is_all_unit_enum(en: &InterfaceEnum) -> bool {
+    en.type_params.is_empty()
+        && en
+            .variants
+            .iter()
+            .all(|v| matches!(v.kind, InterfaceVariantKind::Unit))
+}
+
+fn qualify_py_name(
+    module: &[String],
+    py_name: &str,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+) -> String {
+    if module != ctx.current_module {
+        if module.is_empty() {
+            imports.add_root_type(py_name);
+            format!("_rpcql_root_{py_name}")
+        } else {
+            imports.add_foreign_module(module);
+            format!("{}.{py_name}", foreign_mod_alias(module))
+        }
+    } else {
+        py_name.to_string()
+    }
+}
+
+fn python_scalar_type<'a>(name: &'a str, ctx: &'a GenContext<'_>) -> Result<&'a str, String> {
+    match ctx.interface.dialect.as_str() {
+        "postgres" => Ok(ctx.config.python_pg_scalar(name)),
+        "sqlite" => ctx.config.python_sqlite_scalar(name),
+        "mysql" => Ok(ctx.config.python_mysql_scalar(name)),
+        other => Err(format!("unsupported dialect `{other}`")),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PyDecoders {
+    needs_blob: bool,
+    needs_bytea: bool,
+    needs_opt: bool,
+    visited: BTreeSet<(bool, Vec<String>, String)>,
+    pending_structs: BTreeSet<(Vec<String>, String)>,
+    pending_enums: BTreeSet<(Vec<String>, String)>,
+    defs: BTreeMap<(bool, Vec<String>, String), String>,
+    var_counter: usize,
+}
+
+impl PyDecoders {
+    fn fresh_var(&mut self) -> String {
+        let n = self.var_counter;
+        self.var_counter += 1;
+        format!("_v{n}")
+    }
+
+    fn queue_struct(&mut self, module: &[String], name: &str) {
+        let key = (false, module.to_vec(), name.to_string());
+        if self.visited.insert(key) {
+            self.pending_structs.insert((module.to_vec(), name.to_string()));
+        }
+    }
+
+    fn queue_enum(&mut self, module: &[String], name: &str) {
+        let key = (true, module.to_vec(), name.to_string());
+        if self.visited.insert(key) {
+            self.pending_enums.insert((module.to_vec(), name.to_string()));
+        }
+    }
+
+    fn has_any(&self) -> bool {
+        self.needs_blob || self.needs_bytea || self.needs_opt || !self.defs.is_empty()
+    }
+}
+
+fn dec_fn_name(module: &[String], name: &str, ctx: &GenContext<'_>) -> String {
+    let py_name = py_ident(&to_pascal_case(name));
+    if module == ctx.current_module {
+        format!("_rpcql_dec_{py_name}")
+    } else if module.is_empty() {
+        format!("_rpcql_dec_r__{py_name}")
+    } else {
+        format!("_rpcql_dec_m_{}__{py_name}", module.join("_"))
+    }
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_identity_decode(ty: &InterfaceType, ctx: &GenContext<'_>) -> Result<bool, String> {
+    match ty {
+        InterfaceType::Unit => Ok(true),
+        InterfaceType::TypeParam { .. }
+        | InterfaceType::Struct { .. }
+        | InterfaceType::Enum { .. }
+        | InterfaceType::Tuple { .. } => Ok(false),
+        InterfaceType::Scalar { name } => {
+            let mapped = python_scalar_type(name, ctx)?;
+            Ok(!matches!(
+                (name.as_str(), mapped),
+                ("bool", "bool")
+                    | ("float8" | "real", "float")
+                    | ("blob", "bytes")
+                    | ("bytea", "bytes")
+            ))
+        }
+        InterfaceType::Maybe { inner } | InterfaceType::List { inner } => {
+            is_identity_decode(inner, ctx)
+        }
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+        ),
+    }
+}
+
+pub(super) fn decode_value_expr(
+    ty: &InterfaceType,
+    val: &str,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+    dec: &mut PyDecoders,
+) -> Result<String, String> {
+    dec.var_counter = 0;
+    decode_val(ty, val, ctx, imports, dec)
+}
+
+fn decode_val(
+    ty: &InterfaceType,
+    val: &str,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+    dec: &mut PyDecoders,
+) -> Result<String, String> {
+    match ty {
+        InterfaceType::Unit => Ok("None".to_string()),
+        InterfaceType::TypeParam { name } => Ok(format!("_dec_{name}({val})")),
+        InterfaceType::Scalar { name } => {
+            let mapped = python_scalar_type(name, ctx)?;
+            match (name.as_str(), mapped) {
+                ("bool", "bool") => Ok(format!("bool({val})")),
+                ("float8" | "real", "float") => Ok(format!("float({val})")),
+                ("blob", "bytes") => {
+                    dec.needs_blob = true;
+                    Ok(format!("_rpcql_dec_blob({val})"))
+                }
+                ("bytea", "bytes") => {
+                    dec.needs_bytea = true;
+                    Ok(format!("_rpcql_dec_bytea({val})"))
+                }
+                _ => Ok(val.to_string()),
+            }
+        }
+        InterfaceType::Maybe { inner } => {
+            if is_identity_decode(inner, ctx)? {
+                Ok(val.to_string())
+            } else {
+                dec.needs_opt = true;
+                let inner_fn = decode_fn(inner, ctx, imports, dec)?;
+                Ok(format!("_rpcql_dec_opt({val}, {inner_fn})"))
+            }
+        }
+        InterfaceType::List { inner } => {
+            if is_identity_decode(inner, ctx)? {
+                Ok(val.to_string())
+            } else {
+                let item = dec.fresh_var();
+                let inner_expr = decode_val(inner, &item, ctx, imports, dec)?;
+                Ok(format!("[{inner_expr} for {item} in {val}]"))
+            }
+        }
+        InterfaceType::Tuple { items } => {
+            if items.is_empty() {
+                return Ok("()".to_string());
+            }
+            let mut all_ident = true;
+            for it in items {
+                if !is_identity_decode(it, ctx)? {
+                    all_ident = false;
+                    break;
+                }
+            }
+            if all_ident {
+                return Ok(format!("tuple({val})"));
+            }
+            if is_simple_ident(val) {
+                let mut parts = Vec::with_capacity(items.len());
+                for (i, it) in items.iter().enumerate() {
+                    let elem = format!("{val}[{i}]");
+                    parts.push(decode_val(it, &elem, ctx, imports, dec)?);
+                }
+                if parts.len() == 1 {
+                    Ok(format!("({},)", parts[0]))
+                } else {
+                    Ok(format!("({})", parts.join(", ")))
+                }
+            } else {
+                let t = dec.fresh_var();
+                let mut parts = Vec::with_capacity(items.len());
+                for (i, it) in items.iter().enumerate() {
+                    let elem = format!("{t}[{i}]");
+                    parts.push(decode_val(it, &elem, ctx, imports, dec)?);
+                }
+                let tuple_lit = if parts.len() == 1 {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                };
+                Ok(format!("(lambda {t}: {tuple_lit})({val})"))
+            }
+        }
+        InterfaceType::Struct { module, name, args } => {
+            dec.queue_struct(module, name);
+            let fn_name = dec_fn_name(module, name, ctx);
+            if args.is_empty() {
+                Ok(format!("{fn_name}({val})"))
+            } else {
+                let arg_fns = args
+                    .iter()
+                    .map(|a| decode_fn(a, ctx, imports, dec))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("{fn_name}({val}, {})", arg_fns.join(", ")))
+            }
+        }
+        InterfaceType::Enum { module, name, args } => {
+            let en = ctx
+                .all_interface
+                .enums
+                .iter()
+                .find(|e| e.module == *module && e.name == *name)
+                .ok_or_else(|| {
+                    format!("unknown enum `{name}` in module `{}`", module.join("::"))
+                })?;
+            if is_all_unit_enum(en) {
+                let py_name = py_ident(&to_pascal_case(name));
+                let qual = qualify_py_name(module, &py_name, ctx, imports);
+                Ok(format!("{qual}({val})"))
+            } else {
+                dec.queue_enum(module, name);
+                let fn_name = dec_fn_name(module, name, ctx);
+                if args.is_empty() {
+                    Ok(format!("{fn_name}({val})"))
+                } else {
+                    let arg_fns = args
+                        .iter()
+                        .map(|a| decode_fn(a, ctx, imports, dec))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(format!("{fn_name}({val}, {})", arg_fns.join(", ")))
+                }
+            }
+        }
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+        ),
+    }
+}
+
+fn decode_fn(
+    ty: &InterfaceType,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+    dec: &mut PyDecoders,
+) -> Result<String, String> {
+    match ty {
+        InterfaceType::TypeParam { name } => Ok(format!("_dec_{name}")),
+        InterfaceType::Scalar { name } => {
+            let mapped = python_scalar_type(name, ctx)?;
+            match (name.as_str(), mapped) {
+                ("bool", "bool") => Ok("bool".to_string()),
+                ("float8" | "real", "float") => Ok("float".to_string()),
+                ("blob", "bytes") => {
+                    dec.needs_blob = true;
+                    Ok("_rpcql_dec_blob".to_string())
+                }
+                ("bytea", "bytes") => {
+                    dec.needs_bytea = true;
+                    Ok("_rpcql_dec_bytea".to_string())
+                }
+                _ => Ok("lambda _v: _v".to_string()),
+            }
+        }
+        InterfaceType::Struct { module, name, args } if args.is_empty() => {
+            dec.queue_struct(module, name);
+            Ok(dec_fn_name(module, name, ctx))
+        }
+        InterfaceType::Enum { module, name, args } if args.is_empty() => {
+            let en = ctx
+                .all_interface
+                .enums
+                .iter()
+                .find(|e| e.module == *module && e.name == *name)
+                .ok_or_else(|| {
+                    format!("unknown enum `{name}` in module `{}`", module.join("::"))
+                })?;
+            if is_all_unit_enum(en) {
+                let py_name = py_ident(&to_pascal_case(name));
+                Ok(qualify_py_name(module, &py_name, ctx, imports))
+            } else {
+                dec.queue_enum(module, name);
+                Ok(dec_fn_name(module, name, ctx))
+            }
+        }
+        _ => {
+            let p = dec.fresh_var();
+            let body = decode_val(ty, &p, ctx, imports, dec)?;
+            Ok(format!("lambda {p}: {body}"))
+        }
+    }
+}
+
+fn build_struct_decoder(
+    st: &InterfaceStruct,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+    dec: &mut PyDecoders,
+) -> Result<String, String> {
+    dec.var_counter = 0;
+    let fn_name = dec_fn_name(&st.module, &st.name, ctx);
+    let py_name = py_ident(&to_pascal_case(&st.name));
+    let qual = qualify_py_name(&st.module, &py_name, ctx, imports);
+    let mut params = vec!["v: Any".to_string()];
+    for tp in &st.type_params {
+        params.push(format!("_dec_{tp}: Any"));
+    }
+    let ret_ann = if st.type_params.is_empty() {
+        qual.as_str()
+    } else {
+        "Any"
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "def {fn_name}({}) -> {ret_ann}:", params.join(", "));
+    if st.fields.is_empty() {
+        let _ = writeln!(out, "    return {qual}()");
+    } else {
+        let _ = writeln!(out, "    return {qual}(");
+        for f in &st.fields {
+            let fname = py_ident(&f.name);
+            let access = format!("v[{:?}]", f.name);
+            let expr = decode_val(&f.ty, &access, ctx, imports, dec)?;
+            let _ = writeln!(out, "        {fname}={expr},");
+        }
+        out.push_str("    )\n");
+    }
+    Ok(out)
+}
+
+fn build_enum_decoder(
+    en: &InterfaceEnum,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+    dec: &mut PyDecoders,
+) -> Result<String, String> {
+    dec.var_counter = 0;
+    let fn_name = dec_fn_name(&en.module, &en.name, ctx);
+    let enum_py_name = py_ident(&to_pascal_case(&en.name));
+    let mut params = vec!["v: Any".to_string()];
+    for tp in &en.type_params {
+        params.push(format!("_dec_{tp}: Any"));
+    }
+    let ret_ann = if en.type_params.is_empty() {
+        qualify_py_name(&en.module, &enum_py_name, ctx, imports)
+    } else {
+        "Any".to_string()
+    };
+    let has_unit = en
+        .variants
+        .iter()
+        .any(|v| matches!(v.kind, InterfaceVariantKind::Unit));
+    let has_payload = en
+        .variants
+        .iter()
+        .any(|v| !matches!(v.kind, InterfaceVariantKind::Unit));
+
+    let mut out = String::new();
+    let _ = writeln!(out, "def {fn_name}({}) -> {ret_ann}:", params.join(", "));
+    if has_unit {
+        out.push_str("    if isinstance(v, str):\n");
+        for v in &en.variants {
+            if matches!(v.kind, InterfaceVariantKind::Unit) {
+                let vclass = py_ident(&format!("{enum_py_name}{}", to_pascal_case(&v.name)));
+                let qual_v = qualify_py_name(&en.module, &vclass, ctx, imports);
+                let _ = writeln!(out, "        if v == {:?}:", v.name);
+                let _ = writeln!(out, "            return {qual_v}()");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "        raise ValueError(f\"unknown {} variant: {{v!r}}\")",
+            en.name
+        );
+    }
+    if has_payload {
+        out.push_str("    if isinstance(v, dict):\n");
+        for v in &en.variants {
+            let vclass = py_ident(&format!("{enum_py_name}{}", to_pascal_case(&v.name)));
+            match &v.kind {
+                InterfaceVariantKind::Unit => {}
+                InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
+                    let qual_v = qualify_py_name(&en.module, &vclass, ctx, imports);
+                    let _ = writeln!(out, "        if {:?} in v:", v.name);
+                    let _ = writeln!(out, "            _p = v[{:?}]", v.name);
+                    let expr = decode_val(&fields[0], "_p", ctx, imports, dec)?;
+                    let _ = writeln!(out, "            return {qual_v}(value={expr})");
+                }
+                InterfaceVariantKind::Tuple { fields } if fields.is_empty() => {
+                    let qual_v = qualify_py_name(&en.module, &vclass, ctx, imports);
+                    let _ = writeln!(out, "        if {:?} in v:", v.name);
+                    let _ = writeln!(out, "            return {qual_v}()");
+                }
+                InterfaceVariantKind::Tuple { fields } => {
+                    let qual_v = qualify_py_name(&en.module, &vclass, ctx, imports);
+                    let _ = writeln!(out, "        if {:?} in v:", v.name);
+                    let _ = writeln!(out, "            _p = v[{:?}]", v.name);
+                    let mut args = Vec::with_capacity(fields.len());
+                    for (i, fty) in fields.iter().enumerate() {
+                        let elem = format!("_p[{i}]");
+                        let expr = decode_val(fty, &elem, ctx, imports, dec)?;
+                        args.push(format!("field{i}={expr}"));
+                    }
+                    let _ = writeln!(out, "            return {qual_v}({})", args.join(", "));
+                }
+                InterfaceVariantKind::Struct { fields } if fields.is_empty() => {
+                    let qual_v = qualify_py_name(&en.module, &vclass, ctx, imports);
+                    let _ = writeln!(out, "        if {:?} in v:", v.name);
+                    let _ = writeln!(out, "            return {qual_v}()");
+                }
+                InterfaceVariantKind::Struct { fields } => {
+                    let qual_v = qualify_py_name(&en.module, &vclass, ctx, imports);
+                    let _ = writeln!(out, "        if {:?} in v:", v.name);
+                    let _ = writeln!(out, "            _p = v[{:?}]", v.name);
+                    let _ = writeln!(out, "            return {qual_v}(");
+                    for f in fields {
+                        let fname = py_ident(&f.name);
+                        let access = format!("_p[{:?}]", f.name);
+                        let expr = decode_val(&f.ty, &access, ctx, imports, dec)?;
+                        let _ = writeln!(out, "                {fname}={expr},");
+                    }
+                    out.push_str("            )\n");
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "    raise ValueError(f\"invalid {} JSON: {{v!r}}\")",
+        en.name
+    );
+    Ok(out)
+}
+
+fn emit_decoders(
+    out: &mut String,
+    dec: &mut PyDecoders,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+) -> Result<(), String> {
+    loop {
+        if let Some((module, name)) = dec.pending_structs.pop_first() {
+            let st = ctx
+                .all_interface
+                .structs
+                .iter()
+                .find(|s| s.module == module && s.name == name)
+                .ok_or_else(|| {
+                    format!("unknown struct `{name}` in module `{}`", module.join("::"))
+                })?;
+            let def_src = build_struct_decoder(st, ctx, imports, dec)?;
+            dec.defs.insert((false, module, name), def_src);
+        } else if let Some((module, name)) = dec.pending_enums.pop_first() {
+            let en = ctx
+                .all_interface
+                .enums
+                .iter()
+                .find(|e| e.module == module && e.name == name)
+                .ok_or_else(|| {
+                    format!("unknown enum `{name}` in module `{}`", module.join("::"))
+                })?;
+            let def_src = build_enum_decoder(en, ctx, imports, dec)?;
+            dec.defs.insert((true, module, name), def_src);
+        } else {
+            break;
+        }
+    }
+
+    if !dec.has_any() {
+        return Ok(());
+    }
+    imports.add_from("typing", "Any");
+
+    if dec.needs_blob {
+        imports.add_alias("base64", "_base64");
+        out.push_str(concat!(
+            "def _rpcql_dec_blob(v: Any) -> bytes:\n",
+            "    return _base64.b64decode(v) if isinstance(v, str) else bytes(v)\n",
+            "\n\n",
+        ));
+    }
+    if dec.needs_bytea {
+        out.push_str(concat!(
+            "def _rpcql_dec_bytea(v: Any) -> bytes:\n",
+            "    if isinstance(v, str):\n",
+            "        return bytes.fromhex(v[2:] if v.startswith(\"\\\\x\") else v)\n",
+            "    return bytes(v)\n",
+            "\n\n",
+        ));
+    }
+    if dec.needs_opt {
+        out.push_str(concat!(
+            "def _rpcql_dec_opt(v: Any, fn: Any) -> Any:\n",
+            "    return None if v is None else fn(v)\n",
+            "\n\n",
+        ));
+    }
+    for def_src in dec.defs.values() {
+        out.push_str(def_src);
+        out.push_str("\n\n");
+    }
+    Ok(())
 }
 
 /// Converts `"uuid.UUID"` -> `import uuid` and returns `"uuid.UUID"`.

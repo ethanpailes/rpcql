@@ -73,6 +73,30 @@ func (planner *Planner) PlanQuery(moduleJSON, query string, argsJSON []byte) (st
 	return sqlText, params, err
 }
 
+// PlanQueryValueJSON evaluates a composite or single-row query's script phase and returns the
+// raw JSON plan `{"queries":[...],"template":...}`.
+func (planner *Planner) PlanQueryValueJSON(moduleJSON, query string, argsJSON []byte) ([]byte, error) {
+	planner.mu.Lock()
+	defer planner.mu.Unlock()
+
+	mod, err := planner.loadModuleLocked(moduleJSON)
+	if err != nil {
+		return nil, err
+	}
+	cQuery := C.CString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	cArgs := C.CString(string(argsJSON))
+	defer C.free(unsafe.Pointer(cArgs))
+
+	var cPlan *C.char
+	var cErr *C.char
+	if C.rpcql_mysql_plan_query_value_json(mod, cQuery, cArgs, &cPlan, &cErr) != 0 {
+		return nil, takeError(cErr)
+	}
+	defer C.rpcql_mysql_string_free(cPlan)
+	return []byte(C.GoString(cPlan)), nil
+}
+
 // PlanMod evaluates a modify's script phase. Returns ok=false for a dynamically empty no-op update.
 func (planner *Planner) PlanMod(moduleJSON, modify string, argsJSON []byte) (string, []any, bool, error) {
 	planner.mu.Lock()

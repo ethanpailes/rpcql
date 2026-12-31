@@ -2,6 +2,7 @@
 
 export interface Executor {
   queryJson(moduleJson: string, query: string, argsJson: string): string;
+  queryValueJson(moduleJson: string, query: string, argsJson: string): string;
   modCountJson(moduleJson: string, modify: string, argsJson: string): number;
   modRowsJson(moduleJson: string, modify: string, argsJson: string): string;
 }
@@ -11,6 +12,7 @@ export declare class Transaction implements Executor {
   rollback(): void;
   [Symbol.dispose](): void;
   queryJson(moduleJson: string, query: string, argsJson: string): string;
+  queryValueJson(moduleJson: string, query: string, argsJson: string): string;
   modCountJson(moduleJson: string, modify: string, argsJson: string): number;
   modRowsJson(moduleJson: string, modify: string, argsJson: string): string;
 }
@@ -21,6 +23,7 @@ export declare class Database implements Executor {
   beginImmediate(): Transaction;
   transaction<T>(fn: (tx: Transaction) => T): T;
   queryJson(moduleJson: string, query: string, argsJson: string): string;
+  queryValueJson(moduleJson: string, query: string, argsJson: string): string;
   modCountJson(moduleJson: string, modify: string, argsJson: string): number;
   modRowsJson(moduleJson: string, modify: string, argsJson: string): string;
   close(): void;

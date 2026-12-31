@@ -1,6 +1,7 @@
 use super::{
-    emit_kdoc, emit_module_json_val, format_params_sig, kotlin_string_literal, kt_ident,
-    kt_param_ident, row_class_name, to_camel_case, KotlinModuleCtx,
+    emit_json_parser, emit_kdoc, emit_module_json_val, format_kt_type, format_params_sig,
+    kotlin_string_literal, kt_ident, kt_param_ident, row_class_name, to_camel_case,
+    KotlinModuleCtx, ValueDecoderCollector, ValueDialect,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -38,12 +39,21 @@ pub(super) fn emit_client(
     }
 
     let has_ops = !ctx.interface.queries.is_empty() || !ctx.interface.modifications.is_empty();
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
+    let mut value_decoders = ValueDecoderCollector::new(ValueDialect::Mysql);
     *needs_json_writer = true;
     imports.insert("java.sql.Connection".to_string());
     imports.insert("rpcqlmysql.Planner".to_string());
     if has_ops {
         imports.insert("java.sql.PreparedStatement".to_string());
         imports.insert("java.sql.Types".to_string());
+    }
+    if has_value_queries {
+        imports.insert("java.sql.ResultSet".to_string());
+        imports.insert("java.sql.SQLException".to_string());
+        imports.insert("java.util.Base64".to_string());
+        value_decoders.needs.as_list = true;
+        value_decoders.needs.as_map = true;
     }
 
     out.push_str(concat!(
@@ -70,6 +80,28 @@ pub(super) fn emit_client(
     ));
 
     for q in &ctx.interface.queries {
+        if let Some(rt) = &q.return_type {
+            emit_kdoc(out, q.doc.as_deref(), "    ");
+            let sig = format_params_sig(&q.params, ctx, mod_ctx)?;
+            let method = kt_ident(&to_camel_case(&q.name));
+            let ret_ty = format_kt_type(rt, ctx, mod_ctx)?;
+            let decode_expr = value_decoders.decode_root_expr(rt, "_rpcqlVal", ctx, mod_ctx)?;
+            let _ = writeln!(out, "    fun {method}({sig}): {ret_ty} {{");
+            emit_args_json(out, &q.params);
+            let _ = writeln!(
+                out,
+                "        val _rpcqlPlanRaw = Planner.planQueryValueJson(MODULE_JSON, {}, _rpcqlArgs)",
+                kotlin_string_literal(&q.runtime_name())
+            );
+            let _ = writeln!(
+                out,
+                "        val _rpcqlVal = _rpcqlExecValuePlan(conn, {}, _rpcqlPlanRaw)",
+                kotlin_string_literal(&q.name)
+            );
+            let _ = writeln!(out, "        return {decode_expr}");
+            out.push_str("    }\n\n");
+            continue;
+        }
         emit_kdoc(out, q.doc.as_deref(), "    ");
         let sig = format_params_sig(&q.params, ctx, mod_ctx)?;
         let method = kt_ident(&to_camel_case(&q.name));
@@ -140,6 +172,103 @@ pub(super) fn emit_client(
             "                    else -> ps.setObject(pos, value)\n",
             "                }\n",
             "            }\n",
+            "        }\n\n",
+        ));
+    }
+
+    if has_value_queries {
+        emit_json_parser(companion, false, true);
+        value_decoders.emit(companion, ctx, mod_ctx, imports, needs_json_writer)?;
+        companion.push_str(concat!(
+            "        fun _rpcqlDecodePlanParams(rawParams: List<Any?>): List<Any?> {\n",
+            "            val out = ArrayList<Any?>(rawParams.size)\n",
+            "            for (item in rawParams) {\n",
+            "                val param = _rpcqlAsMap(item)\n",
+            "                when (param[\"kind\"] as String) {\n",
+            "                    \"null\" -> out.add(null)\n",
+            "                    \"blob\" -> out.add(Base64.getDecoder().decode(param[\"value\"] as String))\n",
+            "                    \"int\" -> out.add((param[\"value\"] as Number).toLong())\n",
+            "                    \"float8\" -> out.add((param[\"value\"] as Number).toDouble())\n",
+            "                    else -> out.add(param[\"value\"])\n",
+            "                }\n",
+            "            }\n",
+            "            return out\n",
+            "        }\n\n",
+            "        fun _rpcqlReadRowMap(rs: ResultSet): Map<String, Any?> {\n",
+            "            val meta = rs.metaData\n",
+            "            val count = meta.columnCount\n",
+            "            val row = LinkedHashMap<String, Any?>(count)\n",
+            "            for (c in 1..count) {\n",
+            "                val label = meta.getColumnLabel(c)\n",
+            "                val raw = rs.getObject(c)\n",
+            "                if (raw == null) {\n",
+            "                    row[label] = null\n",
+            "                    continue\n",
+            "                }\n",
+            "                val typeName = meta.getColumnTypeName(c)\n",
+            "                val sqlType = meta.getColumnType(c)\n",
+            "                row[label] = when {\n",
+            "                    typeName.equals(\"JSON\", ignoreCase = true) && raw is String -> JsonParser(raw).parseValue()\n",
+            "                    sqlType == Types.DECIMAL || sqlType == Types.NUMERIC -> rs.getString(c)\n",
+            "                    raw is ByteArray -> raw\n",
+            "                    raw is Boolean -> raw\n",
+            "                    raw is Number -> raw\n",
+            "                    raw is String -> raw\n",
+            "                    else -> rs.getString(c)\n",
+            "                }\n",
+            "            }\n",
+            "            return row\n",
+            "        }\n\n",
+            "        fun _rpcqlSpliceTemplate(tpl: Any?, slots: List<Any?>): Any? {\n",
+            "            if (tpl is Map<*, *>) {\n",
+            "                if (tpl.size == 1 && tpl.containsKey(\"\\$rpcql_rel\")) {\n",
+            "                    val idx = (tpl[\"\\$rpcql_rel\"] as Number).toInt()\n",
+            "                    return slots[idx]\n",
+            "                }\n",
+            "                val out = LinkedHashMap<String, Any?>(tpl.size)\n",
+            "                for ((k, v) in tpl) {\n",
+            "                    out[k as String] = _rpcqlSpliceTemplate(v, slots)\n",
+            "                }\n",
+            "                return out\n",
+            "            }\n",
+            "            if (tpl is List<*>) {\n",
+            "                return tpl.map { _rpcqlSpliceTemplate(it, slots) }\n",
+            "            }\n",
+            "            return tpl\n",
+            "        }\n\n",
+            "        fun _rpcqlExecValuePlan(conn: Connection, queryName: String, planRaw: String): Any? {\n",
+            "            val plan = _rpcqlAsMap(JsonParser(planRaw).parseValue())\n",
+            "            val queries = _rpcqlAsList(plan[\"queries\"])\n",
+            "            val slots = ArrayList<Any?>(queries.size)\n",
+            "            for (qItem in queries) {\n",
+            "                val qObj = _rpcqlAsMap(qItem)\n",
+            "                val sqlObj = _rpcqlAsMap(qObj[\"sql\"])\n",
+            "                val sql = sqlObj[\"sql\"] as String\n",
+            "                val params = _rpcqlDecodePlanParams(_rpcqlAsList(sqlObj[\"params\"]))\n",
+            "                val cardinality = qObj[\"cardinality\"] as String\n",
+            "                val rows = ArrayList<Map<String, Any?>>()\n",
+            "                conn.prepareStatement(sql).use { ps ->\n",
+            "                    bindParams(ps, params)\n",
+            "                    ps.executeQuery().use { rs ->\n",
+            "                        while (rs.next()) {\n",
+            "                            rows.add(_rpcqlReadRowMap(rs))\n",
+            "                        }\n",
+            "                    }\n",
+            "                }\n",
+            "                val slotVal: Any? = when (cardinality) {\n",
+            "                    \"many\" -> rows\n",
+            "                    \"optional\" -> rows.firstOrNull()\n",
+            "                    \"one\" -> {\n",
+            "                        if (rows.size != 1) {\n",
+            "                            throw SQLException(\"rpcql query `$queryName`: `one()` expected exactly 1 row, got ${rows.size}\")\n",
+            "                        }\n",
+            "                        rows[0]\n",
+            "                    }\n",
+            "                    else -> throw SQLException(\"rpcql query `$queryName`: unknown cardinality `$cardinality`\")\n",
+            "                }\n",
+            "                slots.add(slotVal)\n",
+            "            }\n",
+            "            return _rpcqlSpliceTemplate(plan[\"template\"], slots)\n",
             "        }\n\n",
         ));
     }

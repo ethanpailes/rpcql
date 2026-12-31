@@ -1,5 +1,6 @@
 use super::{
-    PyImports, emit_docstring, format_params_sig, py_ident, py_param_ident, row_class_name,
+    PyDecoders, PyImports, decode_value_expr, emit_docstring, format_params_sig, format_py_type,
+    py_ident, py_param_ident, row_class_name,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -34,6 +35,7 @@ pub(super) fn emit_client(
     ctx: &GenContext<'_>,
     imports: &mut PyImports,
     needs_json_helper: &mut bool,
+    decoders: &mut PyDecoders,
 ) -> Result<(), String> {
     let driver = PyPgDriver::parse(ctx.driver)?;
     imports.add_from("typing", "Any");
@@ -90,6 +92,23 @@ pub(super) fn emit_client(
 
     for q in &ctx.interface.queries {
         let fn_name = q.pg_fn_name();
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                driver,
+                &schema_sql,
+                &q.name,
+                &fn_name,
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                imports,
+                needs_json_helper,
+                decoders,
+            )?;
+            continue;
+        }
         emit_rows_method(
             out,
             driver,
@@ -274,6 +293,87 @@ fn emit_rows_method(
         out.push_str("            for _rpcql_row in _rpcql_rows\n");
         out.push_str("        ]\n");
     }
+    Ok(())
+}
+
+enum PgStrFallback {
+    None,
+    Always,
+    JsonContainerOrQuoted,
+}
+
+fn pg_str_fallback(ty: &InterfaceType) -> PgStrFallback {
+    match ty.unwrap_maybe() {
+        InterfaceType::Scalar { name } => match name.as_str() {
+            "bool" | "int" | "float8" => PgStrFallback::Always,
+            _ => PgStrFallback::None,
+        },
+        InterfaceType::Enum { .. } => PgStrFallback::JsonContainerOrQuoted,
+        _ => PgStrFallback::Always,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    driver: PyPgDriver,
+    schema_sql: &str,
+    name: &str,
+    pg_fn_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+    needs_json_helper: &mut bool,
+    decoders: &mut PyDecoders,
+) -> Result<(), String> {
+    let (sig, placeholders, bind_exprs) =
+        prepare_params(params, ctx, imports, needs_json_helper)?;
+    let sql = format!(
+        "SELECT {schema_sql}.{}({})",
+        escape_percent(&quote_pg_ident(pg_fn_name)),
+        placeholders.join(", ")
+    );
+
+    let method = py_ident(name);
+    let ret_ty = format_py_type(return_type, ctx, imports)?;
+    let async_kw = if driver.is_async() { "async " } else { "" };
+    let await_kw = if driver.is_async() { "await " } else { "" };
+    let params_tuple = format_py_tuple(&bind_exprs);
+
+    out.push('\n');
+    let _ = writeln!(out, "    {async_kw}def {method}({sig}) -> {ret_ty}:");
+    emit_docstring(out, doc, "        ");
+    let sql_lit = serde_json::to_string(&sql).expect("string serialization is infallible");
+    let _ = writeln!(out, "        _rpcql_sql = {sql_lit}");
+    let _ = writeln!(out, "        {async_kw}with self._conn.cursor() as _rpcql_cur:");
+    let _ = writeln!(
+        out,
+        "            {await_kw}_rpcql_cur.execute(_rpcql_sql, {params_tuple})"
+    );
+    let _ = writeln!(out, "            _rpcql_row = {await_kw}_rpcql_cur.fetchone()");
+    out.push_str("        if _rpcql_row is None:\n");
+    let _ = writeln!(
+        out,
+        "            raise RuntimeError(\"rpcql query `{name}` returned no row\")"
+    );
+    out.push_str("        _rpcql_val = _rpcql_row[0]\n");
+    match pg_str_fallback(return_type) {
+        PgStrFallback::Always => {
+            imports.add_alias("json", "_json");
+            out.push_str("        if isinstance(_rpcql_val, str):\n");
+            out.push_str("            _rpcql_val = _json.loads(_rpcql_val)\n");
+        }
+        PgStrFallback::JsonContainerOrQuoted => {
+            imports.add_alias("json", "_json");
+            out.push_str("        if isinstance(_rpcql_val, str) and (_rpcql_val == \"null\" or _rpcql_val.startswith((\"{\", \"\\\"\"))):\n");
+            out.push_str("            _rpcql_val = _json.loads(_rpcql_val)\n");
+        }
+        PgStrFallback::None => {}
+    }
+    let decoded = decode_value_expr(return_type, "_rpcql_val", ctx, imports, decoders)?;
+    let _ = writeln!(out, "        return {decoded}");
     Ok(())
 }
 

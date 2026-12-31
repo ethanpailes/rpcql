@@ -126,6 +126,39 @@ pub unsafe extern "C" fn rpcql_mysql_plan_query_json(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rpcql_mysql_plan_query_value_json(
+    loaded: *const RpcqlMysqlModule,
+    query: *const c_char,
+    args_json: *const c_char,
+    out_plan_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard(out_err, || {
+        if out_plan_json.is_null() {
+            return Err("argument `out_plan_json` must not be null".to_string());
+        }
+        unsafe {
+            *out_plan_json = ptr::null_mut();
+        }
+        let loaded = unsafe { loaded.as_ref() }
+            .ok_or_else(|| "argument `mod` must not be null".to_string())?;
+        let query_name = unsafe { read_cstr(query, "query") }?;
+        let args_str = unsafe { read_cstr(args_json, "args_json") }?;
+        let parsed: serde_json::Value = serde_json::from_str(args_str)
+            .map_err(|e| format!("failed to parse args JSON: {e}"))?;
+
+        let planned = MysqlPlanner::new()
+            .plan_query_value_json(&loaded.module, query_name, &parsed)
+            .map_err(|e| e.to_string())?;
+        let wire = planned.to_json_wire()?;
+        let encoded = serde_json::to_string(&wire)
+            .map_err(|e| format!("failed to serialize plan JSON: {e}"))?;
+        unsafe { set_out_string(out_plan_json, encoded) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rpcql_mysql_plan_mod_json(
     loaded: *const RpcqlMysqlModule,
     modify: *const c_char,

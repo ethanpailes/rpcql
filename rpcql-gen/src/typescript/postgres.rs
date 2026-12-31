@@ -1,6 +1,6 @@
 use super::{
-    emit_jsdoc, format_params_sig, row_interface_name, to_camel_case, ts_param_ident, ts_prop_name,
-    ts_string_literal,
+    emit_jsdoc, format_params_sig, format_ts_type, row_interface_name, to_camel_case,
+    ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -12,6 +12,7 @@ pub(super) fn emit_client(
     client_name: &str,
     ctx: &GenContext<'_>,
     needs_json_helper: &mut bool,
+    decoder: &mut ValueDecoder,
 ) -> Result<(), String> {
     if ctx.driver != "pg" {
         return Err(format!(
@@ -42,17 +43,32 @@ pub(super) fn emit_client(
     let schema_sql = quote_pg_ident(ctx.pg_schema);
 
     for q in &ctx.interface.queries {
-        emit_rows_method(
-            out,
-            &schema_sql,
-            &q.name,
-            &q.pg_fn_name(),
-            q.doc.as_deref(),
-            &q.params,
-            &q.returns.fields,
-            ctx,
-            needs_json_helper,
-        )?;
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                &schema_sql,
+                &q.name,
+                &q.pg_fn_name(),
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                needs_json_helper,
+                decoder,
+            )?;
+        } else {
+            emit_rows_method(
+                out,
+                &schema_sql,
+                &q.name,
+                &q.pg_fn_name(),
+                q.doc.as_deref(),
+                &q.params,
+                &q.returns.fields,
+                ctx,
+                needs_json_helper,
+            )?;
+        }
     }
 
     for m in &ctx.interface.modifications {
@@ -142,6 +158,96 @@ fn prepare_params(
     }
 
     Ok((sig, placeholders, bind_exprs))
+}
+
+#[derive(Clone, Copy)]
+enum PgJsonbParseMode {
+    Strict,
+    Try,
+    None,
+}
+
+fn pg_jsonb_parse_mode(ty: &InterfaceType, ctx: &GenContext<'_>) -> PgJsonbParseMode {
+    match ty {
+        InterfaceType::Maybe { inner } => pg_jsonb_parse_mode(inner, ctx),
+        InterfaceType::Struct { .. }
+        | InterfaceType::List { .. }
+        | InterfaceType::Tuple { .. }
+        | InterfaceType::Unit
+        | InterfaceType::Record { .. }
+        | InterfaceType::Rel { .. } => PgJsonbParseMode::Strict,
+        InterfaceType::Scalar { name } => match ctx.config.ts_pg_scalar(name) {
+            "boolean" | "number" | "bigint" => PgJsonbParseMode::Strict,
+            "Uint8Array" if name == "bytea" => PgJsonbParseMode::Try,
+            _ => PgJsonbParseMode::None,
+        },
+        InterfaceType::Enum { .. } | InterfaceType::TypeParam { .. } => PgJsonbParseMode::Try,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    schema_sql: &str,
+    name: &str,
+    pg_fn_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    needs_json_helper: &mut bool,
+    decoder: &mut ValueDecoder,
+) -> Result<(), String> {
+    let (sig, placeholders, bind_exprs) = prepare_params(params, ctx, needs_json_helper)?;
+    let sql = format!(
+        "SELECT {schema_sql}.{}({}) AS _val",
+        quote_pg_ident(pg_fn_name),
+        placeholders.join(", ")
+    );
+
+    out.push('\n');
+    emit_jsdoc(out, doc, "  ");
+    let method = ts_prop_name(&to_camel_case(name));
+    let ret_ty = format_ts_type(return_type, ctx)?;
+    let _ = writeln!(out, "  async {method}({sig}): Promise<{ret_ty}> {{");
+    let _ = writeln!(out, "    const _rpcqlSql = {};", ts_string_literal(&sql));
+    let _ = writeln!(
+        out,
+        "    const _rpcqlRes = await this.#db.query(_rpcqlSql, [{}]);",
+        bind_exprs.join(", ")
+    );
+    out.push_str("    const _rpcqlRow = _rpcqlRes.rows[0];\n");
+    let _ = writeln!(
+        out,
+        "    if (_rpcqlRow === undefined) throw new Error({});",
+        ts_string_literal(&format!("rpcql query `{name}` returned no row"))
+    );
+    let decode_expr = decoder.decode_expr(return_type, "_rpcqlVal", ctx)?;
+    if decode_expr.contains("_rpcqlVal") {
+        match pg_jsonb_parse_mode(return_type, ctx) {
+            PgJsonbParseMode::Strict => {
+                out.push_str("    let _rpcqlVal: unknown = _rpcqlRow[\"_val\"];\n");
+                out.push_str(
+                    "    if (typeof _rpcqlVal === \"string\") _rpcqlVal = JSON.parse(_rpcqlVal);\n",
+                );
+            }
+            PgJsonbParseMode::Try => {
+                out.push_str("    let _rpcqlVal: unknown = _rpcqlRow[\"_val\"];\n");
+                out.push_str("    if (typeof _rpcqlVal === \"string\") {\n");
+                out.push_str("      try {\n");
+                out.push_str("        _rpcqlVal = JSON.parse(_rpcqlVal);\n");
+                out.push_str("      } catch {\n");
+                out.push_str("        // Value was already parsed by `pg`.\n");
+                out.push_str("      }\n");
+                out.push_str("    }\n");
+            }
+            PgJsonbParseMode::None => {
+                out.push_str("    const _rpcqlVal: unknown = _rpcqlRow[\"_val\"];\n");
+            }
+        }
+    }
+    let _ = writeln!(out, "    return {decode_expr};\n  }}");
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

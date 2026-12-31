@@ -1,6 +1,6 @@
 use super::{
-    emit_jsdoc, format_params_sig, row_interface_name, to_camel_case, ts_param_ident, ts_prop_name,
-    ts_string_literal,
+    emit_jsdoc, format_params_sig, format_ts_type, row_interface_name, to_camel_case,
+    ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -11,6 +11,7 @@ pub(super) fn emit_client(
     client_name: &str,
     ctx: &GenContext<'_>,
     needs_json_helper: &mut bool,
+    decoder: &mut ValueDecoder,
 ) -> Result<(), String> {
     if ctx.driver != "mysql2" {
         return Err(format!(
@@ -37,6 +38,9 @@ pub(super) fn emit_client(
         }
     }
 
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
+    let mut needs_splice = false;
+
     out.push_str(concat!(
         "/** Satisfied by `mysql2/promise` `Connection` and `Pool`. */\n",
         "export interface Queryable {\n",
@@ -46,6 +50,20 @@ pub(super) fn emit_client(
         "  readonly sql: string;\n",
         "  readonly params: readonly unknown[];\n",
         "}\n\n",
+    ));
+    if has_value_queries {
+        out.push_str(concat!(
+            "export interface PlannedQuerySlot {\n",
+            "  readonly sql: PlannedSql;\n",
+            "  readonly cardinality: \"many\" | \"optional\" | \"one\";\n",
+            "}\n\n",
+            "export interface PlannedQueryValue {\n",
+            "  readonly queries: readonly PlannedQuerySlot[];\n",
+            "  readonly template: unknown;\n",
+            "}\n\n",
+        ));
+    }
+    out.push_str(concat!(
         "export interface ColumnInfo {\n",
         "  readonly table: string;\n",
         "  readonly column: string;\n",
@@ -57,6 +75,13 @@ pub(super) fn emit_client(
         "export interface Planner {\n",
         "  introspectSql(): string;\n",
         "  planQuery(moduleJson: string, query: string, argsJson: string): PlannedSql;\n",
+    ));
+    if has_value_queries {
+        out.push_str(
+            "  planQueryValue(moduleJson: string, query: string, argsJson: string): PlannedQueryValue;\n",
+        );
+    }
+    out.push_str(concat!(
         "  planMod(moduleJson: string, modify: string, argsJson: string): PlannedSql | null;\n",
         "  verifySchema(moduleJson: string, columns: readonly ColumnInfo[]): void;\n",
         "}\n\n",
@@ -90,6 +115,21 @@ pub(super) fn emit_client(
     ));
 
     for q in &ctx.interface.queries {
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                &q.name,
+                &q.runtime_name(),
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                needs_json_helper,
+                decoder,
+                &mut needs_splice,
+            )?;
+            continue;
+        }
         out.push('\n');
         emit_jsdoc(out, q.doc.as_deref(), "  ");
         let sig = format_params_sig(&q.params, ctx)?;
@@ -137,6 +177,108 @@ pub(super) fn emit_client(
     }
 
     out.push_str("}\n\n");
+
+    if needs_splice {
+        out.push_str(concat!(
+            "function _rpcqlSpliceTemplate(tpl: unknown, slots: readonly unknown[]): unknown {\n",
+            "  if (Array.isArray(tpl)) {\n",
+            "    return tpl.map((item) => _rpcqlSpliceTemplate(item, slots));\n",
+            "  }\n",
+            "  if (typeof tpl === \"object\" && tpl !== null) {\n",
+            "    const obj = tpl as Record<string, unknown>;\n",
+            "    const keys = Object.keys(obj);\n",
+            "    if (keys.length === 1 && keys[0] === \"$rpcql_rel\" && typeof obj[\"$rpcql_rel\"] === \"number\") {\n",
+            "      const idx = obj[\"$rpcql_rel\"];\n",
+            "      if (idx < 0 || idx >= slots.length) {\n",
+            "        throw new Error(\"rpcql: missing materialized result for query slot \" + String(idx));\n",
+            "      }\n",
+            "      return slots[idx];\n",
+            "    }\n",
+            "    const out: Record<string, unknown> = {};\n",
+            "    for (const key of keys) {\n",
+            "      out[key] = _rpcqlSpliceTemplate(obj[key], slots);\n",
+            "    }\n",
+            "    return out;\n",
+            "  }\n",
+            "  return tpl;\n",
+            "}\n\n",
+        ));
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    name: &str,
+    runtime_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    needs_json_helper: &mut bool,
+    decoder: &mut ValueDecoder,
+    needs_splice: &mut bool,
+) -> Result<(), String> {
+    out.push('\n');
+    emit_jsdoc(out, doc, "  ");
+    let sig = format_params_sig(params, ctx)?;
+    let method = ts_prop_name(&to_camel_case(name));
+    let ret_ty = format_ts_type(return_type, ctx)?;
+    let _ = writeln!(out, "  async {method}({sig}): Promise<{ret_ty}> {{");
+    let args_expr = format_args_expr(params, needs_json_helper);
+    let _ = writeln!(
+        out,
+        "    const _rpcqlPlan = this.#planner.planQueryValue(_RPCQL_MODULE_JSON, {}, {args_expr});",
+        ts_string_literal(runtime_name)
+    );
+    let decode_expr = decoder.decode_expr(return_type, "_rpcqlVal", ctx)?;
+    let uses_val = decode_expr.contains("_rpcqlVal");
+    let one_err_prefix = ts_string_literal(&format!(
+        "rpcql query `{name}`: `one()` expected exactly 1 row, got "
+    ));
+    if uses_val {
+        out.push_str("    const _rpcqlSlots: unknown[] = [];\n");
+    }
+    out.push_str("    for (const _rpcqlSlot of _rpcqlPlan.queries) {\n");
+    out.push_str(
+        "      const [_rpcqlRaw] = await this.#db.query(_rpcqlSlot.sql.sql, _rpcqlSlot.sql.params);\n",
+    );
+    if uses_val {
+        out.push_str(
+            "      const _rpcqlRows = (_rpcqlRaw as readonly Record<string, unknown>[]).map((_rpcqlRow) => ({ ..._rpcqlRow }));\n",
+        );
+        out.push_str("      if (_rpcqlSlot.cardinality === \"many\") {\n");
+        out.push_str("        _rpcqlSlots.push(_rpcqlRows);\n");
+        out.push_str("      } else if (_rpcqlSlot.cardinality === \"optional\") {\n");
+        out.push_str("        _rpcqlSlots.push(_rpcqlRows.length > 0 ? _rpcqlRows[0] : null);\n");
+        out.push_str("      } else {\n");
+        out.push_str("        if (_rpcqlRows.length !== 1) {\n");
+        let _ = writeln!(
+            out,
+            "          throw new Error({one_err_prefix} + String(_rpcqlRows.length));"
+        );
+        out.push_str("        }\n");
+        out.push_str("        _rpcqlSlots.push(_rpcqlRows[0]);\n");
+        out.push_str("      }\n");
+    } else {
+        out.push_str("      const _rpcqlRows = _rpcqlRaw as readonly Record<string, unknown>[];\n");
+        out.push_str("      if (_rpcqlSlot.cardinality === \"one\" && _rpcqlRows.length !== 1) {\n");
+        let _ = writeln!(
+            out,
+            "        throw new Error({one_err_prefix} + String(_rpcqlRows.length));"
+        );
+        out.push_str("      }\n");
+    }
+    out.push_str("    }\n");
+    if uses_val {
+        *needs_splice = true;
+        out.push_str(
+            "    const _rpcqlVal = _rpcqlSpliceTemplate(_rpcqlPlan.template, _rpcqlSlots);\n",
+        );
+    }
+    let _ = writeln!(out, "    return {decode_expr};\n  }}");
     Ok(())
 }
 

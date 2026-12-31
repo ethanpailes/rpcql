@@ -187,8 +187,12 @@ impl RustBackend {
             out.push_str("}\n\n");
         }
 
-        // Emit per-query row structs.
+        // Emit per-query row structs for plain `rel R` queries (`return_type` queries already
+        // have any synthesized row structs in `ctx.interface.structs` from `normalize_interface`).
         for q in &ctx.interface.queries {
+            if q.return_type.is_some() {
+                continue;
+            }
             let row_name = row_struct_name(&q.name);
             let _ = writeln!(out, "/// Output row for query `{}`.", q.name);
             out.push_str(
@@ -323,7 +327,8 @@ pub(super) fn format_rust_type(
         }
         InterfaceType::TypeParam { name } => Ok(rust_ident(name)),
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
-            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+            "composite/single-row relation types must be normalized before Rust code generation"
+                .to_string(),
         ),
     }
 }
@@ -566,4 +571,127 @@ pub(super) fn make_raw_string_literal(s: &str) -> String {
         }
         hashes += 1;
     }
+}
+
+/// Returns true if `ty` transitively references the given scalar name.
+pub(super) fn type_contains_scalar(
+    ty: &InterfaceType,
+    scalar: &str,
+    all_interface: &InterfaceSchema,
+) -> bool {
+    let mut visited = HashSet::new();
+    type_contains_scalar_inner(ty, scalar, all_interface, &mut visited)
+}
+
+fn type_contains_scalar_inner(
+    ty: &InterfaceType,
+    scalar: &str,
+    all_interface: &InterfaceSchema,
+    visited: &mut HashSet<TypeKey>,
+) -> bool {
+    match ty {
+        InterfaceType::Scalar { name } => name == scalar,
+        InterfaceType::Maybe { inner } | InterfaceType::List { inner } => {
+            type_contains_scalar_inner(inner, scalar, all_interface, visited)
+        }
+        InterfaceType::Tuple { items } => items
+            .iter()
+            .any(|it| type_contains_scalar_inner(it, scalar, all_interface, visited)),
+        InterfaceType::Record { fields } | InterfaceType::Rel { row: fields, .. } => fields
+            .values()
+            .any(|f| type_contains_scalar_inner(f, scalar, all_interface, visited)),
+        InterfaceType::Struct { module, name, args } => {
+            if args
+                .iter()
+                .any(|a| type_contains_scalar_inner(a, scalar, all_interface, visited))
+            {
+                return true;
+            }
+            if !visited.insert((module.clone(), name.clone())) {
+                return false;
+            }
+            all_interface
+                .structs
+                .iter()
+                .find(|s| s.module == *module && s.name == *name)
+                .is_some_and(|s| {
+                    s.fields
+                        .iter()
+                        .any(|f| type_contains_scalar_inner(&f.ty, scalar, all_interface, visited))
+                })
+        }
+        InterfaceType::Enum { module, name, args } => {
+            if args
+                .iter()
+                .any(|a| type_contains_scalar_inner(a, scalar, all_interface, visited))
+            {
+                return true;
+            }
+            if !visited.insert((module.clone(), name.clone())) {
+                return false;
+            }
+            all_interface
+                .enums
+                .iter()
+                .find(|e| e.module == *module && e.name == *name)
+                .is_some_and(|e| {
+                    e.variants.iter().any(|v| match &v.kind {
+                        InterfaceVariantKind::Unit => false,
+                        InterfaceVariantKind::Tuple { fields } => fields.iter().any(|f| {
+                            type_contains_scalar_inner(f, scalar, all_interface, visited)
+                        }),
+                        InterfaceVariantKind::Struct { fields } => fields.iter().any(|f| {
+                            type_contains_scalar_inner(&f.ty, scalar, all_interface, visited)
+                        }),
+                    })
+                })
+        }
+        InterfaceType::Unit | InterfaceType::TypeParam { .. } => false,
+    }
+}
+
+/// Emits a self-contained standard base64 decoder (`__rpcql_decode_base64`) returning `Result<Vec<u8>, String>`.
+pub(super) fn emit_base64_decoder(out: &mut String) {
+    out.push_str(
+        "#[allow(dead_code, clippy::all)]\n\
+fn __rpcql_decode_base64(__input: &str) -> Result<Vec<u8>, String> {\n    \
+let __raw = __input.as_bytes();\n    \
+if __raw.len() % 4 != 0 {\n        \
+return Err(\"invalid base64 length\".to_string());\n    \
+}\n    \
+let mut __out = Vec::with_capacity(__raw.len() / 4 * 3);\n    \
+for __chunk in __raw.chunks_exact(4) {\n        \
+let mut __vals = [0u32; 4];\n        \
+let mut __pad = 0usize;\n        \
+for (__i, &__b) in __chunk.iter().enumerate() {\n            \
+if __b == b'=' {\n                \
+if __i < 2 || (__i == 2 && __chunk[3] != b'=') {\n                    \
+return Err(\"invalid base64 padding\".to_string());\n                \
+}\n                \
+__pad += 1;\n            \
+} else if __pad > 0 {\n                \
+return Err(\"invalid base64 padding\".to_string());\n            \
+} else {\n                \
+__vals[__i] = match __b {\n                    \
+b'A'..=b'Z' => (__b - b'A') as u32,\n                    \
+b'a'..=b'z' => (__b - b'a' + 26) as u32,\n                    \
+b'0'..=b'9' => (__b - b'0' + 52) as u32,\n                    \
+b'+' => 62,\n                    \
+b'/' => 63,\n                    \
+_ => return Err(format!(\"invalid base64 character `{}`\", __b as char)),\n                \
+};\n            \
+}\n        \
+}\n        \
+let __triple = (__vals[0] << 18) | (__vals[1] << 12) | (__vals[2] << 6) | __vals[3];\n        \
+__out.push(((__triple >> 16) & 0xff) as u8);\n        \
+if __pad < 2 {\n            \
+__out.push(((__triple >> 8) & 0xff) as u8);\n        \
+}\n        \
+if __pad < 1 {\n            \
+__out.push((__triple & 0xff) as u8);\n        \
+}\n    \
+}\n    \
+Ok(__out)\n\
+}\n\n",
+    );
 }

@@ -3,6 +3,16 @@ export interface PlannedSql {
   readonly params: unknown[];
 }
 
+export interface PlannedQuerySlot {
+  readonly sql: PlannedSql;
+  readonly cardinality: "many" | "optional" | "one";
+}
+
+export interface PlannedQueryValue {
+  readonly queries: readonly PlannedQuerySlot[];
+  readonly template: unknown;
+}
+
 export interface ColumnInfo {
   readonly table: string;
   readonly column: string;
@@ -13,5 +23,10 @@ export interface ColumnInfo {
 
 export declare function introspectSql(): string;
 export declare function planQuery(moduleJson: string, query: string, argsJson: string): PlannedSql;
+export declare function planQueryValue(
+  moduleJson: string,
+  query: string,
+  argsJson: string,
+): PlannedQueryValue;
 export declare function planMod(moduleJson: string, modify: string, argsJson: string): PlannedSql | null;
 export declare function verifySchema(moduleJson: string, columns: readonly ColumnInfo[]): void;

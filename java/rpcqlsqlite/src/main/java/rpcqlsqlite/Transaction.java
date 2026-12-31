@@ -36,6 +36,11 @@ public final class Transaction implements Executor, AutoCloseable {
     }
 
     @Override
+    public String queryValueJson(String moduleJson, String query, String argsJson) {
+        return database.queryValueJson(moduleJson, query, argsJson);
+    }
+
+    @Override
     public long modCountJson(String moduleJson, String modify, String argsJson) {
         return database.modCountJson(moduleJson, modify, argsJson);
     }

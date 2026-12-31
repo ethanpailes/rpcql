@@ -1,5 +1,6 @@
 use super::{
-    emit_doc, format_go_type, format_params_sig, row_struct_name, to_camel_case, to_pascal_case,
+    emit_decode_stmt, emit_doc, format_go_type, format_params_sig, row_struct_name, to_camel_case,
+    to_pascal_case, DecodeHelpers,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -29,6 +30,7 @@ pub(super) fn emit_client(
     client_name: &str,
     ctx: &GenContext<'_>,
     imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
 ) -> Result<(), String> {
     let driver = GoPgDriver::parse(ctx.driver)?;
     imports.insert("context".to_string());
@@ -66,8 +68,25 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
 
     for q in &ctx.interface.queries {
         emit_doc(out, q.doc.as_deref(), "");
-        let row_name = row_struct_name(&q.name);
         let pg_fn_name = q.pg_fn_name();
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                driver,
+                client_name,
+                &schema_sql,
+                &q.name,
+                &pg_fn_name,
+                &q.params,
+                rt,
+                ctx,
+                imports,
+                helpers,
+                &mut need_array_helper,
+            )?;
+            continue;
+        }
+        let row_name = row_struct_name(&q.name);
         emit_rows_method(
             out,
             driver,
@@ -232,6 +251,93 @@ fn prepare_params(
         }
     }
     Ok((sig, placeholders, prep_lines, bind_exprs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    driver: GoPgDriver,
+    client_name: &str,
+    schema_sql: &str,
+    name: &str,
+    pg_fn_name: &str,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
+    need_array_helper: &mut bool,
+) -> Result<(), String> {
+    let (sig, placeholders, prep_lines, bind_exprs) =
+        prepare_params(driver, params, ctx, imports, need_array_helper)?;
+    let sql = format!(
+        "SELECT {schema_sql}.{}({})",
+        quote_pg_ident(pg_fn_name),
+        placeholders.join(", ")
+    );
+    let method = to_pascal_case(name);
+    let is_unit = matches!(return_type, InterfaceType::Unit);
+    if is_unit {
+        let _ = writeln!(
+            out,
+            "func (c *{client_name}) {method}({}) error {{",
+            sig.join(", ")
+        );
+    } else {
+        let ret_ty = format_go_type(return_type, false, ctx, imports)?;
+        let _ = writeln!(
+            out,
+            "func (c *{client_name}) {method}({}) (zero {ret_ty}, err error) {{",
+            sig.join(", ")
+        );
+    }
+    for line in prep_lines {
+        let adjusted = if is_unit {
+            line.replace("return zero, err", "return err")
+        } else {
+            line
+        };
+        for sub in adjusted.lines() {
+            let _ = writeln!(out, "\t{sub}");
+        }
+    }
+    let query_row_fn = match driver {
+        GoPgDriver::Pgx => "QueryRow",
+        GoPgDriver::DatabaseSql => "QueryRowContext",
+    };
+    let args_part = if bind_exprs.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", bind_exprs.join(", "))
+    };
+    let _ = writeln!(out, "\tconst querySQL = {sql:?}");
+    out.push_str("\tvar raw []byte\n");
+    if is_unit {
+        let _ = writeln!(
+            out,
+            "\tif err := c.db.{query_row_fn}(ctx, querySQL{args_part}).Scan(&raw); err != nil {{\n\t\treturn err\n\t}}\n\treturn nil\n}}\n"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\tif err := c.db.{query_row_fn}(ctx, querySQL{args_part}).Scan(&raw); err != nil {{\n\t\treturn zero, err\n\t}}"
+        );
+        let mut counter = 0usize;
+        emit_decode_stmt(
+            out,
+            "\t",
+            "raw",
+            "out",
+            return_type,
+            "zero",
+            ctx,
+            imports,
+            helpers,
+            &mut counter,
+        )?;
+        out.push_str("\treturn out, nil\n}\n\n");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

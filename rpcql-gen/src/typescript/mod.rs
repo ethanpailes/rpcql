@@ -10,7 +10,7 @@ use crate::interface::{
     InterfaceEnum, InterfaceField, InterfaceModReturn, InterfaceStruct, InterfaceType,
     InterfaceVariantKind,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -120,6 +120,8 @@ fn generate_module(
     skip_client_if_no_entries: bool,
 ) -> Result<String, String> {
     let mut needs_json_helper = false;
+    let mut decoder = ValueDecoder::new();
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
     let mut body = String::new();
 
     for st in &ctx.interface.structs {
@@ -131,6 +133,9 @@ fn generate_module(
     }
 
     for q in &ctx.interface.queries {
+        if q.return_type.is_some() {
+            continue;
+        }
         let row_name = row_interface_name(&q.name);
         let doc = format!("Output row for query `{}`.", q.name);
         emit_row_interface(&mut body, &row_name, &doc, &q.returns.fields, ctx)?;
@@ -157,17 +162,74 @@ fn generate_module(
         };
 
         match ctx.interface.dialect.as_str() {
-            "postgres" => {
-                postgres::emit_client(&mut body, &client_name, ctx, &mut needs_json_helper)?
-            }
-            "sqlite" => sqlite::emit_client(&mut body, &client_name, ctx, &mut needs_json_helper)?,
-            "mysql" => mysql::emit_client(&mut body, &client_name, ctx, &mut needs_json_helper)?,
+            "postgres" => postgres::emit_client(
+                &mut body,
+                &client_name,
+                ctx,
+                &mut needs_json_helper,
+                &mut decoder,
+            )?,
+            "sqlite" => sqlite::emit_client(
+                &mut body,
+                &client_name,
+                ctx,
+                &mut needs_json_helper,
+                &mut decoder,
+            )?,
+            "mysql" => mysql::emit_client(
+                &mut body,
+                &client_name,
+                ctx,
+                &mut needs_json_helper,
+                &mut decoder,
+            )?,
             other => {
                 return Err(format!(
                     "unsupported dialect `{other}` for TypeScript backend"
                 ));
             }
         }
+    }
+
+    if has_value_queries {
+        decoder.emit_type_decoders(&mut body, ctx)?;
+    }
+
+    if decoder.needs_base64 {
+        body.push_str(concat!(
+            "function _rpcqlDecodeBase64(value: string): Uint8Array {\n",
+            "  const bin = atob(value);\n",
+            "  const bytes = new Uint8Array(bin.length);\n",
+            "  for (let i = 0; i < bin.length; i++) {\n",
+            "    bytes[i] = bin.charCodeAt(i);\n",
+            "  }\n",
+            "  return bytes;\n",
+            "}\n\n",
+        ));
+    }
+
+    if decoder.needs_mysql_blob {
+        body.push_str(concat!(
+            "function _rpcqlDecodeBlob(value: unknown): Uint8Array {\n",
+            "  if (value instanceof Uint8Array) return value;\n",
+            "  return _rpcqlDecodeBase64(value as string);\n",
+            "}\n\n",
+        ));
+    }
+
+    if decoder.needs_hex {
+        body.push_str(concat!(
+            "function _rpcqlDecodeHex(value: unknown): Uint8Array {\n",
+            "  if (value instanceof Uint8Array) return value;\n",
+            "  const raw = String(value);\n",
+            "  const hex = raw.startsWith(\"\\\\x\") ? raw.slice(2) : raw;\n",
+            "  const bytes = new Uint8Array(hex.length / 2);\n",
+            "  for (let i = 0; i < bytes.length; i++) {\n",
+            "    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);\n",
+            "  }\n",
+            "  return bytes;\n",
+            "}\n\n",
+        ));
     }
 
     if needs_json_helper {
@@ -208,7 +270,8 @@ fn generate_module(
             ts_string_literal(rel)
         );
     }
-    let foreign = collect_foreign_modules(ctx.interface, ctx.current_module);
+    let mut foreign = collect_foreign_modules(ctx.interface, ctx.current_module);
+    foreign.extend(decoder.foreign_modules.iter().cloned());
     if !foreign.is_empty() {
         let owned_part;
         let part = match part {
@@ -459,6 +522,370 @@ pub(super) fn format_ts_type(ty: &InterfaceType, ctx: &GenContext<'_>) -> Result
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
             "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
         ),
+    }
+}
+
+pub(super) struct ValueDecoder {
+    pub(super) needs_base64: bool,
+    pub(super) needs_mysql_blob: bool,
+    pub(super) needs_hex: bool,
+    structs: BTreeSet<(Vec<String>, String)>,
+    enums: BTreeSet<(Vec<String>, String)>,
+    foreign_modules: BTreeSet<Vec<String>>,
+    next_var: usize,
+}
+
+impl ValueDecoder {
+    fn new() -> Self {
+        Self {
+            needs_base64: false,
+            needs_mysql_blob: false,
+            needs_hex: false,
+            structs: BTreeSet::new(),
+            enums: BTreeSet::new(),
+            foreign_modules: BTreeSet::new(),
+            next_var: 0,
+        }
+    }
+
+    fn fresh_var(&mut self, prefix: &str) -> String {
+        let id = self.next_var;
+        self.next_var += 1;
+        format!("{prefix}{id}")
+    }
+
+    pub(super) fn decode_expr(
+        &mut self,
+        ty: &InterfaceType,
+        expr: &str,
+        ctx: &GenContext<'_>,
+    ) -> Result<String, String> {
+        match ty {
+            InterfaceType::Unit => Ok("null".to_string()),
+            InterfaceType::TypeParam { name } => Ok(format!("_rpcqlDec_{name}({expr})")),
+            InterfaceType::Scalar { name } => {
+                let mapped = match ctx.interface.dialect.as_str() {
+                    "postgres" => ctx.config.ts_pg_scalar(name),
+                    "sqlite" => ctx.config.ts_sqlite_scalar(name)?,
+                    "mysql" => ctx.config.ts_mysql_scalar(name),
+                    other => return Err(format!("unsupported dialect `{other}`")),
+                };
+                match (ctx.interface.dialect.as_str(), name.as_str(), mapped) {
+                    ("sqlite", "blob", "Uint8Array") => {
+                        self.needs_base64 = true;
+                        Ok(format!("_rpcqlDecodeBase64({expr} as string)"))
+                    }
+                    ("mysql", "blob", "Uint8Array") => {
+                        self.needs_base64 = true;
+                        self.needs_mysql_blob = true;
+                        Ok(format!("_rpcqlDecodeBlob({expr})"))
+                    }
+                    ("postgres", "bytea", "Uint8Array") => {
+                        self.needs_hex = true;
+                        Ok(format!("_rpcqlDecodeHex({expr})"))
+                    }
+                    (_, _, "boolean") => Ok(format!("Boolean({expr})")),
+                    (_, _, "number") => Ok(format!("Number({expr})")),
+                    (_, _, "bigint") => Ok(format!("BigInt({expr} as number | string | bigint)")),
+                    (_, _, "string") => Ok(format!("String({expr})")),
+                    (_, _, "Date") => Ok(format!(
+                        "({expr} instanceof Date ? {expr} : new Date({expr} as string | number))"
+                    )),
+                    (_, _, "unknown") => Ok(expr.to_string()),
+                    (_, _, other) => Ok(format!("({expr} as {other})")),
+                }
+            }
+            InterfaceType::Maybe { inner } => {
+                if matches!(inner.as_ref(), InterfaceType::Unit) {
+                    return Ok("null".to_string());
+                }
+                let inner_expr = self.decode_expr(inner, expr, ctx)?;
+                Ok(format!(
+                    "({expr} === null || {expr} === undefined ? null : {inner_expr})"
+                ))
+            }
+            InterfaceType::List { inner } => {
+                let var = self.fresh_var("_rpcqlEl");
+                let inner_expr = self.decode_expr(inner, &var, ctx)?;
+                Ok(format!(
+                    "({expr} as readonly unknown[]).map(({var}) => {inner_expr})"
+                ))
+            }
+            InterfaceType::Tuple { items } => {
+                if items.is_empty() {
+                    return Ok("[]".to_string());
+                }
+                let var = self.fresh_var("_rpcqlTup");
+                let mut decoded = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let access = format!("{var}[{i}]");
+                    decoded.push(self.decode_expr(item, &access, ctx)?);
+                }
+                let ret_ty = format_ts_type(ty, ctx)?;
+                Ok(format!(
+                    "(({var}: readonly unknown[]): {ret_ty} => [{}])({expr} as readonly unknown[])",
+                    decoded.join(", ")
+                ))
+            }
+            InterfaceType::Struct { module, name, args } => {
+                self.structs.insert((module.clone(), name.clone()));
+                if module.as_slice() != ctx.current_module {
+                    self.foreign_modules.insert(module.clone());
+                }
+                let fn_name =
+                    type_decoder_name("_rpcqlDecodeStruct", module, name, ctx.current_module);
+                self.format_decoder_call(&fn_name, expr, args, ctx)
+            }
+            InterfaceType::Enum { module, name, args } => {
+                self.enums.insert((module.clone(), name.clone()));
+                if module.as_slice() != ctx.current_module {
+                    self.foreign_modules.insert(module.clone());
+                }
+                let fn_name =
+                    type_decoder_name("_rpcqlDecodeEnum", module, name, ctx.current_module);
+                self.format_decoder_call(&fn_name, expr, args, ctx)
+            }
+            InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+                "composite/single-row relation types are not yet supported by `rpcql-gen`"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn format_decoder_call(
+        &mut self,
+        fn_name: &str,
+        expr: &str,
+        args: &[InterfaceType],
+        ctx: &GenContext<'_>,
+    ) -> Result<String, String> {
+        let mut call_args = Vec::with_capacity(1 + args.len());
+        call_args.push(expr.to_string());
+        for arg in args {
+            let var = self.fresh_var("_rpcqlArg");
+            let arg_expr = self.decode_expr(arg, &var, ctx)?;
+            let arg_ty = format_ts_type(arg, ctx)?;
+            call_args.push(format!("({var}: unknown): {arg_ty} => {arg_expr}"));
+        }
+        Ok(format!("{fn_name}({})", call_args.join(", ")))
+    }
+
+    fn emit_type_decoders(&mut self, out: &mut String, ctx: &GenContext<'_>) -> Result<(), String> {
+        let mut emitted_structs: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
+        let mut emitted_enums: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
+        loop {
+            let pending_structs: Vec<_> = self
+                .structs
+                .difference(&emitted_structs)
+                .cloned()
+                .collect();
+            let pending_enums: Vec<_> = self.enums.difference(&emitted_enums).cloned().collect();
+            if pending_structs.is_empty() && pending_enums.is_empty() {
+                break;
+            }
+            for (module, name) in pending_structs {
+                emitted_structs.insert((module.clone(), name.clone()));
+                let st = ctx
+                    .all_interface
+                    .structs
+                    .iter()
+                    .find(|s| s.module == module && s.name == name)
+                    .ok_or_else(|| {
+                        format!(
+                            "unknown struct `{name}` in module `{}`",
+                            module.join("::")
+                        )
+                    })?;
+                self.emit_struct_decoder(out, st, ctx)?;
+            }
+            for (module, name) in pending_enums {
+                emitted_enums.insert((module.clone(), name.clone()));
+                let en = ctx
+                    .all_interface
+                    .enums
+                    .iter()
+                    .find(|e| e.module == module && e.name == name)
+                    .ok_or_else(|| {
+                        format!("unknown enum `{name}` in module `{}`", module.join("::"))
+                    })?;
+                self.emit_enum_decoder(out, en, ctx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_struct_decoder(
+        &mut self,
+        out: &mut String,
+        st: &InterfaceStruct,
+        ctx: &GenContext<'_>,
+    ) -> Result<(), String> {
+        let fn_name =
+            type_decoder_name("_rpcqlDecodeStruct", &st.module, &st.name, ctx.current_module);
+        let tp = fmt_type_params(&st.type_params);
+        let ret_ty = format_named_ts_type(&st.module, &st.name, &st.type_params, ctx);
+        let mut params = vec!["_rpcqlVal: unknown".to_string()];
+        for p in &st.type_params {
+            params.push(format!("_rpcqlDec_{p}: (_v: unknown) => {p}"));
+        }
+        let _ = writeln!(
+            out,
+            "function {fn_name}{tp}({}): {ret_ty} {{",
+            params.join(", ")
+        );
+        let err_msg = ts_string_literal(&format!("rpcql: expected object for struct `{}`", st.name));
+        let _ = writeln!(
+            out,
+            "  if (typeof _rpcqlVal !== \"object\" || _rpcqlVal === null || Array.isArray(_rpcqlVal)) throw new Error({err_msg});"
+        );
+        if st.fields.is_empty() {
+            out.push_str("  return {};\n}\n\n");
+            return Ok(());
+        }
+        out.push_str("  const _rpcqlObj = _rpcqlVal as Record<string, unknown>;\n");
+        out.push_str("  return {\n");
+        for f in &st.fields {
+            let prop = ts_prop_name(&f.name);
+            let access = format!("_rpcqlObj[{}]", ts_string_literal(&f.name));
+            let expr = self.decode_expr(&f.ty, &access, ctx)?;
+            let _ = writeln!(out, "    {prop}: {expr},");
+        }
+        out.push_str("  };\n}\n\n");
+        Ok(())
+    }
+
+    fn emit_enum_decoder(
+        &mut self,
+        out: &mut String,
+        en: &InterfaceEnum,
+        ctx: &GenContext<'_>,
+    ) -> Result<(), String> {
+        let fn_name =
+            type_decoder_name("_rpcqlDecodeEnum", &en.module, &en.name, ctx.current_module);
+        let tp = fmt_type_params(&en.type_params);
+        let ret_ty = format_named_ts_type(&en.module, &en.name, &en.type_params, ctx);
+        let mut params = vec!["_rpcqlVal: unknown".to_string()];
+        for p in &en.type_params {
+            params.push(format!("_rpcqlDec_{p}: (_v: unknown) => {p}"));
+        }
+        let _ = writeln!(
+            out,
+            "function {fn_name}{tp}({}): {ret_ty} {{",
+            params.join(", ")
+        );
+
+        let unit_variants: Vec<_> = en
+            .variants
+            .iter()
+            .filter(|v| matches!(v.kind, InterfaceVariantKind::Unit))
+            .collect();
+        if !unit_variants.is_empty() {
+            let conds: Vec<String> = unit_variants
+                .iter()
+                .map(|v| format!("_rpcqlVal === {}", ts_string_literal(&v.name)))
+                .collect();
+            let _ = writeln!(out, "  if ({}) return _rpcqlVal;", conds.join(" || "));
+        }
+
+        let payload_variants: Vec<_> = en
+            .variants
+            .iter()
+            .filter(|v| !matches!(v.kind, InterfaceVariantKind::Unit))
+            .collect();
+        if !payload_variants.is_empty() {
+            out.push_str(
+                "  if (typeof _rpcqlVal === \"object\" && _rpcqlVal !== null && !Array.isArray(_rpcqlVal)) {\n",
+            );
+            out.push_str("    const _rpcqlObj = _rpcqlVal as Record<string, unknown>;\n");
+            for v in payload_variants {
+                let vlit = ts_string_literal(&v.name);
+                let vprop = ts_prop_name(&v.name);
+                let _ = writeln!(
+                    out,
+                    "    if (Object.prototype.hasOwnProperty.call(_rpcqlObj, {vlit})) {{"
+                );
+                match &v.kind {
+                    InterfaceVariantKind::Unit => unreachable!(),
+                    InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
+                        let access = format!("_rpcqlObj[{vlit}]");
+                        let expr = self.decode_expr(&fields[0], &access, ctx)?;
+                        let _ = writeln!(out, "      return {{ {vprop}: {expr} }};");
+                    }
+                    InterfaceVariantKind::Tuple { fields } if fields.is_empty() => {
+                        let _ = writeln!(out, "      return {{ {vprop}: [] }};");
+                    }
+                    InterfaceVariantKind::Tuple { fields } => {
+                        let _ = writeln!(
+                            out,
+                            "      const _rpcqlTup = _rpcqlObj[{vlit}] as readonly unknown[];"
+                        );
+                        let mut parts = Vec::with_capacity(fields.len());
+                        for (i, fty) in fields.iter().enumerate() {
+                            let access = format!("_rpcqlTup[{i}]");
+                            parts.push(self.decode_expr(fty, &access, ctx)?);
+                        }
+                        let _ = writeln!(out, "      return {{ {vprop}: [{}] }};", parts.join(", "));
+                    }
+                    InterfaceVariantKind::Struct { fields } if fields.is_empty() => {
+                        let _ = writeln!(out, "      return {{ {vprop}: {{}} }};");
+                    }
+                    InterfaceVariantKind::Struct { fields } => {
+                        let _ = writeln!(
+                            out,
+                            "      const _rpcqlInner = _rpcqlObj[{vlit}] as Record<string, unknown>;"
+                        );
+                        let _ = writeln!(out, "      return {{ {vprop}: {{");
+                        for f in fields {
+                            let fprop = ts_prop_name(&f.name);
+                            let access = format!("_rpcqlInner[{}]", ts_string_literal(&f.name));
+                            let expr = self.decode_expr(&f.ty, &access, ctx)?;
+                            let _ = writeln!(out, "        {fprop}: {expr},");
+                        }
+                        out.push_str("      } };\n");
+                    }
+                }
+                out.push_str("    }\n");
+            }
+            out.push_str("  }\n");
+        }
+
+        let err_msg =
+            ts_string_literal(&format!("rpcql: unexpected enum variant for `{}`", en.name));
+        let _ = writeln!(out, "  throw new Error({err_msg});\n}}\n");
+        Ok(())
+    }
+}
+
+fn type_decoder_name(
+    prefix: &str,
+    module: &[String],
+    name: &str,
+    current_module: &[String],
+) -> String {
+    let pascal = ts_ident(&to_pascal_case(name));
+    if module == current_module {
+        format!("{prefix}_{pascal}")
+    } else {
+        format!("{prefix}_{}_{pascal}", foreign_mod_alias(module))
+    }
+}
+
+fn format_named_ts_type(
+    module: &[String],
+    name: &str,
+    type_params: &[String],
+    ctx: &GenContext<'_>,
+) -> String {
+    let local = ts_ident(&to_pascal_case(name));
+    let base = if module != ctx.current_module {
+        format!("{}.{local}", foreign_mod_alias(module))
+    } else {
+        local
+    };
+    if type_params.is_empty() {
+        base
+    } else {
+        format!("{base}<{}>", type_params.join(", "))
     }
 }
 

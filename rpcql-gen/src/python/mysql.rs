@@ -1,5 +1,6 @@
 use super::{
-    PyImports, emit_docstring, format_params_sig, py_ident, py_param_ident, row_class_name,
+    PyDecoders, PyImports, decode_value_expr, emit_docstring, format_params_sig, format_py_type,
+    py_ident, py_param_ident, row_class_name,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -11,6 +12,7 @@ pub(super) fn emit_client(
     ctx: &GenContext<'_>,
     imports: &mut PyImports,
     needs_json_helper: &mut bool,
+    decoders: &mut PyDecoders,
 ) -> Result<(), String> {
     if ctx.driver != "dbapi" {
         return Err(format!(
@@ -37,19 +39,27 @@ pub(super) fn emit_client(
         }
     }
 
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
     imports.add_from("collections.abc", "Sequence");
     imports.add_from("typing", "Any");
     imports.add_from("typing", "Protocol");
     imports.add_alias("rpcqlmysql", "_rpcqlmysql");
+    if has_value_queries {
+        imports.add_alias("base64", "_base64");
+        imports.add_alias("ctypes", "_ctypes");
+    }
     if !ctx.interface.queries.is_empty() || !ctx.interface.modifications.is_empty() {
         imports.add_alias("json", "_json");
     }
 
     let _ = writeln!(out, "{module_json_decl}\n\n");
 
+    out.push_str("class _Cursor(Protocol):\n");
+    out.push_str("    rowcount: int\n");
+    if has_value_queries {
+        out.push_str("    description: Sequence[Sequence[Any]] | None\n");
+    }
     out.push_str(concat!(
-        "class _Cursor(Protocol):\n",
-        "    rowcount: int\n",
         "\n",
         "    def execute(self, query: str, params: Any = None, /) -> Any: ...\n",
         "    def fetchall(self) -> Sequence[Sequence[Any]]: ...\n",
@@ -91,6 +101,22 @@ pub(super) fn emit_client(
         out.push('\n');
         let sig = format_params_sig(&q.params, ctx, imports)?;
         let method = py_ident(&q.name);
+        if let Some(rt) = &q.return_type {
+            let ret_ty = format_py_type(rt, ctx, imports)?;
+            let _ = writeln!(out, "    def {method}({sig}) -> {ret_ty}:");
+            emit_docstring(out, q.doc.as_deref(), "        ");
+            let args_expr = format_args_json(&q.params, needs_json_helper);
+            let _ = writeln!(out, "        _rpcql_args = {args_expr}");
+            let runtime_name = q.runtime_name();
+            let _ = writeln!(
+                out,
+                "        _rpcql_val = _rpcql_exec_value_query(self._conn, {:?}, {runtime_name:?}, _rpcql_args)",
+                q.name
+            );
+            let decoded = decode_value_expr(rt, "_rpcql_val", ctx, imports, decoders)?;
+            let _ = writeln!(out, "        return {decoded}");
+            continue;
+        }
         let row_name = row_class_name(&q.name);
         let _ = writeln!(out, "    def {method}({sig}) -> list[{row_name}]:");
         emit_docstring(out, q.doc.as_deref(), "        ");
@@ -146,6 +172,110 @@ pub(super) fn emit_client(
     }
 
     out.push_str("\n\n");
+    if has_value_queries {
+        out.push_str(concat!(
+            "def _rpcql_plan_query_value(\n",
+            "    module_json: str, query: str, args_json: str\n",
+            ") -> dict[str, Any]:\n",
+            "    fn = getattr(_rpcqlmysql, \"plan_query_value_json\", None)\n",
+            "    if fn is not None:\n",
+            "        raw = fn(module_json, query, args_json)\n",
+            "        return _json.loads(raw) if isinstance(raw, str) else raw\n",
+            "    planner = _rpcqlmysql._get_planner()\n",
+            "    lib = planner._lib\n",
+            "    with planner._lock:\n",
+            "        c_fn = lib.rpcql_mysql_plan_query_value_json\n",
+            "        if c_fn.argtypes is None:\n",
+            "            c_fn.argtypes = [\n",
+            "                _ctypes.c_void_p,\n",
+            "                _ctypes.c_char_p,\n",
+            "                _ctypes.c_char_p,\n",
+            "                _ctypes.POINTER(_ctypes.c_void_p),\n",
+            "                _ctypes.POINTER(_ctypes.c_void_p),\n",
+            "            ]\n",
+            "            c_fn.restype = _ctypes.c_int\n",
+            "        mod_ptr = planner._load_module_locked(module_json)\n",
+            "        plan_ptr = _ctypes.c_void_p()\n",
+            "        err_ptr = _ctypes.c_void_p()\n",
+            "        rc = c_fn(\n",
+            "            mod_ptr,\n",
+            "            query.encode(\"utf-8\"),\n",
+            "            args_json.encode(\"utf-8\"),\n",
+            "            _ctypes.byref(plan_ptr),\n",
+            "            _ctypes.byref(err_ptr),\n",
+            "        )\n",
+            "        if rc != 0:\n",
+            "            if plan_ptr.value:\n",
+            "                lib.rpcql_mysql_string_free(plan_ptr)\n",
+            "            msg = \"\"\n",
+            "            if err_ptr.value:\n",
+            "                try:\n",
+            "                    msg = _ctypes.string_at(err_ptr.value).decode(\"utf-8\")\n",
+            "                finally:\n",
+            "                    lib.rpcql_mysql_string_free(err_ptr)\n",
+            "            raise _rpcqlmysql.RpcqlMysqlError(msg or \"rpcqlmysql: unknown error\")\n",
+            "        try:\n",
+            "            raw = _ctypes.string_at(plan_ptr.value).decode(\"utf-8\") if plan_ptr.value else \"\"\n",
+            "        finally:\n",
+            "            if plan_ptr.value:\n",
+            "                lib.rpcql_mysql_string_free(plan_ptr)\n",
+            "    return _json.loads(raw)\n",
+            "\n\n",
+            "def _rpcql_decode_mysql_params(raw_params: list[dict[str, Any]]) -> list[Any]:\n",
+            "    params: list[Any] = []\n",
+            "    for item in raw_params:\n",
+            "        kind = item[\"kind\"]\n",
+            "        if kind == \"null\":\n",
+            "            params.append(None)\n",
+            "        elif kind == \"blob\":\n",
+            "            params.append(_base64.b64decode(item[\"value\"]))\n",
+            "        else:\n",
+            "            params.append(item[\"value\"])\n",
+            "    return params\n",
+            "\n\n",
+            "def _rpcql_splice_template(tpl: Any, slots: list[Any]) -> Any:\n",
+            "    if isinstance(tpl, dict):\n",
+            "        if len(tpl) == 1 and \"$rpcql_rel\" in tpl:\n",
+            "            idx = tpl[\"$rpcql_rel\"]\n",
+            "            if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(slots):\n",
+            "                return slots[idx]\n",
+            "        return {k: _rpcql_splice_template(v, slots) for k, v in tpl.items()}\n",
+            "    if isinstance(tpl, list):\n",
+            "        return [_rpcql_splice_template(item, slots) for item in tpl]\n",
+            "    return tpl\n",
+            "\n\n",
+            "def _rpcql_exec_value_query(\n",
+            "    conn: Connection, query_name: str, runtime_name: str, args_json: str\n",
+            ") -> Any:\n",
+            "    plan = _rpcql_plan_query_value(_RPCQL_MODULE_JSON, runtime_name, args_json)\n",
+            "    slots: list[Any] = []\n",
+            "    if plan[\"queries\"]:\n",
+            "        with conn.cursor() as cur:\n",
+            "            for slot in plan[\"queries\"]:\n",
+            "                sq = slot[\"sql\"]\n",
+            "                params = _rpcql_decode_mysql_params(sq[\"params\"])\n",
+            "                cur.execute(_rpcqlmysql.qmark_to_pyformat(sq[\"sql\"]), params)\n",
+            "                cols = [col[0] for col in (cur.description or ())]\n",
+            "                rows = [dict(zip(cols, row)) for row in cur.fetchall()]\n",
+            "                card = slot[\"cardinality\"]\n",
+            "                if card == \"many\":\n",
+            "                    slots.append(rows)\n",
+            "                elif card == \"optional\":\n",
+            "                    slots.append(rows[0] if rows else None)\n",
+            "                elif card == \"one\":\n",
+            "                    if len(rows) != 1:\n",
+            "                        raise ValueError(\n",
+            "                            f\"query `{query_name}`: `one()` expected exactly 1 row, got {len(rows)}\"\n",
+            "                        )\n",
+            "                    slots.append(rows[0])\n",
+            "                else:\n",
+            "                    raise ValueError(\n",
+            "                        f\"query `{query_name}`: unknown cardinality {card!r}\"\n",
+            "                    )\n",
+            "    return _rpcql_splice_template(plan[\"template\"], slots)\n",
+            "\n\n",
+        ));
+    }
     Ok(())
 }
 

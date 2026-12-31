@@ -161,6 +161,9 @@ fn generate_unit(
     }
 
     for q in &ctx.interface.queries {
+        if q.return_type.is_some() {
+            continue;
+        }
         let row_name = row_record_name(&q.name);
         let doc = format!("Output row for query {{@code {}}}.", q.name);
         emit_row_record(
@@ -501,6 +504,9 @@ fn emit_json_writer(
     ));
 
     for st in &ctx.all_interface.structs {
+        if st.output_only {
+            continue;
+        }
         let name = format_type_ref(&st.module, &st.name, ctx, layout);
         let wc = fmt_wildcards(st.type_params.len());
         let _ = writeln!(out, "        if (value instanceof {name}{wc} v) {{");
@@ -528,6 +534,9 @@ fn emit_json_writer(
     }
 
     for en in &ctx.all_interface.enums {
+        if en.output_only {
+            continue;
+        }
         let name = format_type_ref(&en.module, &en.name, ctx, layout);
         if is_unit_enum(en) {
             let _ = writeln!(
@@ -680,6 +689,808 @@ fn emit_json_writer(
         "        }\n",
         "        sb.append('\"');\n",
         "    }\n",
+    ));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Base64Mode {
+    None,
+    StringOnly,
+    StringOrBytes,
+}
+
+#[derive(Default)]
+pub(super) struct DecodeNeeds {
+    pub(super) base64: bool,
+    pub(super) bytea: bool,
+    pub(super) bool_unboxed: bool,
+    pub(super) bool_boxed: bool,
+    pub(super) long_boxed: bool,
+    pub(super) double_boxed: bool,
+    pub(super) int_boxed: bool,
+    pub(super) short_boxed: bool,
+    pub(super) byte_boxed: bool,
+    pub(super) float_boxed: bool,
+    pub(super) string_val: bool,
+    pub(super) json_string: bool,
+    pub(super) uuid: bool,
+    pub(super) list: bool,
+    pub(super) tuple: bool,
+    pub(super) function: bool,
+    pub(super) structs: BTreeSet<(Vec<String>, String)>,
+    pub(super) enums: BTreeSet<(Vec<String>, String)>,
+}
+
+fn next_var(counter: &mut usize) -> String {
+    let name = format!("_v{counter}");
+    *counter += 1;
+    name
+}
+
+fn decode_helper_name(kind: &str, module: &[String], name: &str) -> String {
+    let mut out = format!("_rpcqlDecode{kind}");
+    for seg in module {
+        out.push_str("__");
+        out.push_str(seg);
+    }
+    out.push_str("__");
+    out.push_str(name);
+    out
+}
+
+pub(super) fn format_decode_expr(
+    ty: &InterfaceType,
+    expr: &str,
+    boxed: bool,
+    ctx: &GenContext<'_>,
+    var_counter: &mut usize,
+    needs: &mut DecodeNeeds,
+) -> Result<String, String> {
+    match ty {
+        InterfaceType::Scalar { name } => {
+            let mapped = match ctx.interface.dialect.as_str() {
+                "postgres" => ctx.config.java_pg_scalar(name).to_string(),
+                "sqlite" => ctx.config.java_sqlite_scalar(name)?.to_string(),
+                "mysql" => ctx.config.java_mysql_scalar(name).to_string(),
+                other => return Err(format!("unsupported dialect `{other}`")),
+            };
+            let decoded = match (name.as_str(), mapped.as_str(), boxed) {
+                (_, "boolean", false) => {
+                    needs.bool_unboxed = true;
+                    format!("_rpcqlBool({expr})")
+                }
+                (_, "boolean", true) => {
+                    needs.bool_boxed = true;
+                    format!("_rpcqlAsBool({expr})")
+                }
+                (_, "long", false) => format!("((Number) {expr}).longValue()"),
+                (_, "long", true) => {
+                    needs.long_boxed = true;
+                    format!("_rpcqlAsLong({expr})")
+                }
+                (_, "int", false) => format!("((Number) {expr}).intValue()"),
+                (_, "int", true) => {
+                    needs.int_boxed = true;
+                    format!("_rpcqlAsInt({expr})")
+                }
+                (_, "short", false) => format!("((Number) {expr}).shortValue()"),
+                (_, "short", true) => {
+                    needs.short_boxed = true;
+                    format!("_rpcqlAsShort({expr})")
+                }
+                (_, "byte", false) => format!("((Number) {expr}).byteValue()"),
+                (_, "byte", true) => {
+                    needs.byte_boxed = true;
+                    format!("_rpcqlAsByte({expr})")
+                }
+                (_, "double", false) => format!("((Number) {expr}).doubleValue()"),
+                (_, "double", true) => {
+                    needs.double_boxed = true;
+                    format!("_rpcqlAsDouble({expr})")
+                }
+                (_, "float", false) => format!("((Number) {expr}).floatValue()"),
+                (_, "float", true) => {
+                    needs.float_boxed = true;
+                    format!("_rpcqlAsFloat({expr})")
+                }
+                ("bytea", "byte[]", _) => {
+                    needs.bytea = true;
+                    format!("decodeBytea({expr})")
+                }
+                (_, "byte[]", _) => {
+                    needs.base64 = true;
+                    format!("decodeBase64({expr})")
+                }
+                ("json" | "jsonb", "String", _) => {
+                    needs.json_string = true;
+                    format!("_rpcqlAsJsonString({expr})")
+                }
+                (_, "String", _) => {
+                    needs.string_val = true;
+                    format!("_rpcqlAsString({expr})")
+                }
+                (_, "java.util.UUID", _) => {
+                    needs.uuid = true;
+                    format!("_rpcqlAsUuid({expr})")
+                }
+                (_, other, _) => format!("({other}) {expr}"),
+            };
+            Ok(decoded)
+        }
+        InterfaceType::Maybe { inner } => {
+            format_decode_expr(inner, expr, true, ctx, var_counter, needs)
+        }
+        InterfaceType::Unit => Ok("(Void) null".to_string()),
+        InterfaceType::List { inner } => {
+            needs.list = true;
+            needs.function = true;
+            let v = next_var(var_counter);
+            let inner_expr = format_decode_expr(inner, &v, true, ctx, var_counter, needs)?;
+            Ok(format!("_rpcqlDecodeList({expr}, {v} -> {inner_expr})"))
+        }
+        InterfaceType::Tuple { items } => {
+            needs.tuple = true;
+            needs.function = true;
+            let mut parts = Vec::with_capacity(items.len() + 1);
+            parts.push(expr.to_string());
+            for item in items {
+                let v = next_var(var_counter);
+                let item_expr = format_decode_expr(item, &v, true, ctx, var_counter, needs)?;
+                parts.push(format!("{v} -> {item_expr}"));
+            }
+            Ok(format!("_rpcqlDecodeTuple({})", parts.join(", ")))
+        }
+        InterfaceType::Struct { module, name, args } => {
+            needs.structs.insert((module.clone(), name.clone()));
+            let fn_name = decode_helper_name("Struct", module, name);
+            format_decode_call(&fn_name, expr, args, ctx, var_counter, needs)
+        }
+        InterfaceType::Enum { module, name, args } => {
+            needs.enums.insert((module.clone(), name.clone()));
+            let fn_name = decode_helper_name("Enum", module, name);
+            format_decode_call(&fn_name, expr, args, ctx, var_counter, needs)
+        }
+        InterfaceType::TypeParam { name } => Ok(format!("_rpcqlDec_{name}.apply({expr})")),
+        InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
+            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+        ),
+    }
+}
+
+fn format_decode_call(
+    fn_name: &str,
+    expr: &str,
+    args: &[InterfaceType],
+    ctx: &GenContext<'_>,
+    var_counter: &mut usize,
+    needs: &mut DecodeNeeds,
+) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(format!("{fn_name}({expr})"));
+    }
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(expr.to_string());
+    for arg in args {
+        let v = next_var(var_counter);
+        let arg_expr = format_decode_expr(arg, &v, true, ctx, var_counter, needs)?;
+        parts.push(format!("{v} -> {arg_expr}"));
+    }
+    Ok(format!("{fn_name}({})", parts.join(", ")))
+}
+
+pub(super) fn emit_value_decoders(
+    out: &mut String,
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+    imports: &mut BTreeSet<String>,
+    needs_json_writer: &mut bool,
+    needs: &mut DecodeNeeds,
+) -> Result<(), String> {
+    let mut emitted_structs: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
+    let mut emitted_enums: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
+
+    loop {
+        let next_structs: Vec<_> = needs
+            .structs
+            .difference(&emitted_structs)
+            .cloned()
+            .collect();
+        let next_enums: Vec<_> = needs.enums.difference(&emitted_enums).cloned().collect();
+        if next_structs.is_empty() && next_enums.is_empty() {
+            break;
+        }
+        for key in next_structs {
+            emitted_structs.insert(key.clone());
+            let st = ctx
+                .all_interface
+                .structs
+                .iter()
+                .find(|s| s.module == key.0 && s.name == key.1)
+                .ok_or_else(|| format!("unknown struct `{}`", key.1))?;
+            emit_struct_decoder(out, st, ctx, layout, imports, needs)?;
+        }
+        for key in next_enums {
+            emitted_enums.insert(key.clone());
+            let en = ctx
+                .all_interface
+                .enums
+                .iter()
+                .find(|e| e.module == key.0 && e.name == key.1)
+                .ok_or_else(|| format!("unknown enum `{}`", key.1))?;
+            emit_enum_decoder(out, en, ctx, layout, imports, needs)?;
+        }
+    }
+
+    if needs.function {
+        imports.insert("java.util.function.Function".to_string());
+    }
+    if needs.list {
+        imports.insert("java.util.ArrayList".to_string());
+        imports.insert("java.util.List".to_string());
+        out.push_str(concat!(
+            "    @SuppressWarnings(\"unchecked\")\n",
+            "    private static <T> List<T> _rpcqlDecodeList(Object raw, Function<Object, T> elem) {\n",
+            "        if (raw == null) return null;\n",
+            "        List<Object> src = (List<Object>) raw;\n",
+            "        List<T> out = new ArrayList<>(src.size());\n",
+            "        for (Object item : src) {\n",
+            "            out.add(elem.apply(item));\n",
+            "        }\n",
+            "        return out;\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.tuple {
+        imports.insert("java.util.ArrayList".to_string());
+        imports.insert("java.util.List".to_string());
+        out.push_str(concat!(
+            "    @SuppressWarnings(\"unchecked\")\n",
+            "    @SafeVarargs\n",
+            "    private static List<Object> _rpcqlDecodeTuple(Object raw, Function<Object, ?>... elems) {\n",
+            "        if (raw == null) return null;\n",
+            "        List<Object> src = (List<Object>) raw;\n",
+            "        if (src.size() != elems.length) {\n",
+            "            throw new IllegalStateException(\"expected tuple of length \" + elems.length + \", got \" + src.size());\n",
+            "        }\n",
+            "        List<Object> out = new ArrayList<>(elems.length);\n",
+            "        for (int i = 0; i < elems.length; i++) {\n",
+            "            out.add(elems[i].apply(src.get(i)));\n",
+            "        }\n",
+            "        return out;\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.bool_unboxed {
+        out.push_str(concat!(
+            "    private static boolean _rpcqlBool(Object value) {\n",
+            "        if (value instanceof Boolean b) return b;\n",
+            "        if (value instanceof Number n) return n.longValue() != 0;\n",
+            "        throw new IllegalStateException(\"expected boolean, got \" + value);\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.bool_boxed {
+        out.push_str(concat!(
+            "    private static Boolean _rpcqlAsBool(Object value) {\n",
+            "        if (value == null) return null;\n",
+            "        if (value instanceof Boolean b) return b;\n",
+            "        if (value instanceof Number n) return n.longValue() != 0;\n",
+            "        throw new IllegalStateException(\"expected boolean, got \" + value);\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.long_boxed {
+        out.push_str(concat!(
+            "    private static Long _rpcqlAsLong(Object value) {\n",
+            "        return value == null ? null : ((Number) value).longValue();\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.int_boxed {
+        out.push_str(concat!(
+            "    private static Integer _rpcqlAsInt(Object value) {\n",
+            "        return value == null ? null : ((Number) value).intValue();\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.short_boxed {
+        out.push_str(concat!(
+            "    private static Short _rpcqlAsShort(Object value) {\n",
+            "        return value == null ? null : ((Number) value).shortValue();\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.byte_boxed {
+        out.push_str(concat!(
+            "    private static Byte _rpcqlAsByte(Object value) {\n",
+            "        return value == null ? null : ((Number) value).byteValue();\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.double_boxed {
+        out.push_str(concat!(
+            "    private static Double _rpcqlAsDouble(Object value) {\n",
+            "        return value == null ? null : ((Number) value).doubleValue();\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.float_boxed {
+        out.push_str(concat!(
+            "    private static Float _rpcqlAsFloat(Object value) {\n",
+            "        return value == null ? null : ((Number) value).floatValue();\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.string_val {
+        out.push_str(concat!(
+            "    private static String _rpcqlAsString(Object value) {\n",
+            "        if (value == null) return null;\n",
+            "        return value instanceof String s ? s : value.toString();\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.json_string {
+        *needs_json_writer = true;
+        out.push_str(concat!(
+            "    private static String _rpcqlAsJsonString(Object value) {\n",
+            "        return value == null ? null : toJson(value);\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.uuid {
+        out.push_str(concat!(
+            "    private static java.util.UUID _rpcqlAsUuid(Object value) {\n",
+            "        if (value == null) return null;\n",
+            "        return value instanceof java.util.UUID u ? u : java.util.UUID.fromString(value.toString());\n",
+            "    }\n\n",
+        ));
+    }
+    if needs.bytea {
+        imports.insert("java.util.HexFormat".to_string());
+        out.push_str(concat!(
+            "    private static byte[] decodeBytea(Object value) {\n",
+            "        if (value == null) return null;\n",
+            "        if (value instanceof byte[] b) return b;\n",
+            "        String s = (String) value;\n",
+            "        if (s.startsWith(\"\\\\x\") || s.startsWith(\"\\\\X\")) {\n",
+            "            s = s.substring(2);\n",
+            "        }\n",
+            "        return HexFormat.of().parseHex(s);\n",
+            "    }\n\n",
+        ));
+    }
+    Ok(())
+}
+
+fn emit_struct_decoder(
+    out: &mut String,
+    st: &InterfaceStruct,
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+    imports: &mut BTreeSet<String>,
+    needs: &mut DecodeNeeds,
+) -> Result<(), String> {
+    let fn_name = decode_helper_name("Struct", &st.module, &st.name);
+    let type_ref = format_type_ref(&st.module, &st.name, ctx, layout);
+    let tp = fmt_type_params(&st.type_params);
+    let tp_prefix = if tp.is_empty() {
+        String::new()
+    } else {
+        needs.function = true;
+        format!("{tp} ")
+    };
+    let mut params = vec!["Object raw".to_string()];
+    for p in &st.type_params {
+        params.push(format!("Function<Object, {p}> _rpcqlDec_{p}"));
+    }
+    let _ = writeln!(
+        out,
+        "    private static {tp_prefix}{type_ref}{tp} {fn_name}({}) {{",
+        params.join(", ")
+    );
+    out.push_str("        if (raw == null) return null;\n");
+    if st.fields.is_empty() {
+        let _ = writeln!(out, "        return new {type_ref}{tp}();\n    }}\n");
+        return Ok(());
+    }
+    imports.insert("java.util.Map".to_string());
+    out.push_str("        @SuppressWarnings(\"unchecked\")\n");
+    out.push_str("        Map<String, Object> obj = (Map<String, Object>) raw;\n");
+    let _ = writeln!(out, "        return new {type_ref}{tp}(");
+    let mut var_counter = 0usize;
+    let total = st.fields.len();
+    for (idx, f) in st.fields.iter().enumerate() {
+        let key_lit = java_string_literal(&f.name);
+        let expr = format_decode_expr(
+            &f.ty,
+            &format!("obj.get({key_lit})"),
+            false,
+            ctx,
+            &mut var_counter,
+            needs,
+        )?;
+        let comma = if idx + 1 < total { "," } else { "" };
+        let _ = writeln!(out, "            {expr}{comma}");
+    }
+    out.push_str("        );\n    }\n\n");
+    Ok(())
+}
+
+fn emit_enum_decoder(
+    out: &mut String,
+    en: &InterfaceEnum,
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+    imports: &mut BTreeSet<String>,
+    needs: &mut DecodeNeeds,
+) -> Result<(), String> {
+    let fn_name = decode_helper_name("Enum", &en.module, &en.name);
+    let type_ref = format_type_ref(&en.module, &en.name, ctx, layout);
+    if is_unit_enum(en) {
+        let _ = writeln!(out, "    private static {type_ref} {fn_name}(Object raw) {{");
+        out.push_str("        if (raw == null) return null;\n");
+        out.push_str("        String tag = (String) raw;\n");
+        let _ = writeln!(out, "        for ({type_ref} v : {type_ref}.values()) {{");
+        out.push_str("            if (v.wireValue().equals(tag)) return v;\n");
+        out.push_str("        }\n");
+        let _ = writeln!(
+            out,
+            "        throw new IllegalStateException({} + tag);",
+            java_string_literal(&format!("unknown enum variant for {}: ", en.name))
+        );
+        out.push_str("    }\n\n");
+        return Ok(());
+    }
+
+    let tp = fmt_type_params(&en.type_params);
+    let tp_prefix = if tp.is_empty() {
+        String::new()
+    } else {
+        needs.function = true;
+        format!("{tp} ")
+    };
+    let mut params = vec!["Object raw".to_string()];
+    for p in &en.type_params {
+        params.push(format!("Function<Object, {p}> _rpcqlDec_{p}"));
+    }
+
+    let unit_variants: Vec<_> = en
+        .variants
+        .iter()
+        .filter(|v| matches!(v.kind, InterfaceVariantKind::Unit))
+        .collect();
+    let payload_variants: Vec<_> = en
+        .variants
+        .iter()
+        .filter(|v| !matches!(v.kind, InterfaceVariantKind::Unit))
+        .collect();
+
+    if !payload_variants.is_empty() {
+        out.push_str("    @SuppressWarnings(\"unchecked\")\n");
+    }
+    let _ = writeln!(
+        out,
+        "    private static {tp_prefix}{type_ref}{tp} {fn_name}({}) {{",
+        params.join(", ")
+    );
+    out.push_str("        if (raw == null) return null;\n");
+    out.push_str("        if (raw instanceof String tag) {\n");
+    if unit_variants.is_empty() {
+        let _ = writeln!(
+            out,
+            "            throw new IllegalStateException({} + tag);",
+            java_string_literal(&format!("unknown enum variant for {}: ", en.name))
+        );
+    } else {
+        out.push_str("            return switch (tag) {\n");
+        for v in &unit_variants {
+            let vname = java_ident(&to_pascal_case(&v.name));
+            let _ = writeln!(
+                out,
+                "                case {} -> new {type_ref}.{vname}{tp}();",
+                java_string_literal(&v.name)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "                default -> throw new IllegalStateException({} + tag);",
+            java_string_literal(&format!("unknown enum variant for {}: ", en.name))
+        );
+        out.push_str("            };\n");
+    }
+    out.push_str("        }\n");
+
+    if payload_variants.is_empty() {
+        let _ = writeln!(
+            out,
+            "        throw new IllegalStateException({} + raw);",
+            java_string_literal(&format!("expected string enum variant for {}, got ", en.name))
+        );
+        out.push_str("    }\n\n");
+        return Ok(());
+    }
+
+    imports.insert("java.util.Map".to_string());
+    out.push_str("        Map<String, Object> obj = (Map<String, Object>) raw;\n");
+    out.push_str("        if (obj.size() != 1) {\n");
+    let _ = writeln!(
+        out,
+        "            throw new IllegalStateException({} + obj);",
+        java_string_literal(&format!(
+            "expected externally tagged enum object for {}, got ",
+            en.name
+        ))
+    );
+    out.push_str("        }\n");
+    out.push_str("        Map.Entry<String, Object> entry = obj.entrySet().iterator().next();\n");
+    out.push_str("        String tag = entry.getKey();\n");
+    out.push_str("        Object payload = entry.getValue();\n");
+    out.push_str("        return switch (tag) {\n");
+    let mut var_counter = 0usize;
+    for v in &payload_variants {
+        let vname = java_ident(&to_pascal_case(&v.name));
+        let tag_lit = java_string_literal(&v.name);
+        match &v.kind {
+            InterfaceVariantKind::Unit => unreachable!(),
+            InterfaceVariantKind::Tuple { fields } if fields.is_empty() => {
+                let _ = writeln!(
+                    out,
+                    "            case {tag_lit} -> new {type_ref}.{vname}{tp}();"
+                );
+            }
+            InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
+                let expr = format_decode_expr(
+                    &fields[0],
+                    "payload",
+                    false,
+                    ctx,
+                    &mut var_counter,
+                    needs,
+                )?;
+                let _ = writeln!(
+                    out,
+                    "            case {tag_lit} -> new {type_ref}.{vname}{tp}({expr});"
+                );
+            }
+            InterfaceVariantKind::Tuple { fields } => {
+                imports.insert("java.util.List".to_string());
+                let _ = writeln!(out, "            case {tag_lit} -> {{");
+                out.push_str("                List<Object> items = (List<Object>) payload;\n");
+                let _ = writeln!(out, "                yield new {type_ref}.{vname}{tp}(");
+                for (i, fty) in fields.iter().enumerate() {
+                    let expr = format_decode_expr(
+                        fty,
+                        &format!("items.get({i})"),
+                        false,
+                        ctx,
+                        &mut var_counter,
+                        needs,
+                    )?;
+                    let comma = if i + 1 < fields.len() { "," } else { "" };
+                    let _ = writeln!(out, "                    {expr}{comma}");
+                }
+                out.push_str("                );\n            }\n");
+            }
+            InterfaceVariantKind::Struct { fields } if fields.is_empty() => {
+                let _ = writeln!(
+                    out,
+                    "            case {tag_lit} -> new {type_ref}.{vname}{tp}();"
+                );
+            }
+            InterfaceVariantKind::Struct { fields } => {
+                let _ = writeln!(out, "            case {tag_lit} -> {{");
+                out.push_str("                Map<String, Object> fields = (Map<String, Object>) payload;\n");
+                let _ = writeln!(out, "                yield new {type_ref}.{vname}{tp}(");
+                for (i, f) in fields.iter().enumerate() {
+                    let key_lit = java_string_literal(&f.name);
+                    let expr = format_decode_expr(
+                        &f.ty,
+                        &format!("fields.get({key_lit})"),
+                        false,
+                        ctx,
+                        &mut var_counter,
+                        needs,
+                    )?;
+                    let comma = if i + 1 < fields.len() { "," } else { "" };
+                    let _ = writeln!(out, "                    {expr}{comma}");
+                }
+                out.push_str("                );\n            }\n");
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "            default -> throw new IllegalStateException({} + tag);",
+        java_string_literal(&format!("unknown enum variant for {}: ", en.name))
+    );
+    out.push_str("        };\n    }\n\n");
+    Ok(())
+}
+
+pub(super) fn emit_json_parser(
+    out: &mut String,
+    imports: &mut BTreeSet<String>,
+    base64_mode: Base64Mode,
+    expose_parse_value: bool,
+) {
+    imports.insert("java.util.ArrayList".to_string());
+    imports.insert("java.util.LinkedHashMap".to_string());
+    imports.insert("java.util.List".to_string());
+    imports.insert("java.util.Map".to_string());
+    match base64_mode {
+        Base64Mode::None => {}
+        Base64Mode::StringOnly => {
+            imports.insert("java.util.Base64".to_string());
+            out.push_str(concat!(
+                "    private static byte[] decodeBase64(Object value) {\n",
+                "        if (value == null) return null;\n",
+                "        return Base64.getDecoder().decode((String) value);\n",
+                "    }\n\n",
+            ));
+        }
+        Base64Mode::StringOrBytes => {
+            imports.insert("java.util.Base64".to_string());
+            out.push_str(concat!(
+                "    private static byte[] decodeBase64(Object value) {\n",
+                "        if (value == null) return null;\n",
+                "        if (value instanceof byte[] b) return b;\n",
+                "        return Base64.getDecoder().decode((String) value);\n",
+                "    }\n\n",
+            ));
+        }
+    }
+    out.push_str(concat!(
+        "    private static final class JsonParser {\n",
+        "        private final String input;\n",
+        "        private int pos;\n",
+        "\n",
+        "        JsonParser(String input) {\n",
+        "            this.input = input;\n",
+        "        }\n",
+        "\n",
+        "        List<Object> parseArray() {\n",
+        "            skipWs();\n",
+        "            expect('[');\n",
+        "            List<Object> list = new ArrayList<>();\n",
+        "            skipWs();\n",
+        "            if (peek() == ']') {\n",
+        "                pos++;\n",
+        "                return list;\n",
+        "            }\n",
+        "            while (true) {\n",
+        "                list.add(parseValue());\n",
+        "                skipWs();\n",
+        "                char ch = peek();\n",
+        "                if (ch == ',') {\n",
+        "                    pos++;\n",
+        "                } else if (ch == ']') {\n",
+        "                    pos++;\n",
+        "                    return list;\n",
+        "                } else {\n",
+        "                    throw new IllegalStateException(\"expected ',' or ']' at \" + pos);\n",
+        "                }\n",
+        "            }\n",
+        "        }\n",
+        "\n",
+        "        private Map<String, Object> parseObject() {\n",
+        "            expect('{');\n",
+        "            Map<String, Object> map = new LinkedHashMap<>();\n",
+        "            skipWs();\n",
+        "            if (peek() == '}') {\n",
+        "                pos++;\n",
+        "                return map;\n",
+        "            }\n",
+        "            while (true) {\n",
+        "                skipWs();\n",
+        "                String key = parseString();\n",
+        "                skipWs();\n",
+        "                expect(':');\n",
+        "                map.put(key, parseValue());\n",
+        "                skipWs();\n",
+        "                char ch = peek();\n",
+        "                if (ch == ',') {\n",
+        "                    pos++;\n",
+        "                } else if (ch == '}') {\n",
+        "                    pos++;\n",
+        "                    return map;\n",
+        "                } else {\n",
+        "                    throw new IllegalStateException(\"expected ',' or '}' at \" + pos);\n",
+        "                }\n",
+        "            }\n",
+        "        }\n",
+        "\n",
+    ));
+    if expose_parse_value {
+        out.push_str("        Object parseValue() {\n");
+    } else {
+        out.push_str("        private Object parseValue() {\n");
+    }
+    out.push_str(concat!(
+        "            skipWs();\n",
+        "            char ch = peek();\n",
+        "            return switch (ch) {\n",
+        "                case '\"' -> parseString();\n",
+        "                case '{' -> parseObject();\n",
+        "                case '[' -> parseArray();\n",
+        "                case 't' -> { expectLiteral(\"true\"); yield Boolean.TRUE; }\n",
+        "                case 'f' -> { expectLiteral(\"false\"); yield Boolean.FALSE; }\n",
+        "                case 'n' -> { expectLiteral(\"null\"); yield null; }\n",
+        "                default -> parseNumber();\n",
+        "            };\n",
+        "        }\n",
+        "\n",
+        "        private String parseString() {\n",
+        "            expect('\"');\n",
+        "            StringBuilder sb = new StringBuilder();\n",
+        "            while (pos < input.length()) {\n",
+        "                char ch = input.charAt(pos++);\n",
+        "                if (ch == '\"') return sb.toString();\n",
+        "                if (ch == '\\\\') {\n",
+        "                    char esc = input.charAt(pos++);\n",
+        "                    switch (esc) {\n",
+        "                        case '\"', '\\\\', '/' -> sb.append(esc);\n",
+        "                        case 'b' -> sb.append('\\b');\n",
+        "                        case 'f' -> sb.append('\\f');\n",
+        "                        case 'n' -> sb.append('\\n');\n",
+        "                        case 'r' -> sb.append('\\r');\n",
+        "                        case 't' -> sb.append('\\t');\n",
+        "                        case 'u' -> {\n",
+        "                            sb.append((char) Integer.parseInt(input.substring(pos, pos + 4), 16));\n",
+        "                            pos += 4;\n",
+        "                        }\n",
+        "                        default -> throw new IllegalStateException(\"bad escape at \" + pos);\n",
+        "                    }\n",
+        "                } else {\n",
+        "                    sb.append(ch);\n",
+        "                }\n",
+        "            }\n",
+        "            throw new IllegalStateException(\"unterminated JSON string\");\n",
+        "        }\n",
+        "\n",
+        "        private Number parseNumber() {\n",
+        "            int start = pos;\n",
+        "            if (peek() == '-') pos++;\n",
+        "            while (pos < input.length() && Character.isDigit(input.charAt(pos))) pos++;\n",
+        "            boolean isFloat = false;\n",
+        "            if (pos < input.length() && input.charAt(pos) == '.') {\n",
+        "                isFloat = true;\n",
+        "                pos++;\n",
+        "                while (pos < input.length() && Character.isDigit(input.charAt(pos))) pos++;\n",
+        "            }\n",
+        "            if (pos < input.length() && (input.charAt(pos) == 'e' || input.charAt(pos) == 'E')) {\n",
+        "                isFloat = true;\n",
+        "                pos++;\n",
+        "                if (pos < input.length() && (input.charAt(pos) == '+' || input.charAt(pos) == '-')) pos++;\n",
+        "                while (pos < input.length() && Character.isDigit(input.charAt(pos))) pos++;\n",
+        "            }\n",
+        "            String token = input.substring(start, pos);\n",
+        "            return isFloat ? Double.parseDouble(token) : Long.parseLong(token);\n",
+        "        }\n",
+        "\n",
+        "        private void skipWs() {\n",
+        "            while (pos < input.length() && input.charAt(pos) <= ' ') pos++;\n",
+        "        }\n",
+        "\n",
+        "        private char peek() {\n",
+        "            if (pos >= input.length()) throw new IllegalStateException(\"unexpected end of JSON\");\n",
+        "            return input.charAt(pos);\n",
+        "        }\n",
+        "\n",
+        "        private void expect(char expected) {\n",
+        "            char actual = peek();\n",
+        "            if (actual != expected) {\n",
+        "                throw new IllegalStateException(\"expected '\" + expected + \"' at \" + pos);\n",
+        "            }\n",
+        "            pos++;\n",
+        "        }\n",
+        "\n",
+        "        private void expectLiteral(String lit) {\n",
+        "            if (!input.startsWith(lit, pos)) {\n",
+        "                throw new IllegalStateException(\"expected '\" + lit + \"' at \" + pos);\n",
+        "            }\n",
+        "            pos += lit.length();\n",
+        "        }\n",
+        "    }\n\n",
     ));
 }
 

@@ -1,6 +1,7 @@
 use super::{
-    emit_kdoc, format_params_sig, kotlin_string_literal, kt_ident, kt_param_ident, row_class_name,
-    to_camel_case, KotlinModuleCtx,
+    emit_json_parser, emit_kdoc, format_kt_type, format_params_sig, kotlin_string_literal,
+    kt_ident, kt_param_ident, row_class_name, to_camel_case, KotlinModuleCtx,
+    ValueDecoderCollector, ValueDialect,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -9,6 +10,7 @@ use std::fmt::Write;
 
 pub(super) fn emit_client(
     out: &mut String,
+    companion: &mut String,
     ctx: &GenContext<'_>,
     mod_ctx: KotlinModuleCtx<'_>,
     imports: &mut BTreeSet<String>,
@@ -23,21 +25,41 @@ pub(super) fn emit_client(
 
     imports.insert("java.sql.Connection".to_string());
     let schema_sql = quote_pg_ident(ctx.pg_schema);
+    let mut has_value_queries = false;
+    let mut value_decoders = ValueDecoderCollector::new(ValueDialect::Postgres);
 
     for q in &ctx.interface.queries {
-        emit_rows_method(
-            out,
-            &schema_sql,
-            &q.name,
-            &q.pg_fn_name(),
-            q.doc.as_deref(),
-            &q.params,
-            &q.returns.fields,
-            ctx,
-            mod_ctx,
-            imports,
-            needs_json_writer,
-        )?;
+        if let Some(rt) = &q.return_type {
+            has_value_queries = true;
+            emit_value_method(
+                out,
+                &schema_sql,
+                &q.name,
+                &q.pg_fn_name(),
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                mod_ctx,
+                imports,
+                needs_json_writer,
+                &mut value_decoders,
+            )?;
+        } else {
+            emit_rows_method(
+                out,
+                &schema_sql,
+                &q.name,
+                &q.pg_fn_name(),
+                q.doc.as_deref(),
+                &q.params,
+                &q.returns.fields,
+                ctx,
+                mod_ctx,
+                imports,
+                needs_json_writer,
+            )?;
+        }
     }
 
     for m in &ctx.interface.modifications {
@@ -72,6 +94,11 @@ pub(super) fn emit_client(
                 )?;
             }
         }
+    }
+
+    if has_value_queries {
+        emit_json_parser(companion, false, true);
+        value_decoders.emit(companion, ctx, mod_ctx, imports, needs_json_writer)?;
     }
 
     Ok("private val conn: Connection")
@@ -276,6 +303,59 @@ fn emit_rows_method(
         "        }\n",
         "    }\n\n",
     ));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    schema_sql: &str,
+    name: &str,
+    fn_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
+    imports: &mut BTreeSet<String>,
+    needs_json_writer: &mut bool,
+    value_decoders: &mut ValueDecoderCollector,
+) -> Result<(), String> {
+    imports.insert("java.sql.SQLException".to_string());
+    let (sig, placeholders, bind_stmts) =
+        prepare_params(params, ctx, mod_ctx, imports, needs_json_writer)?;
+    let sql = format!(
+        "SELECT {schema_sql}.{}({})",
+        quote_pg_ident(fn_name),
+        placeholders.join(", ")
+    );
+    let ret_ty = format_kt_type(return_type, ctx, mod_ctx)?;
+    let decode_expr = value_decoders.decode_root_expr(return_type, "_rpcqlVal", ctx, mod_ctx)?;
+
+    emit_kdoc(out, doc, "    ");
+    let method = kt_ident(&to_camel_case(name));
+    let _ = writeln!(out, "    fun {method}({sig}): {ret_ty} {{");
+    let _ = writeln!(
+        out,
+        "        val _rpcqlSql = {}",
+        kotlin_string_literal(&sql)
+    );
+    out.push_str("        return conn.prepareStatement(_rpcqlSql).use { _rpcqlPs ->\n");
+    for stmt in &bind_stmts {
+        let _ = writeln!(out, "            {stmt}");
+    }
+    out.push_str("            _rpcqlPs.executeQuery().use { _rpcqlRs ->\n");
+    let _ = writeln!(
+        out,
+        "                if (!_rpcqlRs.next()) throw SQLException({})",
+        kotlin_string_literal(&format!("rpcql query `{name}` returned no row"))
+    );
+    out.push_str("                val _rpcqlRaw = _rpcqlRs.getString(1)\n");
+    out.push_str(
+        "                val _rpcqlVal = if (_rpcqlRaw == null) null else JsonParser(_rpcqlRaw).parseValue()\n",
+    );
+    let _ = writeln!(out, "                {decode_expr}");
+    out.push_str("            }\n        }\n    }\n\n");
     Ok(())
 }
 

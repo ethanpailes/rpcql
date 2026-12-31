@@ -198,14 +198,7 @@ fn run(cli: Cli) -> Result<(), String> {
         ));
     }
 
-    for q in &interface.queries {
-        if q.return_type.is_some() {
-            return Err(format!(
-                "query `{}` returns a composite or single-row type, which is not yet supported by `rpcql-gen` (coming in a follow-up patch)",
-                q.runtime_name()
-            ));
-        }
-    }
+    let interface = backend::normalize_interface(interface);
 
     let backend: &dyn LanguageBackend = match cli.lang {
         LangArg::Rust => &rust::RustBackend,

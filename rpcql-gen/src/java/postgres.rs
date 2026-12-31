@@ -1,5 +1,6 @@
 use super::{
-    ModuleLayout, emit_javadoc, format_params_sig, java_ident, java_param_ident,
+    Base64Mode, DecodeNeeds, ModuleLayout, emit_javadoc, emit_json_parser, emit_value_decoders,
+    format_decode_expr, format_java_type, format_params_sig, java_ident, java_param_ident,
     java_string_literal, row_record_name, to_camel_case,
 };
 use crate::backend::GenContext;
@@ -36,9 +37,30 @@ pub(super) fn emit_client(
     );
 
     let schema_sql = quote_pg_ident(ctx.pg_schema);
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
+    let mut needs_value_parser = false;
+    let mut decode_needs = DecodeNeeds::default();
 
     for q in &ctx.interface.queries {
         let fn_name = q.pg_fn_name();
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                &schema_sql,
+                &q.name,
+                &fn_name,
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                layout,
+                imports,
+                needs_json_writer,
+                &mut needs_value_parser,
+                &mut decode_needs,
+            )?;
+            continue;
+        }
         emit_rows_method(
             out,
             &schema_sql,
@@ -89,6 +111,86 @@ pub(super) fn emit_client(
         }
     }
 
+    if has_value_queries {
+        emit_value_decoders(
+            out,
+            ctx,
+            layout,
+            imports,
+            needs_json_writer,
+            &mut decode_needs,
+        )?;
+        if needs_value_parser {
+            emit_json_parser(out, imports, Base64Mode::None, true);
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    schema_sql: &str,
+    name: &str,
+    pg_fn_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+    imports: &mut BTreeSet<String>,
+    needs_json_writer: &mut bool,
+    needs_value_parser: &mut bool,
+    decode_needs: &mut DecodeNeeds,
+) -> Result<(), String> {
+    let (sig, placeholders, bind_stmts) =
+        prepare_params(params, ctx, layout, imports, needs_json_writer)?;
+    let sql = format!(
+        "SELECT {schema_sql}.{}({})",
+        quote_pg_ident(pg_fn_name),
+        placeholders.join(", ")
+    );
+
+    emit_javadoc(out, doc, "    ");
+    let method = java_ident(&to_camel_case(name));
+    let is_unit = matches!(return_type, InterfaceType::Unit);
+    let ret_ty = if is_unit {
+        "void".to_string()
+    } else {
+        format_java_type(return_type, false, ctx, layout, imports)?
+    };
+    let _ = writeln!(
+        out,
+        "    public {ret_ty} {method}({sig}) throws SQLException {{"
+    );
+    let _ = writeln!(out, "        String _rpcqlSql = {};", java_string_literal(&sql));
+    out.push_str("        try (PreparedStatement _rpcqlPs = conn.prepareStatement(_rpcqlSql)) {\n");
+    for stmt in &bind_stmts {
+        let _ = writeln!(out, "            {stmt}");
+    }
+    out.push_str("            try (ResultSet _rpcqlRs = _rpcqlPs.executeQuery()) {\n");
+    let _ = writeln!(
+        out,
+        "                if (!_rpcqlRs.next()) {{\n                    throw new SQLException({});\n                }}",
+        java_string_literal(&format!("rpcql query `{name}` returned no row"))
+    );
+    if !is_unit {
+        *needs_value_parser = true;
+        out.push_str("                String _rpcqlRaw = _rpcqlRs.getString(1);\n");
+        out.push_str("                Object _rpcqlVal = _rpcqlRaw == null ? null : new JsonParser(_rpcqlRaw).parseValue();\n");
+        let mut var_counter = 0usize;
+        let expr = format_decode_expr(
+            return_type,
+            "_rpcqlVal",
+            false,
+            ctx,
+            &mut var_counter,
+            decode_needs,
+        )?;
+        let _ = writeln!(out, "                return {expr};");
+    }
+    out.push_str("            }\n        }\n    }\n\n");
     Ok(())
 }
 

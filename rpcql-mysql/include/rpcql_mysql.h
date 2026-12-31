@@ -31,6 +31,18 @@ int rpcql_mysql_plan_query_json(
     char **out_err
 );
 
+/* Evaluates the script phase of a composite or single-row `query` entry point and writes
+ * `{"queries":[{"sql":...,"cardinality":"many"|"optional"|"one"}],"template":...}` to
+ * `*out_plan_json` (free with `rpcql_mysql_string_free`).
+ */
+int rpcql_mysql_plan_query_value_json(
+    const RpcqlMysqlModule *mod,
+    const char *query,
+    const char *args_json,
+    char **out_plan_json,
+    char **out_err
+);
+
 /* Evaluates the script phase of a `modify` entry point. Writes `null` when a dynamically
  * composed `update` assigns zero columns (no-op), or `{"sql":"...","params":[...]}` otherwise.
  */

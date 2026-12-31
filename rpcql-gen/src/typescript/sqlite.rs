@@ -1,6 +1,6 @@
 use super::{
-    emit_jsdoc, format_params_sig, row_interface_name, to_camel_case, ts_param_ident, ts_prop_name,
-    ts_string_literal,
+    emit_jsdoc, format_params_sig, format_ts_type, row_interface_name, to_camel_case,
+    ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -12,6 +12,7 @@ pub(super) fn emit_client(
     client_name: &str,
     ctx: &GenContext<'_>,
     needs_json_helper: &mut bool,
+    decoder: &mut ValueDecoder,
 ) -> Result<(), String> {
     if ctx.driver != "rpcql-sqlite" {
         return Err(format!(
@@ -30,12 +31,19 @@ pub(super) fn emit_client(
         }
     };
 
-    let mut needs_base64 = false;
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
 
     out.push_str(concat!(
         "/** Satisfied by `Database` and `Transaction` from `rpcqlsqlite`. */\n",
         "export interface Executor {\n",
         "  queryJson(moduleJson: string, query: string, argsJson: string): string;\n",
+    ));
+    if has_value_queries {
+        out.push_str(
+            "  queryValueJson(moduleJson: string, query: string, argsJson: string): string;\n",
+        );
+    }
+    out.push_str(concat!(
         "  modCountJson(moduleJson: string, modify: string, argsJson: string): number;\n",
         "  modRowsJson(moduleJson: string, modify: string, argsJson: string): string;\n",
         "}\n\n",
@@ -53,18 +61,32 @@ pub(super) fn emit_client(
     ));
 
     for q in &ctx.interface.queries {
-        emit_rows_method(
-            out,
-            "queryJson",
-            &q.name,
-            &q.runtime_name(),
-            q.doc.as_deref(),
-            &q.params,
-            &q.returns.fields,
-            ctx,
-            needs_json_helper,
-            &mut needs_base64,
-        )?;
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                &q.name,
+                &q.runtime_name(),
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                needs_json_helper,
+                decoder,
+            )?;
+        } else {
+            emit_rows_method(
+                out,
+                "queryJson",
+                &q.name,
+                &q.runtime_name(),
+                q.doc.as_deref(),
+                &q.params,
+                &q.returns.fields,
+                ctx,
+                needs_json_helper,
+                &mut decoder.needs_base64,
+            )?;
+        }
     }
 
     for m in &ctx.interface.modifications {
@@ -94,7 +116,7 @@ pub(super) fn emit_client(
                     fields,
                     ctx,
                     needs_json_helper,
-                    &mut needs_base64,
+                    &mut decoder.needs_base64,
                 )?;
             }
         }
@@ -102,19 +124,46 @@ pub(super) fn emit_client(
 
     out.push_str("}\n\n");
 
-    if needs_base64 {
-        out.push_str(concat!(
-            "function _rpcqlDecodeBase64(value: string): Uint8Array {\n",
-            "  const bin = atob(value);\n",
-            "  const bytes = new Uint8Array(bin.length);\n",
-            "  for (let i = 0; i < bin.length; i++) {\n",
-            "    bytes[i] = bin.charCodeAt(i);\n",
-            "  }\n",
-            "  return bytes;\n",
-            "}\n\n",
-        ));
-    }
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    name: &str,
+    runtime_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    needs_json_helper: &mut bool,
+    decoder: &mut ValueDecoder,
+) -> Result<(), String> {
+    out.push('\n');
+    emit_jsdoc(out, doc, "  ");
+    let sig = format_params_sig(params, ctx)?;
+    let method = ts_prop_name(&to_camel_case(name));
+    let ret_ty = format_ts_type(return_type, ctx)?;
+    let _ = writeln!(out, "  {method}({sig}): {ret_ty} {{");
+    let args_expr = format_args_expr(params, needs_json_helper);
+    let decode_expr = decoder.decode_expr(return_type, "_rpcqlVal", ctx)?;
+    if decode_expr.contains("_rpcqlVal") {
+        let _ = writeln!(
+            out,
+            "    const _rpcqlRaw = this.#executor.queryValueJson(_RPCQL_MODULE_JSON, {}, {args_expr});",
+            ts_string_literal(runtime_name)
+        );
+        out.push_str("    const _rpcqlVal: unknown = JSON.parse(_rpcqlRaw);\n");
+        let _ = writeln!(out, "    return {decode_expr};");
+    } else {
+        let _ = writeln!(
+            out,
+            "    this.#executor.queryValueJson(_RPCQL_MODULE_JSON, {}, {args_expr});",
+            ts_string_literal(runtime_name)
+        );
+        let _ = writeln!(out, "    return {decode_expr};");
+    }
+    out.push_str("  }\n");
     Ok(())
 }
 

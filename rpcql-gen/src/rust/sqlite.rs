@@ -1,6 +1,7 @@
 use super::{
-    emit_doc, enum_fn_name, fmt_type_params, format_rust_type, make_raw_string_literal,
-    qualify_type_path, row_struct_name, rust_ident, struct_fn_name, TypeGraph,
+    emit_base64_decoder, emit_doc, enum_fn_name, fmt_type_params, format_rust_type,
+    make_raw_string_literal, qualify_type_path, row_struct_name, rust_ident, struct_fn_name,
+    type_contains_scalar, TypeGraph,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceModReturn, InterfaceType, InterfaceVariantKind};
@@ -98,6 +99,12 @@ Ok(())\n    \
 }}\n"
     );
 
+    let blob_is_vec_u8 = ctx
+        .config
+        .rust_sqlite_scalar("blob")
+        .is_ok_and(|t| matches!(t, "Vec<u8>" | "std::vec::Vec<u8>"));
+    let mut has_blob_value_queries = false;
+
     let empty_tp = HashMap::new();
     for q in &ctx.interface.queries {
         emit_doc(out, q.doc.as_deref(), "    ");
@@ -106,6 +113,45 @@ Ok(())\n    \
         for p in &q.params {
             let ty_str = format_rust_type(&p.ty, false, ctx)?;
             params_sig.push(format!("{}: {ty_str}", rust_ident(&p.name)));
+        }
+        if let Some(rt) = &q.return_type {
+            let ret_ty = format_rust_type(rt, false, ctx)?;
+            let needs_blob_norm =
+                blob_is_vec_u8 && type_contains_scalar(rt, "blob", ctx.all_interface);
+            has_blob_value_queries |= needs_blob_norm;
+            let _ = writeln!(
+                out,
+                "    pub fn {}({}) -> Result<{ret_ty}, Error> {{",
+                rust_ident(&q.name),
+                params_sig.join(", ")
+            );
+            out.push_str("        let __args = vec![\n");
+            for p in &q.params {
+                let pname = rust_ident(&p.name);
+                let expr = encode_expr(&p.ty, &format!("&{pname}"), "&self.module", &empty_tp)?;
+                let _ = writeln!(out, "            {expr},");
+            }
+            out.push_str("        ];\n");
+            if needs_blob_norm {
+                let _ = writeln!(
+                    out,
+                    "        let mut __val = self.runner.execute_value(&self.module, {:?}, __args)?;\n        \
+__rpcql_normalize_sqlite_query_json(&self.module, {:?}, &mut __val)?;\n        \
+serde_json::from_value::<{ret_ty}>(__val).map_err(|e| Error::Decode(e.to_string()))\n    \
+}}\n",
+                    q.runtime_name(),
+                    q.runtime_name()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        let __val = self.runner.execute_value(&self.module, {:?}, __args)?;\n        \
+serde_json::from_value::<{ret_ty}>(__val).map_err(|e| Error::Decode(e.to_string()))\n    \
+}}\n",
+                    q.runtime_name()
+                );
+            }
+            continue;
         }
         let row_name = row_struct_name(&q.name);
         let _ = writeln!(
@@ -208,6 +254,9 @@ Ok(__out)\n    \
     out.push_str("}\n\n");
 
     for s in &ctx.all_interface.structs {
+        if s.output_only {
+            continue;
+        }
         let qual_ty = qualify_type_path(&s.module, &s.name, ctx.current_module);
         let (tp_map, generics, fn_args) = encoder_sig(&qual_ty, &s.type_params);
         let mod_match = module_match_expr("s", &s.module);
@@ -237,6 +286,9 @@ let mut __fields = std::collections::BTreeMap::new();",
     }
 
     for e in &ctx.all_interface.enums {
+        if e.output_only {
+            continue;
+        }
         let qual_ty = qualify_type_path(&e.module, &e.name, ctx.current_module);
         let (tp_map, generics, fn_args) = encoder_sig(&qual_ty, &e.type_params);
         let mod_match = module_match_expr("e", &e.module);
@@ -304,6 +356,10 @@ match __val {{",
             }
         }
         out.push_str("    }\n}\n\n");
+    }
+
+    if has_blob_value_queries {
+        emit_blob_normalizer(out);
     }
 
     Ok(())
@@ -442,7 +498,8 @@ fn encode_expr(
             Ok(format!("{fn_v}({module_expr}, {ref_expr})?"))
         }
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
-            "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
+            "composite/single-row relation types must be normalized before Rust code generation"
+                .to_string(),
         ),
     }
 }
@@ -486,4 +543,122 @@ fn display_qualified_name(module: &[String], name: &str) -> String {
     } else {
         format!("{}::{name}", module.join("::"))
     }
+}
+
+fn emit_blob_normalizer(out: &mut String) {
+    out.push_str(
+        "#[allow(dead_code, clippy::all)]\n\
+fn __rpcql_normalize_sqlite_query_json(\n    \
+__module: &rpcql_core::CompiledModule,\n    \
+__query: &str,\n    \
+__val: &mut serde_json::Value,\n\
+) -> Result<(), Error> {\n    \
+let __ty = &__module\n        \
+.queries\n        \
+.iter()\n        \
+.find(|q| q.name == __query)\n        \
+.ok_or_else(|| Error::Module(format!(\"missing query `{__query}` in module\")))?\n        \
+.return_type;\n    \
+__rpcql_normalize_sqlite_json(__module, __ty, __val)\n\
+}\n\n\
+#[allow(dead_code, clippy::all)]\n\
+fn __rpcql_normalize_sqlite_json(\n    \
+__module: &rpcql_core::CompiledModule,\n    \
+__ty: &rpcql_core::Type,\n    \
+__val: &mut serde_json::Value,\n\
+) -> Result<(), Error> {\n    \
+if __val.is_null() {\n        \
+return Ok(());\n    \
+}\n    \
+match __ty {\n        \
+rpcql_core::Type::Maybe(__inner)\n        \
+| rpcql_core::Type::Ptr(__inner)\n        \
+| rpcql_core::Type::First(__inner)\n        \
+| rpcql_core::Type::One(__inner) => __rpcql_normalize_sqlite_json(__module, __inner, __val)?,\n        \
+rpcql_core::Type::List(__inner) | rpcql_core::Type::Rel(__inner) => {\n            \
+if let Some(__arr) = __val.as_array_mut() {\n                \
+for __it in __arr {\n                    \
+__rpcql_normalize_sqlite_json(__module, __inner, __it)?;\n                \
+}\n            \
+}\n        \
+}\n        \
+rpcql_core::Type::Tuple(__ts) => {\n            \
+if let Some(__arr) = __val.as_array_mut() {\n                \
+for (__t, __it) in __ts.iter().zip(__arr.iter_mut()) {\n                    \
+__rpcql_normalize_sqlite_json(__module, __t, __it)?;\n                \
+}\n            \
+}\n        \
+}\n        \
+rpcql_core::Type::Record(__rec) => {\n            \
+if let Some(__obj) = __val.as_object_mut() {\n                \
+for (__k, __fty) in &__rec.fields {\n                    \
+if let Some(__fv) = __obj.get_mut(__k) {\n                        \
+__rpcql_normalize_sqlite_json(__module, __fty, __fv)?;\n                    \
+}\n                \
+}\n            \
+}\n        \
+}\n        \
+rpcql_core::Type::Struct { id, args, .. } => {\n            \
+if let Some(__obj) = __val.as_object_mut() {\n                \
+if let Some(__def) = __module.structs.iter().find(|s| s.id == *id) {\n                    \
+for __f in &__def.fields {\n                        \
+if let Some(__fv) = __obj.get_mut(&__f.name) {\n                            \
+let __fty = __f.ty.substitute(args);\n                            \
+__rpcql_normalize_sqlite_json(__module, &__fty, __fv)?;\n                        \
+}\n                    \
+}\n                \
+}\n            \
+}\n        \
+}\n        \
+rpcql_core::Type::Enum { id, args, .. } => {\n            \
+if let Some(__obj) = __val.as_object_mut() {\n                \
+if __obj.len() == 1 {\n                    \
+if let Some((__vname, __payload)) = __obj.iter_mut().next() {\n                        \
+if let Some(__def) = __module.enums.iter().find(|e| e.id == *id) {\n                            \
+if let Some(__var) = __def.variants.iter().find(|v| v.name == *__vname) {\n                                \
+match &__var.kind {\n                                    \
+rpcql_core::EnumVariantKind::Unit => {}\n                                    \
+rpcql_core::EnumVariantKind::Tuple(__ts) if __ts.len() == 1 => {\n                                        \
+let __t = __ts[0].substitute(args);\n                                        \
+__rpcql_normalize_sqlite_json(__module, &__t, __payload)?;\n                                    \
+}\n                                    \
+rpcql_core::EnumVariantKind::Tuple(__ts) => {\n                                        \
+if let Some(__arr) = __payload.as_array_mut() {\n                                            \
+for (__t, __it) in __ts.iter().zip(__arr.iter_mut()) {\n                                                \
+let __st = __t.substitute(args);\n                                                \
+__rpcql_normalize_sqlite_json(__module, &__st, __it)?;\n                                            \
+}\n                                        \
+}\n                                    \
+}\n                                    \
+rpcql_core::EnumVariantKind::Struct(__fs) => {\n                                        \
+if let Some(__fobj) = __payload.as_object_mut() {\n                                            \
+for __f in __fs {\n                                                \
+if let Some(__fv) = __fobj.get_mut(&__f.name) {\n                                                    \
+let __fty = __f.ty.substitute(args);\n                                                    \
+__rpcql_normalize_sqlite_json(__module, &__fty, __fv)?;\n                                                \
+}\n                                            \
+}\n                                        \
+}\n                                    \
+}\n                                \
+}\n                            \
+}\n                        \
+}\n                    \
+}\n                \
+}\n            \
+}\n        \
+}\n        \
+rpcql_core::Type::Scalar(__s) if __s.as_str() == \"blob\" => {\n            \
+if let Some(__raw) = __val.as_str() {\n                \
+let __bytes = __rpcql_decode_base64(__raw).map_err(Error::Decode)?;\n                \
+*__val = serde_json::Value::Array(\n                    \
+__bytes.into_iter().map(|b| serde_json::Value::Number(b.into())).collect(),\n                \
+);\n            \
+}\n        \
+}\n        \
+_ => {}\n    \
+}\n    \
+Ok(())\n\
+}\n\n",
+    );
+    emit_base64_decoder(out);
 }

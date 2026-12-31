@@ -39,8 +39,7 @@ function loadModule(moduleJson) {
   return mod;
 }
 
-function decodePlan(raw) {
-  const parsed = JSON.parse(raw);
+function decodeParsedPlan(parsed) {
   if (parsed === null) return null;
   const params = parsed.params.map((item) => {
     if (item.kind === "null") return null;
@@ -48,6 +47,10 @@ function decodePlan(raw) {
     return item.value;
   });
   return { sql: parsed.sql, params };
+}
+
+function decodePlan(raw) {
+  return decodeParsedPlan(JSON.parse(raw));
 }
 
 export function introspectSql() {
@@ -59,6 +62,17 @@ export function planQuery(moduleJson, query, argsJson) {
   const plan = decodePlan(addon.planQueryJson(mod, query, argsJson));
   if (plan === null) throw new Error("rpcqlmysql: unexpected null query plan");
   return plan;
+}
+
+export function planQueryValue(moduleJson, query, argsJson) {
+  const mod = loadModule(moduleJson);
+  const parsed = JSON.parse(addon.planQueryValueJson(mod, query, argsJson));
+  const queries = parsed.queries.map((slot) => {
+    const sql = decodeParsedPlan(slot.sql);
+    if (sql === null) throw new Error("rpcqlmysql: unexpected null query slot plan");
+    return { sql, cardinality: slot.cardinality };
+  });
+  return { queries, template: parsed.template };
 }
 
 export function planMod(moduleJson, modify, argsJson) {

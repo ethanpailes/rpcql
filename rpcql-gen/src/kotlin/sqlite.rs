@@ -1,6 +1,7 @@
 use super::{
-    emit_kdoc, emit_module_json_val, format_params_sig, kotlin_string_literal, kt_ident,
-    kt_param_ident, row_class_name, to_camel_case, KotlinModuleCtx,
+    emit_json_parser, emit_kdoc, emit_module_json_val, format_kt_type, format_params_sig,
+    kotlin_string_literal, kt_ident, kt_param_ident, row_class_name, to_camel_case,
+    KotlinModuleCtx, ValueDecoderCollector, ValueDialect,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -32,23 +33,44 @@ pub(super) fn emit_client(
     imports.insert("rpcqlsqlite.Executor".to_string());
 
     let mut has_rows_method = false;
+    let mut has_value_queries = false;
     let mut needs_base64 = false;
+    let mut value_decoders = ValueDecoderCollector::new(ValueDialect::Sqlite);
 
     for q in &ctx.interface.queries {
-        has_rows_method = true;
-        emit_rows_method(
-            out,
-            "queryJson",
-            &q.name,
-            &q.runtime_name(),
-            q.doc.as_deref(),
-            &q.params,
-            &q.returns.fields,
-            ctx,
-            mod_ctx,
-            needs_json_writer,
-            &mut needs_base64,
-        )?;
+        if let Some(rt) = &q.return_type {
+            has_value_queries = true;
+            emit_kdoc(out, q.doc.as_deref(), "    ");
+            let sig = format_params_sig(&q.params, ctx, mod_ctx)?;
+            let method = kt_ident(&to_camel_case(&q.name));
+            let ret_ty = format_kt_type(rt, ctx, mod_ctx)?;
+            let decode_expr = value_decoders.decode_root_expr(rt, "_rpcqlVal", ctx, mod_ctx)?;
+            let _ = writeln!(out, "    fun {method}({sig}): {ret_ty} {{");
+            emit_args_json(out, &q.params, needs_json_writer);
+            let _ = writeln!(
+                out,
+                "        val _rpcqlRaw = executor.queryValueJson(MODULE_JSON, {}, _rpcqlArgs)",
+                kotlin_string_literal(&q.runtime_name())
+            );
+            out.push_str("        val _rpcqlVal = JsonParser(_rpcqlRaw).parseValue()\n");
+            let _ = writeln!(out, "        return {decode_expr}");
+            out.push_str("    }\n\n");
+        } else {
+            has_rows_method = true;
+            emit_rows_method(
+                out,
+                "queryJson",
+                &q.name,
+                &q.runtime_name(),
+                q.doc.as_deref(),
+                &q.params,
+                &q.returns.fields,
+                ctx,
+                mod_ctx,
+                needs_json_writer,
+                &mut needs_base64,
+            )?;
+        }
     }
 
     for m in &ctx.interface.modifications {
@@ -94,11 +116,14 @@ pub(super) fn emit_client(
         companion.push('\n');
     }
 
-    if has_rows_method {
+    if has_rows_method || has_value_queries {
         if needs_base64 {
             imports.insert("java.util.Base64".to_string());
         }
-        emit_json_parser(companion, needs_base64);
+        emit_json_parser(companion, needs_base64, has_value_queries);
+    }
+    if has_value_queries {
+        value_decoders.emit(companion, ctx, mod_ctx, imports, needs_json_writer)?;
     }
 
     Ok("private val executor: Executor")
@@ -201,143 +226,4 @@ fn decode_row_field(
         (_, other, true) => format!("{raw} as {other}?"),
     };
     Ok(expr)
-}
-
-fn emit_json_parser(out: &mut String, needs_base64: bool) {
-    if needs_base64 {
-        out.push_str(concat!(
-            "        fun decodeBase64Nullable(value: Any?): ByteArray? {\n",
-            "            if (value == null) return null\n",
-            "            return Base64.getDecoder().decode(value as String)\n",
-            "        }\n\n",
-        ));
-    }
-    out.push_str(concat!(
-        "        class JsonParser(private val input: String) {\n",
-        "            private var pos: Int = 0\n",
-        "\n",
-        "            fun parseArray(): List<Any?> {\n",
-        "                skipWs()\n",
-        "                expect('[')\n",
-        "                val list = ArrayList<Any?>()\n",
-        "                skipWs()\n",
-        "                if (peek() == ']') {\n",
-        "                    pos++\n",
-        "                    return list\n",
-        "                }\n",
-        "                while (true) {\n",
-        "                    list.add(parseValue())\n",
-        "                    skipWs()\n",
-        "                    when (peek()) {\n",
-        "                        ',' -> pos++\n",
-        "                        ']' -> { pos++; return list }\n",
-        "                        else -> error(\"expected ',' or ']' at \\$pos\")\n",
-        "                    }\n",
-        "                }\n",
-        "            }\n",
-        "\n",
-        "            private fun parseObject(): Map<String, Any?> {\n",
-        "                expect('{')\n",
-        "                val map = LinkedHashMap<String, Any?>()\n",
-        "                skipWs()\n",
-        "                if (peek() == '}') {\n",
-        "                    pos++\n",
-        "                    return map\n",
-        "                }\n",
-        "                while (true) {\n",
-        "                    skipWs()\n",
-        "                    val key = parseString()\n",
-        "                    skipWs()\n",
-        "                    expect(':')\n",
-        "                    map[key] = parseValue()\n",
-        "                    skipWs()\n",
-        "                    when (peek()) {\n",
-        "                        ',' -> pos++\n",
-        "                        '}' -> { pos++; return map }\n",
-        "                        else -> error(\"expected ',' or '}' at \\$pos\")\n",
-        "                    }\n",
-        "                }\n",
-        "            }\n",
-        "\n",
-        "            private fun parseValue(): Any? {\n",
-        "                skipWs()\n",
-        "                return when (peek()) {\n",
-        "                    '\"' -> parseString()\n",
-        "                    '{' -> parseObject()\n",
-        "                    '[' -> parseArray()\n",
-        "                    't' -> { expectLiteral(\"true\"); true }\n",
-        "                    'f' -> { expectLiteral(\"false\"); false }\n",
-        "                    'n' -> { expectLiteral(\"null\"); null }\n",
-        "                    else -> parseNumber()\n",
-        "                }\n",
-        "            }\n",
-        "\n",
-        "            private fun parseString(): String {\n",
-        "                expect('\"')\n",
-        "                val sb = StringBuilder()\n",
-        "                while (pos < input.length) {\n",
-        "                    val ch = input[pos++]\n",
-        "                    if (ch == '\"') return sb.toString()\n",
-        "                    if (ch == '\\\\') {\n",
-        "                        when (val esc = input[pos++]) {\n",
-        "                            '\"', '\\\\', '/' -> sb.append(esc)\n",
-        "                            'b' -> sb.append('\\b')\n",
-        "                            'f' -> sb.append('\\u000c')\n",
-        "                            'n' -> sb.append('\\n')\n",
-        "                            'r' -> sb.append('\\r')\n",
-        "                            't' -> sb.append('\\t')\n",
-        "                            'u' -> {\n",
-        "                                sb.append(input.substring(pos, pos + 4).toInt(16).toChar())\n",
-        "                                pos += 4\n",
-        "                            }\n",
-        "                            else -> error(\"bad escape at \\$pos\")\n",
-        "                        }\n",
-        "                    } else {\n",
-        "                        sb.append(ch)\n",
-        "                    }\n",
-        "                }\n",
-        "                error(\"unterminated JSON string\")\n",
-        "            }\n",
-        "\n",
-        "            private fun parseNumber(): Number {\n",
-        "                val start = pos\n",
-        "                if (peek() == '-') pos++\n",
-        "                while (pos < input.length && input[pos].isDigit()) pos++\n",
-        "                var isFloat = false\n",
-        "                if (pos < input.length && input[pos] == '.') {\n",
-        "                    isFloat = true\n",
-        "                    pos++\n",
-        "                    while (pos < input.length && input[pos].isDigit()) pos++\n",
-        "                }\n",
-        "                if (pos < input.length && (input[pos] == 'e' || input[pos] == 'E')) {\n",
-        "                    isFloat = true\n",
-        "                    pos++\n",
-        "                    if (pos < input.length && (input[pos] == '+' || input[pos] == '-')) pos++\n",
-        "                    while (pos < input.length && input[pos].isDigit()) pos++\n",
-        "                }\n",
-        "                val token = input.substring(start, pos)\n",
-        "                return if (isFloat) token.toDouble() else token.toLong()\n",
-        "            }\n",
-        "\n",
-        "            private fun skipWs() {\n",
-        "                while (pos < input.length && input[pos] <= ' ') pos++\n",
-        "            }\n",
-        "\n",
-        "            private fun peek(): Char {\n",
-        "                if (pos >= input.length) error(\"unexpected end of JSON\")\n",
-        "                return input[pos]\n",
-        "            }\n",
-        "\n",
-        "            private fun expect(expected: Char) {\n",
-        "                val actual = peek()\n",
-        "                if (actual != expected) error(\"expected '\\$expected' at \\$pos\")\n",
-        "                pos++\n",
-        "            }\n",
-        "\n",
-        "            private fun expectLiteral(lit: String) {\n",
-        "                if (!input.startsWith(lit, pos)) error(\"expected '\\$lit' at \\$pos\")\n",
-        "                pos += lit.length\n",
-        "            }\n",
-        "        }\n\n",
-    ));
 }

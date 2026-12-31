@@ -998,38 +998,114 @@ modify add_returning(id: text, name: text, count: int) {
 }
 
 #[test]
-fn rejects_composite_and_single_row_query_returns() {
-    let dir = TempDir::new("composite_unsupported");
+fn generates_composite_and_single_row_query_returns() {
+    let dir = TempDir::new("composite_returns");
     let ddl = dir.0.join("schema.sql");
-    let first_src = dir.0.join("first.rpcql");
-    let struct_src = dir.0.join("struct.rpcql");
+    let src = dir.0.join("queries.rpcql");
 
     fs::write(&ddl, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);").unwrap();
     fs::write(
-        &first_src,
-        "import schema::items;\nquery get_item(id: int) -> First<{ id: int }> { items.filter(\\i -> i.id == id).map(\\i -> { id: i.id }).first() }\n",
-    )
-    .unwrap();
-    fs::write(
-        &struct_src,
-        "import schema::items;\nstruct Page { items: rel { id: int }, label: text }\nquery page() -> Page { Page { items: items.map(\\i -> { id: i.id }), label: \"ok\" } }\n",
+        &src,
+        concat!(
+            "import schema::items;\n",
+            "struct Page {\n",
+            "    items: rel { id: int, name: text },\n",
+            "    featured: First<{ id: int }>,\n",
+            "    label: text,\n",
+            "}\n",
+            "enum Lookup {\n",
+            "    Found(One<{ id: int, name: text }>),\n",
+            "    Missing,\n",
+            "}\n",
+            "query all_items() -> rel { id: int, name: text } {\n",
+            "    items.map(\\i -> { id: i.id, name: i.name })\n",
+            "}\n",
+            "query get_item(id: int) -> First<{ id: int, name: text }> {\n",
+            "    items.filter(\\i -> i.id == id).map(\\i -> { id: i.id, name: i.name }).first()\n",
+            "}\n",
+            "query require_item(id: int) -> One<{ id: int }> {\n",
+            "    items.filter(\\i -> i.id == id).map(\\i -> { id: i.id }).one()\n",
+            "}\n",
+            "query label_for(flag: bool) -> text {\n",
+            "    if flag { \"yes\" } else { \"no\" }\n",
+            "}\n",
+            "query maybe_items(include: bool) -> Maybe<rel { id: int }> {\n",
+            "    if include { items.map(\\i -> { id: i.id }) } else { unknown }\n",
+            "}\n",
+            "query page() -> Page {\n",
+            "    Page {\n",
+            "        items: items.map(\\i -> { id: i.id, name: i.name }),\n",
+            "        featured: items.map(\\i -> { id: i.id }).first(),\n",
+            "        label: \"ok\",\n",
+            "    }\n",
+            "}\n",
+            "query lookup(id: int) -> Lookup {\n",
+            "    if id > 0 {\n",
+            "        Lookup::Found(items.filter(\\i -> i.id == id).map(\\i -> { id: i.id, name: i.name }).one())\n",
+            "    } else {\n",
+            "        Lookup::Missing\n",
+            "    }\n",
+            "}\n",
+        ),
     )
     .unwrap();
 
-    for src in [&first_src, &struct_src] {
-        let out = Command::new(rpcql_gen_bin())
-            .arg(src)
-            .args(["--dialect", "sqlite", "--lang", "rust", "--ddl"])
-            .arg(&ddl)
-            .arg("--rpcqlc")
-            .arg(rpcqlc_bin())
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "expected failure for {}", src.display());
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("composite or single-row") && stderr.contains("not yet supported"),
-            "unexpected stderr: {stderr}"
-        );
+    let dialects = ["sqlite", "postgres", "mysql"];
+    let langs = ["rust", "go", "python", "java", "kotlin", "typescript"];
+
+    for dialect in dialects {
+        for lang in langs {
+            let out = Command::new(rpcql_gen_bin())
+                .arg(&src)
+                .args(["--dialect", dialect, "--lang", lang, "--ddl"])
+                .arg(&ddl)
+                .arg("--rpcqlc")
+                .arg(rpcqlc_bin())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{lang}/{dialect} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let code = String::from_utf8(out.stdout).unwrap();
+            assert!(code.contains("GetItemRow"), "{lang}/{dialect} missing GetItemRow");
+            assert!(code.contains("RequireItemRow"), "{lang}/{dialect} missing RequireItemRow");
+            assert!(code.contains("Page"), "{lang}/{dialect} missing Page");
+            assert!(code.contains("Lookup"), "{lang}/{dialect} missing Lookup");
+            assert!(code.contains("AllItemsRow"), "{lang}/{dialect} missing AllItemsRow");
+
+            match (lang, dialect) {
+                ("rust", "sqlite") => assert!(code.contains("execute_value"), "rust/sqlite"),
+                ("rust", "postgres") => assert!(code.contains("AS _val"), "rust/postgres"),
+                ("rust", "mysql") => assert!(code.contains("plan_query_value_json"), "rust/mysql"),
+                ("go", "sqlite") => assert!(code.contains("QueryValueJSON"), "go/sqlite"),
+                ("go", "postgres") => assert!(code.contains("get_item"), "go/postgres"),
+                ("go", "mysql") => assert!(code.contains("PlanQueryValueJSON"), "go/mysql"),
+                ("python", "sqlite") => assert!(code.contains("query_value_json"), "python/sqlite"),
+                ("python", "postgres") => assert!(code.contains("get_item"), "python/postgres"),
+                ("python", "mysql") => {
+                    assert!(code.contains("plan_query_value_json"), "python/mysql");
+                }
+                ("java", "sqlite") => assert!(code.contains("queryValueJson"), "java/sqlite"),
+                ("java", "postgres") => assert!(code.contains("get_item"), "java/postgres"),
+                ("java", "mysql") => assert!(code.contains("planQueryValueJson"), "java/mysql"),
+                ("kotlin", "sqlite") => assert!(code.contains("queryValueJson"), "kotlin/sqlite"),
+                ("kotlin", "postgres") => assert!(code.contains("get_item"), "kotlin/postgres"),
+                ("kotlin", "mysql") => {
+                    assert!(code.contains("planQueryValueJson"), "kotlin/mysql");
+                }
+                ("typescript", "sqlite") => {
+                    assert!(code.contains("queryValueJson"), "typescript/sqlite");
+                }
+                ("typescript", "postgres") => {
+                    assert!(code.contains("get_item"), "typescript/postgres");
+                }
+                ("typescript", "mysql") => {
+                    assert!(code.contains("planQueryValue"), "typescript/mysql");
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }

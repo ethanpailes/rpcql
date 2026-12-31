@@ -1,8 +1,9 @@
 use super::{
-    emit_doc, format_params_sig, go_string_literal, row_struct_name, to_camel_case, to_pascal_case,
+    emit_decode_stmt, emit_doc, format_go_type, format_params_sig, go_string_literal,
+    row_struct_name, to_camel_case, to_pascal_case, DecodeHelpers,
 };
 use crate::backend::GenContext;
-use crate::interface::InterfaceModReturn;
+use crate::interface::{InterfaceModReturn, InterfaceType};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -11,6 +12,7 @@ pub(super) fn emit_client(
     client_name: &str,
     ctx: &GenContext<'_>,
     imports: &mut BTreeSet<String>,
+    helpers: &mut DecodeHelpers,
 ) -> Result<(), String> {
     if ctx.driver != "rpcql-sqlite" {
         return Err(format!(
@@ -36,11 +38,22 @@ pub(super) fn emit_client(
     imports.insert("encoding/json".to_string());
     let _ = writeln!(out, "const rpcqlModuleJSON = {module_json_rhs}\n");
 
+    let has_value_queries = ctx
+        .interface
+        .queries
+        .iter()
+        .any(|q| q.return_type.is_some());
+
     out.push_str(
         "// Executor is satisfied by *rpcqlsqlite.DB and *rpcqlsqlite.Tx.\n\
 type Executor interface {\n\
-\tQueryJSON(moduleJSON, query string, argsJSON []byte) ([]byte, error)\n\
-\tModCountJSON(moduleJSON, modify string, argsJSON []byte) (int64, error)\n\
+\tQueryJSON(moduleJSON, query string, argsJSON []byte) ([]byte, error)\n",
+    );
+    if has_value_queries {
+        out.push_str("\tQueryValueJSON(moduleJSON, query string, argsJSON []byte) ([]byte, error)\n");
+    }
+    out.push_str(
+        "\tModCountJSON(moduleJSON, modify string, argsJSON []byte) (int64, error)\n\
 \tModRowsJSON(moduleJSON, modify string, argsJSON []byte) ([]byte, error)\n\
 }\n\n",
     );
@@ -54,9 +67,55 @@ func New{client_name}(exec Executor) *{client_name} {{\n\treturn &{client_name}{
     for q in &ctx.interface.queries {
         emit_doc(out, q.doc.as_deref(), "");
         let sig = format_params_sig(&q.params, ctx, imports, false)?;
-        let row_name = row_struct_name(&q.name);
         let method = to_pascal_case(&q.name);
         let args_list: Vec<String> = q.params.iter().map(|p| to_camel_case(&p.name)).collect();
+        if let Some(rt) = &q.return_type {
+            if matches!(rt, InterfaceType::Unit) {
+                let _ = writeln!(
+                    out,
+                    "func (c *{client_name}) {method}({}) error {{",
+                    sig.join(", ")
+                );
+                let _ = writeln!(out, "\targs, err := json.Marshal([]any{{{}}})", args_list.join(", "));
+                out.push_str("\tif err != nil {\n\t\treturn err\n\t}\n");
+                let _ = writeln!(
+                    out,
+                    "\t_, err = c.exec.QueryValueJSON(rpcqlModuleJSON, {:?}, args)\n\treturn err\n}}\n",
+                    q.runtime_name()
+                );
+            } else {
+                let ret_ty = format_go_type(rt, false, ctx, imports)?;
+                let _ = writeln!(
+                    out,
+                    "func (c *{client_name}) {method}({}) (_zero {ret_ty}, err error) {{",
+                    sig.join(", ")
+                );
+                let _ = writeln!(out, "\targs, err := json.Marshal([]any{{{}}})", args_list.join(", "));
+                out.push_str("\tif err != nil {\n\t\treturn _zero, err\n\t}\n");
+                let _ = writeln!(
+                    out,
+                    "\traw, err := c.exec.QueryValueJSON(rpcqlModuleJSON, {:?}, args)",
+                    q.runtime_name()
+                );
+                out.push_str("\tif err != nil {\n\t\treturn _zero, err\n\t}\n");
+                let mut counter = 0usize;
+                emit_decode_stmt(
+                    out,
+                    "\t",
+                    "raw",
+                    "out",
+                    rt,
+                    "_zero",
+                    ctx,
+                    imports,
+                    helpers,
+                    &mut counter,
+                )?;
+                out.push_str("\treturn out, nil\n}\n\n");
+            }
+            continue;
+        }
+        let row_name = row_struct_name(&q.name);
         let _ = writeln!(
             out,
             "func (c *{client_name}) {method}({}) ([]{row_name}, error) {{",

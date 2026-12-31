@@ -211,7 +211,9 @@ typedef int (*rows_fn_t)(
     RpcqlSqliteDb *, const RpcqlSqliteModule *, const char *, const char *, char **, char **
 );
 
-static napi_value invoke_rows(napi_env env, napi_callback_info info, rows_fn_t fn) {
+static napi_value invoke_rows(
+    napi_env env, napi_callback_info info, rows_fn_t fn, const char *fallback
+) {
     size_t argc = 4;
     napi_value argv[4];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
@@ -250,17 +252,21 @@ static napi_value invoke_rows(napi_env env, napi_callback_info info, rows_fn_t f
     }
 
     napi_value out = NULL;
-    napi_create_string_utf8(env, rows_json != NULL ? rows_json : "[]", NAPI_AUTO_LENGTH, &out);
+    napi_create_string_utf8(env, rows_json != NULL ? rows_json : fallback, NAPI_AUTO_LENGTH, &out);
     if (rows_json != NULL) rpcql_sqlite_string_free(rows_json);
     return out;
 }
 
 static napi_value fn_query_json(napi_env env, napi_callback_info info) {
-    return invoke_rows(env, info, rpcql_sqlite_query_json);
+    return invoke_rows(env, info, rpcql_sqlite_query_json, "[]");
+}
+
+static napi_value fn_query_value_json(napi_env env, napi_callback_info info) {
+    return invoke_rows(env, info, rpcql_sqlite_query_value_json, "null");
 }
 
 static napi_value fn_mod_rows_json(napi_env env, napi_callback_info info) {
-    return invoke_rows(env, info, rpcql_sqlite_mod_rows_json);
+    return invoke_rows(env, info, rpcql_sqlite_mod_rows_json, "[]");
 }
 
 static napi_value fn_mod_count_json(napi_env env, napi_callback_info info) {
@@ -313,6 +319,7 @@ static napi_value init(napi_env env, napi_value exports) {
         {"moduleLoad", NULL, fn_module_load, NULL, NULL, NULL, napi_default, NULL},
         {"moduleFree", NULL, fn_module_free, NULL, NULL, NULL, napi_default, NULL},
         {"queryJson", NULL, fn_query_json, NULL, NULL, NULL, napi_default, NULL},
+        {"queryValueJson", NULL, fn_query_value_json, NULL, NULL, NULL, napi_default, NULL},
         {"modCountJson", NULL, fn_mod_count_json, NULL, NULL, NULL, napi_default, NULL},
         {"modRowsJson", NULL, fn_mod_rows_json, NULL, NULL, NULL, napi_default, NULL},
     };

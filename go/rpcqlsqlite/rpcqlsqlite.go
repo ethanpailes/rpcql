@@ -126,6 +126,29 @@ func (db *DB) QueryJSON(moduleJSON, query string, argsJSON []byte) ([]byte, erro
 	return []byte(C.GoString(cRows)), nil
 }
 
+// QueryValueJSON executes any `query` entry point (including `First<R>`, `One<R>`, and composite
+// returns) and returns the raw serialized JSON value.
+func (db *DB) QueryValueJSON(moduleJSON, query string, argsJSON []byte) ([]byte, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	mod, err := db.loadModuleLocked(moduleJSON)
+	if err != nil {
+		return nil, err
+	}
+	cQuery := C.CString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	cArgs := C.CString(string(argsJSON))
+	defer C.free(unsafe.Pointer(cArgs))
+
+	var cVal *C.char
+	var cErr *C.char
+	if C.rpcql_sqlite_query_value_json(db.ptr, mod, cQuery, cArgs, &cVal, &cErr) != 0 {
+		return nil, takeError(cErr)
+	}
+	defer C.rpcql_sqlite_string_free(cVal)
+	return []byte(C.GoString(cVal)), nil
+}
+
 // ModCountJSON executes a `modify` entry point returning an affected-row count.
 func (db *DB) ModCountJSON(moduleJSON, modify string, argsJSON []byte) (int64, error) {
 	db.mu.Lock()
@@ -171,6 +194,10 @@ func (db *DB) ModRowsJSON(moduleJSON, modify string, argsJSON []byte) ([]byte, e
 
 func (tx *Tx) QueryJSON(moduleJSON, query string, argsJSON []byte) ([]byte, error) {
 	return tx.db.QueryJSON(moduleJSON, query, argsJSON)
+}
+
+func (tx *Tx) QueryValueJSON(moduleJSON, query string, argsJSON []byte) ([]byte, error) {
+	return tx.db.QueryValueJSON(moduleJSON, query, argsJSON)
 }
 
 func (tx *Tx) ModCountJSON(moduleJSON, modify string, argsJSON []byte) (int64, error) {

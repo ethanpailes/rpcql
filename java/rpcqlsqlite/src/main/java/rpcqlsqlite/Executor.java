@@ -4,6 +4,8 @@ package rpcqlsqlite;
 public interface Executor {
     String queryJson(String moduleJson, String query, String argsJson);
 
+    String queryValueJson(String moduleJson, String query, String argsJson);
+
     long modCountJson(String moduleJson, String modify, String argsJson);
 
     String modRowsJson(String moduleJson, String modify, String argsJson);

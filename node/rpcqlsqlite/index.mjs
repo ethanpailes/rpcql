@@ -58,6 +58,10 @@ export class Transaction {
     return this.#db.queryJson(moduleJson, query, argsJson);
   }
 
+  queryValueJson(moduleJson, query, argsJson) {
+    return this.#db.queryValueJson(moduleJson, query, argsJson);
+  }
+
   modCountJson(moduleJson, modify, argsJson) {
     return this.#db.modCountJson(moduleJson, modify, argsJson);
   }
@@ -106,6 +110,12 @@ export class Database {
     const db = this.#requireOpen();
     const mod = this.#loadModule(moduleJson);
     return addon.queryJson(db, mod, query, argsJson);
+  }
+
+  queryValueJson(moduleJson, query, argsJson) {
+    const db = this.#requireOpen();
+    const mod = this.#loadModule(moduleJson);
+    return addon.queryValueJson(db, mod, query, argsJson);
   }
 
   modCountJson(moduleJson, modify, argsJson) {

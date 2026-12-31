@@ -1,5 +1,6 @@
 use super::{
-    ModuleLayout, emit_build_module_json, emit_javadoc, format_params_sig, java_ident,
+    Base64Mode, DecodeNeeds, ModuleLayout, emit_build_module_json, emit_javadoc, emit_json_parser,
+    emit_value_decoders, format_decode_expr, format_java_type, format_params_sig, java_ident,
     java_param_ident, java_string_literal, row_record_name, to_camel_case,
 };
 use crate::backend::GenContext;
@@ -39,6 +40,9 @@ pub(super) fn emit_client(
     }
 
     let has_ops = !ctx.interface.queries.is_empty() || !ctx.interface.modifications.is_empty();
+    let has_value_queries = ctx.interface.queries.iter().any(|q| q.return_type.is_some());
+    let has_plain_ops = ctx.interface.queries.iter().any(|q| q.return_type.is_none())
+        || !ctx.interface.modifications.is_empty();
     *needs_json_writer = true;
     imports.insert("java.sql.Connection".to_string());
     imports.insert("java.sql.ResultSet".to_string());
@@ -49,8 +53,11 @@ pub(super) fn emit_client(
         imports.insert("java.sql.PreparedStatement".to_string());
         imports.insert("java.sql.Types".to_string());
         imports.insert("java.util.List".to_string());
+    }
+    if has_plain_ops {
         imports.insert("rpcqlmysql.PlannedSql".to_string());
     }
+    let mut decode_needs = DecodeNeeds::default();
 
     if let Some(expr) = ctx.shared_module_expr {
         let _ = writeln!(out, "    private static final String MODULE_JSON = {expr};\n");
@@ -90,6 +97,21 @@ pub(super) fn emit_client(
     ));
 
     for q in &ctx.interface.queries {
+        if let Some(rt) = &q.return_type {
+            emit_value_method(
+                out,
+                &q.name,
+                &q.runtime_name(),
+                q.doc.as_deref(),
+                &q.params,
+                rt,
+                ctx,
+                layout,
+                imports,
+                &mut decode_needs,
+            )?;
+            continue;
+        }
         imports.insert("java.util.ArrayList".to_string());
         imports.insert("java.util.List".to_string());
         emit_javadoc(out, q.doc.as_deref(), "    ");
@@ -175,11 +197,182 @@ pub(super) fn emit_client(
         ));
     }
 
+    if has_value_queries {
+        imports.insert("java.sql.ResultSetMetaData".to_string());
+        imports.insert("java.util.ArrayList".to_string());
+        imports.insert("java.util.Base64".to_string());
+        imports.insert("java.util.LinkedHashMap".to_string());
+        imports.insert("java.util.List".to_string());
+        imports.insert("java.util.Map".to_string());
+        emit_value_plan_helpers(out);
+        emit_value_decoders(
+            out,
+            ctx,
+            layout,
+            imports,
+            needs_json_writer,
+            &mut decode_needs,
+        )?;
+        let base64_mode = if decode_needs.base64 {
+            Base64Mode::StringOrBytes
+        } else {
+            Base64Mode::None
+        };
+        emit_json_parser(out, imports, base64_mode, true);
+    }
+
     if let Some(module_json) = module_json {
         emit_build_module_json(out, module_json);
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_value_method(
+    out: &mut String,
+    name: &str,
+    runtime_name: &str,
+    doc: Option<&str>,
+    params: &[InterfaceField],
+    return_type: &InterfaceType,
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+    imports: &mut BTreeSet<String>,
+    decode_needs: &mut DecodeNeeds,
+) -> Result<(), String> {
+    emit_javadoc(out, doc, "    ");
+    let sig = format_params_sig(params, ctx, layout, imports)?;
+    let method = java_ident(&to_camel_case(name));
+    let is_unit = matches!(return_type, InterfaceType::Unit);
+    let ret_ty = if is_unit {
+        "void".to_string()
+    } else {
+        format_java_type(return_type, false, ctx, layout, imports)?
+    };
+    let _ = writeln!(
+        out,
+        "    public {ret_ty} {method}({sig}) throws SQLException {{"
+    );
+    emit_args_json(out, params);
+    let _ = writeln!(
+        out,
+        "        String _rpcqlPlanRaw = Planner.planQueryValueJson(MODULE_JSON, {}, _rpcqlArgs);",
+        java_string_literal(runtime_name)
+    );
+    if is_unit {
+        let _ = writeln!(
+            out,
+            "        executeValuePlan({}, _rpcqlPlanRaw);",
+            java_string_literal(name)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        Object _rpcqlVal = executeValuePlan({}, _rpcqlPlanRaw);",
+            java_string_literal(name)
+        );
+        let mut var_counter = 0usize;
+        let expr = format_decode_expr(
+            return_type,
+            "_rpcqlVal",
+            false,
+            ctx,
+            &mut var_counter,
+            decode_needs,
+        )?;
+        let _ = writeln!(out, "        return {expr};");
+    }
+    out.push_str("    }\n\n");
+    Ok(())
+}
+
+fn emit_value_plan_helpers(out: &mut String) {
+    out.push_str(concat!(
+        "    @SuppressWarnings(\"unchecked\")\n",
+        "    private Object executeValuePlan(String queryName, String planRaw) throws SQLException {\n",
+        "        Map<String, Object> plan = (Map<String, Object>) new JsonParser(planRaw).parseValue();\n",
+        "        List<Object> queries = (List<Object>) plan.get(\"queries\");\n",
+        "        List<Object> slots = new ArrayList<>(queries.size());\n",
+        "        for (Object qObj : queries) {\n",
+        "            Map<String, Object> slot = (Map<String, Object>) qObj;\n",
+        "            Map<String, Object> sqlObj = (Map<String, Object>) slot.get(\"sql\");\n",
+        "            String sql = (String) sqlObj.get(\"sql\");\n",
+        "            List<Object> rawParams = (List<Object>) sqlObj.get(\"params\");\n",
+        "            List<Object> params = decodePlanParams(rawParams);\n",
+        "            String cardinality = (String) slot.get(\"cardinality\");\n",
+        "            List<Object> rows = new ArrayList<>();\n",
+        "            try (PreparedStatement ps = conn.prepareStatement(sql)) {\n",
+        "                bindParams(ps, params);\n",
+        "                try (ResultSet rs = ps.executeQuery()) {\n",
+        "                    ResultSetMetaData meta = rs.getMetaData();\n",
+        "                    int colCount = meta.getColumnCount();\n",
+        "                    while (rs.next()) {\n",
+        "                        Map<String, Object> row = new LinkedHashMap<>(colCount);\n",
+        "                        for (int c = 1; c <= colCount; c++) {\n",
+        "                            Object val = rs.getObject(c);\n",
+        "                            if (val instanceof String s && \"JSON\".equalsIgnoreCase(meta.getColumnTypeName(c))) {\n",
+        "                                val = new JsonParser(s).parseValue();\n",
+        "                            }\n",
+        "                            row.put(meta.getColumnLabel(c), val);\n",
+        "                        }\n",
+        "                        rows.add(row);\n",
+        "                    }\n",
+        "                }\n",
+        "            }\n",
+        "            switch (cardinality) {\n",
+        "                case \"many\" -> slots.add(rows);\n",
+        "                case \"optional\" -> slots.add(rows.isEmpty() ? null : rows.get(0));\n",
+        "                case \"one\" -> {\n",
+        "                    if (rows.size() != 1) {\n",
+        "                        throw new SQLException(\"query `\" + queryName + \"`: `one()` expected exactly 1 row, got \" + rows.size());\n",
+        "                    }\n",
+        "                    slots.add(rows.get(0));\n",
+        "                }\n",
+        "                default -> throw new SQLException(\"query `\" + queryName + \"`: unknown cardinality `\" + cardinality + \"`\");\n",
+        "            }\n",
+        "        }\n",
+        "        return spliceTemplate(plan.get(\"template\"), slots);\n",
+        "    }\n\n",
+        "    @SuppressWarnings(\"unchecked\")\n",
+        "    private static List<Object> decodePlanParams(List<Object> rawParams) {\n",
+        "        List<Object> params = new ArrayList<>(rawParams.size());\n",
+        "        for (Object item : rawParams) {\n",
+        "            Map<String, Object> param = (Map<String, Object>) item;\n",
+        "            String kind = (String) param.get(\"kind\");\n",
+        "            switch (kind) {\n",
+        "                case \"null\" -> params.add(null);\n",
+        "                case \"blob\" -> params.add(Base64.getDecoder().decode((String) param.get(\"value\")));\n",
+        "                case \"int\" -> params.add(((Number) param.get(\"value\")).longValue());\n",
+        "                case \"float8\" -> params.add(((Number) param.get(\"value\")).doubleValue());\n",
+        "                default -> params.add(param.get(\"value\"));\n",
+        "            }\n",
+        "        }\n",
+        "        return params;\n",
+        "    }\n\n",
+        "    @SuppressWarnings(\"unchecked\")\n",
+        "    private static Object spliceTemplate(Object tpl, List<Object> slots) {\n",
+        "        if (tpl instanceof Map<?, ?> rawMap) {\n",
+        "            Map<String, Object> map = (Map<String, Object>) rawMap;\n",
+        "            if (map.size() == 1 && map.get(\"$rpcql_rel\") instanceof Number n) {\n",
+        "                return slots.get(n.intValue());\n",
+        "            }\n",
+        "            Map<String, Object> out = new LinkedHashMap<>(map.size());\n",
+        "            for (Map.Entry<String, Object> entry : map.entrySet()) {\n",
+        "                out.put(entry.getKey(), spliceTemplate(entry.getValue(), slots));\n",
+        "            }\n",
+        "            return out;\n",
+        "        }\n",
+        "        if (tpl instanceof List<?> list) {\n",
+        "            List<Object> out = new ArrayList<>(list.size());\n",
+        "            for (Object item : list) {\n",
+        "                out.add(spliceTemplate(item, slots));\n",
+        "            }\n",
+        "            return out;\n",
+        "        }\n",
+        "        return tpl;\n",
+        "    }\n\n",
+    ));
 }
 
 fn emit_args_json(out: &mut String, params: &[InterfaceField]) {

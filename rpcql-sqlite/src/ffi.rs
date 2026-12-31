@@ -229,6 +229,52 @@ pub unsafe extern "C" fn rpcql_sqlite_query_json(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rpcql_sqlite_query_value_json(
+    db: *mut RpcqlSqliteDb,
+    loaded: *const RpcqlSqliteModule,
+    query: *const c_char,
+    args_json: *const c_char,
+    out_value_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard(out_err, || {
+        if out_value_json.is_null() {
+            return Err("argument `out_value_json` must not be null".to_string());
+        }
+        unsafe {
+            *out_value_json = ptr::null_mut();
+        }
+        let db = unsafe { db.as_mut() }
+            .ok_or_else(|| "argument `db` must not be null".to_string())?;
+        let loaded = unsafe { loaded.as_ref() }
+            .ok_or_else(|| "argument `mod` must not be null".to_string())?;
+        let query_name = unsafe { read_cstr(query, "query") }?;
+        let args_str = unsafe { read_cstr(args_json, "args_json") }?;
+
+        db.ensure_verified(loaded)?;
+        let q = loaded
+            .module
+            .queries
+            .iter()
+            .find(|item| item.name == query_name)
+            .ok_or_else(|| format!("unknown query `{query_name}`"))?;
+        let parsed: serde_json::Value = serde_json::from_str(args_str)
+            .map_err(|e| format!("failed to parse args JSON: {e}"))?;
+        let args = decode_args_json(&loaded.module, "query", &q.name, &q.named_params, &parsed)?;
+
+        let runner = SqliteRunner::new(&db.conn);
+        runner.mark_verified_hash(&loaded.content_hash);
+        let value = runner
+            .execute_value(&loaded.module, query_name, args)
+            .map_err(|e| e.to_string())?;
+        let encoded = serde_json::to_string(&value)
+            .map_err(|e| format!("failed to serialize query value JSON: {e}"))?;
+        unsafe { set_out_string(out_value_json, encoded) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rpcql_sqlite_mod_count_json(
     db: *mut RpcqlSqliteDb,
     loaded: *const RpcqlSqliteModule,

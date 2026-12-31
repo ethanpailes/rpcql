@@ -164,6 +164,9 @@ pub fn collect_foreign_modules(
         for t in q.returns.fields.values() {
             visit_type_modules(t, current, &mut out);
         }
+        if let Some(rt) = &q.return_type {
+            visit_type_modules(rt, current, &mut out);
+        }
     }
     for m in &schema.modifications {
         for p in &m.params {
@@ -267,4 +270,357 @@ pub fn is_multi_module(interface: &InterfaceSchema) -> bool {
         || interface.enums.iter().any(|e| !e.module.is_empty())
         || interface.queries.iter().any(|q| !q.module.is_empty())
         || interface.modifications.iter().any(|m| !m.module.is_empty())
+}
+
+/// Rewrites every anonymous `InterfaceType::Record` and `InterfaceType::Rel` into a synthesized
+/// named `InterfaceStruct` (with `output_only = true`), turning `Rel` into `List` (`Many`),
+/// `Maybe` (`Optional`), or the bare struct (`One`). Plain `rel R` queries (`return_type: None`)
+/// are left completely untouched.
+pub fn normalize_interface(mut schema: InterfaceSchema) -> InterfaceSchema {
+    use crate::interface::{InterfaceField, InterfaceStruct, RowCardinality};
+    use std::collections::HashSet;
+
+    let mut used: HashSet<(Vec<String>, String)> = HashSet::new();
+    for s in &schema.structs {
+        used.insert((s.module.clone(), s.name.clone()));
+    }
+    for e in &schema.enums {
+        used.insert((e.module.clone(), e.name.clone()));
+    }
+    for q in &schema.queries {
+        if q.return_type.is_none() {
+            used.insert((q.module.clone(), format!("{}Row", pascal_case(&q.name))));
+        }
+    }
+    for m in &schema.modifications {
+        if matches!(m.returns, InterfaceModReturn::Rows { .. }) {
+            used.insert((m.module.clone(), format!("{}Row", pascal_case(&m.name))));
+        }
+    }
+
+    let mut synthesized: Vec<InterfaceStruct> = Vec::new();
+    let alloc_struct = |module: &[String],
+                        hint: &str,
+                        fields: &std::collections::BTreeMap<String, InterfaceType>,
+                        used: &mut HashSet<(Vec<String>, String)>,
+                        synthesized: &mut Vec<InterfaceStruct>|
+     -> String {
+        let base = format!("{hint}Row");
+        let mut name = base.clone();
+        let mut suffix = 2usize;
+        while !used.insert((module.to_vec(), name.clone())) {
+            name = format!("{base}{suffix}");
+            suffix += 1;
+        }
+        let field_list = fields
+            .iter()
+            .map(|(k, v)| InterfaceField {
+                name: k.clone(),
+                ty: v.clone(),
+                doc: None,
+            })
+            .collect();
+        synthesized.push(InterfaceStruct {
+            module: module.to_vec(),
+            name: name.clone(),
+            type_params: Vec::new(),
+            doc: None,
+            fields: field_list,
+            output_only: true,
+        });
+        name
+    };
+
+    fn rewrite_type(
+        ty: InterfaceType,
+        module: &[String],
+        hint: &str,
+        used: &mut HashSet<(Vec<String>, String)>,
+        synthesized: &mut Vec<InterfaceStruct>,
+        alloc: &impl Fn(
+            &[String],
+            &str,
+            &std::collections::BTreeMap<String, InterfaceType>,
+            &mut HashSet<(Vec<String>, String)>,
+            &mut Vec<InterfaceStruct>,
+        ) -> String,
+    ) -> (InterfaceType, bool) {
+        match ty {
+            InterfaceType::Record { fields } => {
+                let mut norm_fields = std::collections::BTreeMap::new();
+                for (k, v) in fields {
+                    let sub_hint = format!("{hint}{}", pascal_case(&k));
+                    let (nv, _) = rewrite_type(v, module, &sub_hint, used, synthesized, alloc);
+                    norm_fields.insert(k, nv);
+                }
+                let name = alloc(module, hint, &norm_fields, used, synthesized);
+                (
+                    InterfaceType::Struct {
+                        module: module.to_vec(),
+                        name,
+                        args: Vec::new(),
+                    },
+                    true,
+                )
+            }
+            InterfaceType::Rel { row, cardinality } => {
+                let name = alloc(module, hint, &row, used, synthesized);
+                let row_ty = InterfaceType::Struct {
+                    module: module.to_vec(),
+                    name,
+                    args: Vec::new(),
+                };
+                let wrapped = match cardinality {
+                    RowCardinality::Many => InterfaceType::List {
+                        inner: Box::new(row_ty),
+                    },
+                    RowCardinality::Optional => InterfaceType::Maybe {
+                        inner: Box::new(row_ty),
+                    },
+                    RowCardinality::One => row_ty,
+                };
+                (wrapped, true)
+            }
+            InterfaceType::Maybe { inner } => {
+                let (ni, had) = rewrite_type(*inner, module, hint, used, synthesized, alloc);
+                (
+                    InterfaceType::Maybe {
+                        inner: Box::new(ni),
+                    },
+                    had,
+                )
+            }
+            InterfaceType::List { inner } => {
+                let (ni, had) = rewrite_type(*inner, module, hint, used, synthesized, alloc);
+                (
+                    InterfaceType::List {
+                        inner: Box::new(ni),
+                    },
+                    had,
+                )
+            }
+            InterfaceType::Tuple { items } => {
+                let mut had_any = false;
+                let new_items = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, it)| {
+                        let sub_hint = format!("{hint}{}", i + 1);
+                        let (ni, had) = rewrite_type(it, module, &sub_hint, used, synthesized, alloc);
+                        had_any |= had;
+                        ni
+                    })
+                    .collect();
+                (InterfaceType::Tuple { items: new_items }, had_any)
+            }
+            InterfaceType::Struct {
+                module: sm,
+                name,
+                args,
+            } => {
+                let mut had_any = false;
+                let new_args = args
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let sub_hint = if i == 0 {
+                            format!("{hint}{}", pascal_case(&name))
+                        } else {
+                            format!("{hint}{}{}", pascal_case(&name), i + 1)
+                        };
+                        let (na, had) = rewrite_type(a, module, &sub_hint, used, synthesized, alloc);
+                        had_any |= had;
+                        na
+                    })
+                    .collect();
+                (
+                    InterfaceType::Struct {
+                        module: sm,
+                        name,
+                        args: new_args,
+                    },
+                    had_any,
+                )
+            }
+            InterfaceType::Enum {
+                module: em,
+                name,
+                args,
+            } => {
+                let mut had_any = false;
+                let new_args = args
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let sub_hint = if i == 0 {
+                            format!("{hint}{}", pascal_case(&name))
+                        } else {
+                            format!("{hint}{}{}", pascal_case(&name), i + 1)
+                        };
+                        let (na, had) = rewrite_type(a, module, &sub_hint, used, synthesized, alloc);
+                        had_any |= had;
+                        na
+                    })
+                    .collect();
+                (
+                    InterfaceType::Enum {
+                        module: em,
+                        name,
+                        args: new_args,
+                    },
+                    had_any,
+                )
+            }
+            other => (other, false),
+        }
+    }
+
+    for s in &mut schema.structs {
+        let mut had_rel = false;
+        let smod = s.module.clone();
+        let sp = pascal_case(&s.name);
+        for f in &mut s.fields {
+            let hint = format!("{sp}{}", pascal_case(&f.name));
+            let old = std::mem::replace(&mut f.ty, InterfaceType::Unit);
+            let (nt, had) =
+                rewrite_type(old, &smod, &hint, &mut used, &mut synthesized, &alloc_struct);
+            f.ty = nt;
+            had_rel |= had;
+        }
+        if had_rel {
+            s.output_only = true;
+        }
+    }
+    for e in &mut schema.enums {
+        let mut had_rel = false;
+        let emod = e.module.clone();
+        let ep = pascal_case(&e.name);
+        for v in &mut e.variants {
+            let vp = pascal_case(&v.name);
+            match &mut v.kind {
+                InterfaceVariantKind::Unit => {}
+                InterfaceVariantKind::Tuple { fields } => {
+                    let multi = fields.len() > 1;
+                    for (i, f) in fields.iter_mut().enumerate() {
+                        let hint = if multi {
+                            format!("{ep}{vp}{}", i + 1)
+                        } else {
+                            format!("{ep}{vp}")
+                        };
+                        let old = std::mem::replace(f, InterfaceType::Unit);
+                        let (nt, had) = rewrite_type(
+                            old,
+                            &emod,
+                            &hint,
+                            &mut used,
+                            &mut synthesized,
+                            &alloc_struct,
+                        );
+                        *f = nt;
+                        had_rel |= had;
+                    }
+                }
+                InterfaceVariantKind::Struct { fields } => {
+                    for f in fields {
+                        let hint = format!("{ep}{vp}{}", pascal_case(&f.name));
+                        let old = std::mem::replace(&mut f.ty, InterfaceType::Unit);
+                        let (nt, had) = rewrite_type(
+                            old,
+                            &emod,
+                            &hint,
+                            &mut used,
+                            &mut synthesized,
+                            &alloc_struct,
+                        );
+                        f.ty = nt;
+                        had_rel |= had;
+                    }
+                }
+            }
+        }
+        if had_rel {
+            e.output_only = true;
+        }
+    }
+    for q in &mut schema.queries {
+        if let Some(rt) = q.return_type.take() {
+            let hint = pascal_case(&q.name);
+            let (nt, _) = rewrite_type(
+                rt,
+                &q.module,
+                &hint,
+                &mut used,
+                &mut synthesized,
+                &alloc_struct,
+            );
+            q.return_type = Some(nt);
+        }
+    }
+
+    // Place synthesized row structs before user structs that reference them (and keep stable order).
+    synthesized.extend(schema.structs);
+    schema.structs = synthesized;
+
+    // Transitive closure: mark any struct/enum that references an `output_only` struct/enum.
+    let mut output_only_types: HashSet<(Vec<String>, String)> = HashSet::new();
+    for s in &schema.structs {
+        if s.output_only {
+            output_only_types.insert((s.module.clone(), s.name.clone()));
+        }
+    }
+    for e in &schema.enums {
+        if e.output_only {
+            output_only_types.insert((e.module.clone(), e.name.clone()));
+        }
+    }
+    fn refs_output_only(ty: &InterfaceType, set: &HashSet<(Vec<String>, String)>) -> bool {
+        match ty {
+            InterfaceType::Struct { module, name, args }
+            | InterfaceType::Enum { module, name, args } => {
+                set.contains(&(module.clone(), name.clone()))
+                    || args.iter().any(|a| refs_output_only(a, set))
+            }
+            InterfaceType::Maybe { inner } | InterfaceType::List { inner } => {
+                refs_output_only(inner, set)
+            }
+            InterfaceType::Tuple { items } => items.iter().any(|i| refs_output_only(i, set)),
+            InterfaceType::Record { .. } | InterfaceType::Rel { .. } => true,
+            InterfaceType::Scalar { .. } | InterfaceType::Unit | InterfaceType::TypeParam { .. } => {
+                false
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for s in &mut schema.structs {
+            if !s.output_only && s.fields.iter().any(|f| refs_output_only(&f.ty, &output_only_types)) {
+                s.output_only = true;
+                output_only_types.insert((s.module.clone(), s.name.clone()));
+                changed = true;
+            }
+        }
+        for e in &mut schema.enums {
+            if !e.output_only {
+                let any = e.variants.iter().any(|v| match &v.kind {
+                    InterfaceVariantKind::Unit => false,
+                    InterfaceVariantKind::Tuple { fields } => {
+                        fields.iter().any(|f| refs_output_only(f, &output_only_types))
+                    }
+                    InterfaceVariantKind::Struct { fields } => {
+                        fields.iter().any(|f| refs_output_only(&f.ty, &output_only_types))
+                    }
+                });
+                if any {
+                    e.output_only = true;
+                    output_only_types.insert((e.module.clone(), e.name.clone()));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    schema
 }

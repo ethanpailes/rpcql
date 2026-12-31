@@ -32,6 +32,7 @@ public final class Database implements Executor, AutoCloseable {
         final MethodHandle moduleLoad;
         final MethodHandle moduleFree;
         final MethodHandle queryJson;
+        final MethodHandle queryValueJson;
         final MethodHandle modCountJson;
         final MethodHandle modRowsJson;
         final MethodHandle stringFree;
@@ -49,6 +50,9 @@ public final class Database implements Executor, AutoCloseable {
             this.moduleFree = downcall(linker, lookup, "rpcql_sqlite_module_free",
                     FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
             this.queryJson = downcall(linker, lookup, "rpcql_sqlite_query_json",
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            this.queryValueJson = downcall(linker, lookup, "rpcql_sqlite_query_value_json",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             this.modCountJson = downcall(linker, lookup, "rpcql_sqlite_mod_count_json",
@@ -136,6 +140,11 @@ public final class Database implements Executor, AutoCloseable {
     @Override
     public String queryJson(String moduleJson, String query, String argsJson) {
         return invokeRows(nativeLib.queryJson, moduleJson, query, argsJson);
+    }
+
+    @Override
+    public String queryValueJson(String moduleJson, String query, String argsJson) {
+        return invokeRows(nativeLib.queryValueJson, moduleJson, query, argsJson);
     }
 
     @Override
