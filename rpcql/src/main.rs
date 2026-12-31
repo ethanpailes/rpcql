@@ -52,6 +52,31 @@ enum SubcommandKind {
     Check,
     /// Run all `suite` query tests in the project.
     Test(TestArgs),
+    /// Show the lowered SQL and database EXPLAIN plan for a `query` or `modify` entry point.
+    Explain(ExplainArgs),
+}
+
+#[derive(Args)]
+struct ExplainArgs {
+    /// Qualified `query` or `modify` entry point name (e.g. `inventory::get_vehicle`).
+    entry: String,
+
+    /// Entry point arguments as a JSON array (positional) or JSON object (keyed by parameter name).
+    #[arg(long, conflicts_with = "args_file")]
+    args: Option<String>,
+
+    /// Read entry point arguments JSON from a file.
+    #[arg(long = "args-file", conflicts_with = "args")]
+    args_file: Option<PathBuf>,
+
+    /// Print only the lowered SQL and bound parameters without running EXPLAIN against a database.
+    #[arg(long = "sql-only")]
+    sql_only: bool,
+
+    /// Database connection URL (also reads `RPCQL_DB_URL`, then `DATABASE_URL`).
+    /// For SQLite, defaults to an in-memory database initialized from `schema` in `rpcql.toml`.
+    #[arg(long = "db-url")]
+    db_url: Option<String>,
 }
 
 #[derive(Args)]
@@ -106,6 +131,9 @@ fn main() -> ExitCode {
         ),
         SubcommandKind::Check => run_check(cli.config.as_deref(), cli.rpcqlc.as_deref()),
         SubcommandKind::Test(args) => run_test(args, cli.config.as_deref(), cli.rpcqlc.as_deref()),
+        SubcommandKind::Explain(args) => {
+            run_explain(args, cli.config.as_deref(), cli.rpcqlc.as_deref())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -223,6 +251,46 @@ fn run_test(
     })?;
     if !status.success() {
         return Err("one or more tests failed".to_string());
+    }
+    Ok(())
+}
+
+fn run_explain(
+    args: ExplainArgs,
+    explicit_config: Option<&Path>,
+    rpcqlc_override: Option<&Path>,
+) -> Result<(), String> {
+    let project = load_project(explicit_config)?;
+    let schema_path = resolve_schema(&project)?;
+    let entry_path = resolve_entry_file(&project)?;
+    let rpcqlc = resolve_tool("rpcqlc", rpcqlc_override);
+
+    let mut cmd = Command::new(&rpcqlc);
+    cmd.arg("explain")
+        .arg(&entry_path)
+        .arg(&args.entry)
+        .args(["--dialect", project.config.dialect.as_str()]);
+    push_schema_flag(&mut cmd, &schema_path);
+    if let Some(inline_args) = &args.args {
+        cmd.arg("--args").arg(inline_args);
+    }
+    if let Some(args_file) = &args.args_file {
+        cmd.arg("--args-file").arg(args_file);
+    }
+    if args.sql_only {
+        cmd.arg("--sql-only");
+    }
+    if let Some(db_url) = &args.db_url {
+        cmd.arg("--db-url").arg(db_url);
+    }
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "failed to invoke `{}`: {e} (ensure `rpcqlc` is installed next to `rpcql` or on PATH, or pass `--rpcqlc`)",
+            rpcqlc.display()
+        )
+    })?;
+    if !status.success() {
+        return Err("explain failed".to_string());
     }
     Ok(())
 }

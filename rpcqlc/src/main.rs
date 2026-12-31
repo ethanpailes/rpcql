@@ -1,3 +1,4 @@
+mod explain;
 mod mysql_test;
 mod pg_test;
 
@@ -25,6 +26,8 @@ enum Command {
     Compile(CompileArgs),
     /// Compile and run all `suite` tests in an rpcql project.
     Test(TestArgs),
+    /// Lower a `query` or `modify` entry point to SQL and optionally run EXPLAIN against a database.
+    Explain(explain::ExplainArgs),
 }
 
 #[derive(Args)]
@@ -50,7 +53,7 @@ struct TestArgs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum DialectArg {
+pub(crate) enum DialectArg {
     Sqlite,
     Postgres,
     Mysql,
@@ -118,17 +121,52 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Explain(args) => match explain::run_explain(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+pub(crate) fn load_catalog_from_paths(
+    ddl: &[PathBuf],
+    schema_json: Option<&std::path::Path>,
+    dialect: &dyn Dialect,
+) -> Result<Catalog, String> {
+    if let Some(json_path) = schema_json {
+        load_catalog_from_json_file(json_path)
+    } else if !ddl.is_empty() {
+        load_catalog_from_ddl_files(ddl, dialect)
+    } else {
+        Err("either `--ddl <file>` or `--schema-json <file>` must be provided".to_string())
     }
 }
 
 fn load_catalog(args: &CompileArgs, dialect: &dyn Dialect) -> Result<Catalog, String> {
-    if let Some(json_path) = &args.schema_json {
-        load_catalog_from_json_file(json_path)
-    } else if !args.ddl.is_empty() {
-        load_catalog_from_ddl_files(&args.ddl, dialect)
-    } else {
-        Err("either `--ddl <file>` or `--schema-json <file>` must be provided".to_string())
-    }
+    load_catalog_from_paths(&args.ddl, args.schema_json.as_deref(), dialect)
+}
+
+pub(crate) fn format_diagnostics(
+    errs: &[rpcql_compiler::Diagnostic],
+    loader: &rpcql_compiler::FsModuleLoader,
+    entry_source: &str,
+) -> String {
+    errs.iter()
+        .map(|d| {
+            if let Some(m) = &d.module
+                && let Some(path) = loader.resolve_path(m)
+                && let Ok(mod_src) = fs::read_to_string(&path)
+            {
+                d.format_in_file(&path.display().to_string(), &mod_src)
+            } else {
+                d.format(entry_source)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn run_compile(args: CompileArgs) -> Result<(), String> {

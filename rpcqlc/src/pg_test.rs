@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct PgAnyNull;
+pub(crate) struct PgAnyNull;
 
 impl std::fmt::Debug for PgAnyNull {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -41,7 +41,7 @@ impl ToSql for PgAnyNull {
 /// Sends a string value using PostgreSQL's text wire format so Postgres parses `uuid`, `numeric`,
 /// `jsonb`, `timestamptz`, `date`, `time`, `interval`, `inet`, and user `ENUM` types natively.
 #[derive(Debug)]
-struct PgTextParam(String);
+pub(crate) struct PgTextParam(String);
 
 impl ToSql for PgTextParam {
     fn to_sql(
@@ -65,7 +65,7 @@ impl ToSql for PgTextParam {
 }
 
 #[derive(Debug)]
-enum PgParam {
+pub(crate) enum PgParam {
     Null(PgAnyNull),
     Bool(bool),
     Int(i64),
@@ -96,7 +96,7 @@ impl PgParam {
         }
     }
 
-    fn as_to_sql(&self) -> &(dyn ToSql + Sync) {
+    pub(crate) fn as_to_sql(&self) -> &(dyn ToSql + Sync) {
         match self {
             Self::Null(n) => n,
             Self::Bool(b) => b,
@@ -108,7 +108,7 @@ impl PgParam {
     }
 }
 
-fn bind_pg_params(
+pub(crate) fn bind_pg_params(
     eval_params: &[ParamValue<PgScalar>],
     bindings: &[ParamBinding],
 ) -> Result<Vec<PgParam>, String> {

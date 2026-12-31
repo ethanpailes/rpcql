@@ -369,7 +369,7 @@ pub unsafe extern "C" fn rpcql_sqlite_string_free(s: *mut c_char) {
     }
 }
 
-fn decode_args_json(
+pub fn decode_args_json(
     module: &CompiledModule,
     kind: &str,
     name: &str,

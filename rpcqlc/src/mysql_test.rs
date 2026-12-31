@@ -33,7 +33,7 @@ fn scalar_to_mysql(s: &MysqlScalar) -> mysql::Value {
     }
 }
 
-fn bind_mysql_params(
+pub(crate) fn bind_mysql_params(
     eval_params: &[ParamValue<MysqlScalar>],
     bindings: &[ParamBinding],
 ) -> Result<Vec<mysql::Value>, String> {

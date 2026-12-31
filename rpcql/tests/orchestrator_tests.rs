@@ -792,3 +792,122 @@ suite items_suite {
     assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stdout.contains("1 passed; 0 failed"), "stdout:\n{stdout}");
 }
+
+#[test]
+fn rpcql_explain_handles_sqlite_sql_only_named_args_composite_and_noop_modify() {
+    ensure_sibling_tools();
+    let dir = TempDir::new("explain");
+    write_file(
+        &dir.path().join("rpcql.toml"),
+        "dialect = \"sqlite\"\nschema = \"schema.sql\"\nentry = \"rpcql/queries.rpcql\"\n",
+    );
+    write_file(
+        &dir.path().join("schema.sql"),
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n",
+    );
+    write_file(
+        &dir.path().join("rpcql/inventory.rpcql"),
+        r#"
+struct Overview {
+    all: rel { id: int, name: text },
+    first_item: First<{ id: int }>,
+}
+
+query get_item(item_id: int) {
+    schema::items
+        .filter(\row -> row.id == item_id)
+        .map(\row -> { id: row.id, name: row.name })
+        .first()
+}
+
+query overview() -> Overview {
+    Overview {
+        all: schema::items.sort(:id asc).map(\row -> { id: row.id, name: row.name }),
+        first_item: schema::items.sort(:id asc).map(\row -> { id: row.id }).first(),
+    }
+}
+
+query label_only(flag: bool) -> text {
+    if flag { "on" } else { "off" }
+}
+
+type ItemRow = { id: int, name: text };
+
+modify rename_item(item_id: int, next_name: Maybe<text>) {
+    var updater: \ItemRow -> ItemRow = \row -> row;
+    if let name = next_name {
+        let prev = updater;
+        updater = \row -> prev(row) { name: name };
+    }
+    schema::items
+        .filter(\row -> row.id == item_id)
+        .update(updater)
+}
+"#,
+    );
+    write_file(&dir.path().join("rpcql/queries.rpcql"), "import inventory;\n");
+
+    // Default SQLite EXPLAIN runs EXPLAIN QUERY PLAN against an in-memory DB seeded with schema.sql.
+    let plan_out = run_rpcql(dir.path(), &["explain", "inventory::get_item", "--args", "[42]"]);
+    let plan_stdout = String::from_utf8_lossy(&plan_out.stdout);
+    let plan_stderr = String::from_utf8_lossy(&plan_out.stderr);
+    assert!(plan_out.status.success(), "stdout:\n{plan_stdout}\nstderr:\n{plan_stderr}");
+    assert!(plan_stdout.contains("-- query inventory::get_item (sqlite, optional)"), "{plan_stdout}");
+    assert!(plan_stdout.contains("SELECT"), "{plan_stdout}");
+    assert!(plan_stdout.contains("--   ?1 = 42"), "{plan_stdout}");
+    assert!(plan_stdout.contains("-- explain:"), "{plan_stdout}");
+    assert!(plan_stdout.contains("SEARCH items"), "{plan_stdout}");
+
+    // `--sql-only` omits the `-- explain:` section and accepts named JSON object arguments.
+    let sql_only = run_rpcql(
+        dir.path(),
+        &[
+            "explain",
+            "inventory::get_item",
+            "--args",
+            r#"{"item_id": 7}"#,
+            "--sql-only",
+        ],
+    );
+    let sql_stdout = String::from_utf8_lossy(&sql_only.stdout);
+    assert!(sql_only.status.success(), "stderr: {}", String::from_utf8_lossy(&sql_only.stderr));
+    assert!(sql_stdout.contains("--   ?1 = 7"), "{sql_stdout}");
+    assert!(!sql_stdout.contains("-- explain:"), "{sql_stdout}");
+
+    // Composite query prints both slots and their plans.
+    let comp_out = run_rpcql(dir.path(), &["explain", "inventory::overview"]);
+    let comp_stdout = String::from_utf8_lossy(&comp_out.stdout);
+    assert!(comp_out.status.success(), "stderr: {}", String::from_utf8_lossy(&comp_out.stderr));
+    assert!(comp_stdout.contains("[slot 1/2, many]"), "{comp_stdout}");
+    assert!(comp_stdout.contains("[slot 2/2, optional]"), "{comp_stdout}");
+
+    // Pure script-phase query reports no SQL statements.
+    let pure_out = run_rpcql(dir.path(), &["explain", "inventory::label_only", "--args", "[true]"]);
+    let pure_stdout = String::from_utf8_lossy(&pure_out.stdout);
+    assert!(pure_out.status.success(), "stderr: {}", String::from_utf8_lossy(&pure_out.stderr));
+    assert!(pure_stdout.contains("no SQL statements"), "{pure_stdout}");
+
+    // Dynamic modify with zero updated columns reports a no-op; with a column it prints SQL + plan.
+    let noop_out = run_rpcql(
+        dir.path(),
+        &["explain", "inventory::rename_item", "--args", "[1, null]"],
+    );
+    let noop_stdout = String::from_utf8_lossy(&noop_out.stdout);
+    assert!(noop_out.status.success(), "stderr: {}", String::from_utf8_lossy(&noop_out.stderr));
+    assert!(noop_stdout.contains("no-op"), "{noop_stdout}");
+
+    let upd_out = run_rpcql(
+        dir.path(),
+        &["explain", "inventory::rename_item", "--args", r#"[1, "bolt"]"#],
+    );
+    let upd_stdout = String::from_utf8_lossy(&upd_out.stdout);
+    assert!(upd_out.status.success(), "stderr: {}", String::from_utf8_lossy(&upd_out.stderr));
+    assert!(upd_stdout.contains("UPDATE"), "{upd_stdout}");
+    assert!(upd_stdout.contains("-- explain:"), "{upd_stdout}");
+
+    // Unknown entry point exits non-zero and lists available entry points.
+    let bad_out = run_rpcql(dir.path(), &["explain", "inventory::missing"]);
+    assert!(!bad_out.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_stderr.contains("inventory::get_item (query)"), "{bad_stderr}");
+}

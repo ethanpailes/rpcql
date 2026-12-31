@@ -1008,3 +1008,67 @@ pub fn run_test_plan(
     }
     Ok(summary)
 }
+
+/// Runs `EXPLAIN QUERY PLAN` for each lowered SQL statement and formats each plan as indented
+/// lines matching the `sqlite3` CLI hierarchy.
+///
+/// When `db_path` is `Some`, opens the existing SQLite database file read-only (stripping an
+/// optional `sqlite://` prefix). When `db_path` is `None`, opens an in-memory database and
+/// initializes it with `ddl_sql`.
+pub fn explain_query_plans(
+    db_path: Option<&str>,
+    ddl_sql: Option<&str>,
+    statements: &[(&SqlQuery, &[ParamValue<SqliteScalar>])],
+) -> Result<Vec<Vec<String>>, SqliteError> {
+    let conn = match db_path {
+        Some(raw) => {
+            let trimmed = raw.strip_prefix("sqlite://").unwrap_or(raw);
+            if trimmed == ":memory:" {
+                let conn = rusqlite::Connection::open_in_memory()?;
+                if let Some(ddl) = ddl_sql {
+                    conn.execute_batch(ddl)?;
+                }
+                conn
+            } else {
+                rusqlite::Connection::open_with_flags(
+                    trimmed,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?
+            }
+        }
+        None => {
+            let conn = rusqlite::Connection::open_in_memory()?;
+            if let Some(ddl) = ddl_sql {
+                conn.execute_batch(ddl)?;
+            }
+            conn
+        }
+    };
+
+    let mut all_plans = Vec::with_capacity(statements.len());
+    for &(query, params) in statements {
+        let bound_vals = bind_params(params, &query.param_bindings)?;
+        let explain_sql = format!("EXPLAIN QUERY PLAN {}", query.sql);
+        let mut stmt = conn.prepare(&explain_sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bound_vals.iter()))?;
+        let mut raw_nodes: Vec<(i64, i64, String)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let parent: i64 = row.get(1)?;
+            let detail: String = row.get(3)?;
+            raw_nodes.push((id, parent, detail));
+        }
+
+        let mut depths: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        let mut lines = Vec::with_capacity(raw_nodes.len());
+        for (id, parent, detail) in raw_nodes {
+            let depth = depths.get(&parent).map_or(0, |d| d + 1);
+            depths.insert(id, depth);
+            let indent = "   ".repeat(depth);
+            lines.push(format!("{indent}|--{detail}"));
+        }
+        all_plans.push(lines);
+    }
+    Ok(all_plans)
+}
