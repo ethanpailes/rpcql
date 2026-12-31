@@ -559,3 +559,48 @@ modify sync(only_active: bool, batch_id: int, min_p: int, bonus: int) {
     // batch_id (2), min_p (120), bonus (5), only_active (true).
     assert_eq!(plan.params.len(), 4);
 }
+
+#[test]
+fn mysql_can_cast_and_self_referencing_mod_wrapping() {
+    let ddl = "CREATE TABLE users (id BIGINT PRIMARY KEY, referred_by BIGINT, score BIGINT NOT NULL);";
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+
+    // `can_cast` allows bool <-> int and rejects bool -> date.
+    assert!(
+        rpcql_compiler::compile(
+            "query q() { let _ = cast(1, bool); schema::users.map(\\u -> { id: u.id }) }",
+            &catalog,
+            &MysqlDialect,
+        )
+        .is_ok()
+    );
+    assert!(
+        rpcql_compiler::compile(
+            "query q() { let _ = cast(true, date); schema::users.map(\\u -> { id: u.id }) }",
+            &catalog,
+            &MysqlDialect,
+        )
+        .is_err()
+    );
+
+    // Self-referencing DELETE and UPDATE_FROM_JOIN get NO_MERGE wrapper on MySQL, not MariaDB.
+    let self_src = r#"
+import schema::users;
+modify del_orphans() {
+    users.exclude_join(users, \(a, b) -> a.referred_by == b.id).delete()
+}
+modify bump_from_ref() {
+    users.update_from_join(users, \(a, b) -> a.referred_by == b.id, \(a, b) -> a { score: b.score + 1 })
+}
+"#;
+    let planner = MysqlPlanner::new();
+    let my_mod = rpcql_compiler::compile(self_src, &catalog, &MysqlDialect).unwrap().module;
+    let my_del = planner.plan_mod_json(&my_mod, "del_orphans", &json!([])).unwrap().unwrap().sql;
+    let my_upd = planner.plan_mod_json(&my_mod, "bump_from_ref", &json!([])).unwrap().unwrap().sql;
+    assert!(my_del.contains("/*+ NO_MERGE(__mat_0) */"), "{my_del}");
+    assert!(my_upd.contains("/*+ NO_MERGE(__mat_0) */"), "{my_upd}");
+
+    let maria_mod = rpcql_compiler::compile(self_src, &catalog, &MariadbDialect).unwrap().module;
+    let maria_del = planner.plan_mod_json(&maria_mod, "del_orphans", &json!([])).unwrap().unwrap().sql;
+    assert!(!maria_del.contains("NO_MERGE"), "{maria_del}");
+}

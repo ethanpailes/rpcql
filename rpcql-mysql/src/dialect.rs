@@ -59,6 +59,29 @@ impl Dialect for MysqlDialect {
         matches!(ty.as_str(), "int" | "float8" | "numeric")
     }
 
+    fn can_cast(&self, from: &ScalarType, to: &ScalarType) -> bool {
+        let (a, b) = (from.as_str(), to.as_str());
+        if !self.is_scalar(a) || !self.is_scalar(b) {
+            return false;
+        }
+        if a == b || a == "text" || b == "text" {
+            return true;
+        }
+        let is_num_or_bool = |s: &str| matches!(s, "bool" | "int" | "float8" | "numeric");
+        let is_num = |s: &str| matches!(s, "int" | "float8" | "numeric");
+        let is_temporal = |s: &str| matches!(s, "date" | "datetime" | "timestamp" | "time");
+        if (is_num_or_bool(a) && is_num_or_bool(b))
+            || (is_temporal(a) && (is_temporal(b) || is_num(b)))
+            || (is_num_or_bool(a) && b == "json")
+            || (a == "json" && is_num(b))
+            || (a == "blob" && is_num_or_bool(b))
+            || (is_num_or_bool(a) && b == "blob")
+        {
+            return true;
+        }
+        false
+    }
+
     fn is_orderable(&self, ty: &ScalarType) -> bool {
         self.is_scalar(ty.as_str()) && ty.as_str() != "json"
     }
@@ -190,7 +213,7 @@ impl Dialect for MysqlDialect {
         plan: &ModPlan,
         param_shapes: &[ParamShape],
     ) -> Result<Option<SqlQuery>, DialectError> {
-        sql::lower_mod(plan, param_shapes)
+        sql::lower_mod_with_flavor(plan, param_shapes, MysqlFlavor::Mysql)
     }
 }
 
@@ -220,6 +243,10 @@ impl Dialect for MariadbDialect {
 
     fn is_numeric(&self, ty: &ScalarType) -> bool {
         MysqlDialect.is_numeric(ty)
+    }
+
+    fn can_cast(&self, from: &ScalarType, to: &ScalarType) -> bool {
+        MysqlDialect.can_cast(from, to)
     }
 
     fn is_orderable(&self, ty: &ScalarType) -> bool {
@@ -267,6 +294,6 @@ impl Dialect for MariadbDialect {
         plan: &ModPlan,
         param_shapes: &[ParamShape],
     ) -> Result<Option<SqlQuery>, DialectError> {
-        MysqlDialect.lower_mod_to_sql(plan, param_shapes)
+        sql::lower_mod_with_flavor(plan, param_shapes, MysqlFlavor::Mariadb)
     }
 }

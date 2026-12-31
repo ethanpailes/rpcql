@@ -4910,28 +4910,61 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         }
     }
 
-    fn resolve_cast_target(&mut self, ident: &Ident) -> Option<ScalarType> {
-        let name = ident.node.as_str();
-        if self.dialect.is_scalar(name) {
-            if let Some(sem) = &mut self.semantics {
-                sem.record_resolution(
-                    ident.span,
-                    Symbol {
-                        name: ident.node.clone(),
-                        kind: SymbolKind::ScalarType,
-                        def_span: None,
-                        owner: None,
-                        doc: None,
-                        module: None,
-                    },
-                );
+    fn resolve_cast_target(&mut self, path: &ast::TypePath, span: Span) -> Option<ScalarType> {
+        if path.is_single() {
+            let ident = path.first();
+            let name = ident.node.as_str();
+            if self.dialect.is_scalar(name) {
+                if let Some(sem) = &mut self.semantics {
+                    sem.record_resolution(
+                        ident.span,
+                        Symbol {
+                            name: ident.node.clone(),
+                            kind: SymbolKind::ScalarType,
+                            def_span: None,
+                            owner: None,
+                            doc: None,
+                            module: None,
+                        },
+                    );
+                }
+                return Some(ScalarType::new(name));
             }
-            return Some(ScalarType::new(name));
+        }
+        if matches!(
+            self.resolve_type_path(path),
+            Some(TypeEntry::Alias(_) | TypeEntry::ResolvedAlias(_))
+        ) {
+            let te = ast::TypeExpr {
+                kind: ast::TypeExprKind::Named {
+                    path: path.clone(),
+                    args: Vec::new(),
+                },
+                span,
+            };
+            let resolved = self.resolve_type_expr(&te);
+            match self.tctx.deep_resolve(&resolved) {
+                InfType::Scalar(s) => return Some(s),
+                InfType::Error => return None,
+                other => {
+                    self.error(
+                        span,
+                        format!(
+                            "`cast` target `{}` resolves to `{}`, which is not a scalar type in dialect `{}`",
+                            path.display(),
+                            self.tctx.fmt(&other),
+                            self.dialect.name()
+                        ),
+                    );
+                    return None;
+                }
+            }
         }
         self.error(
-            ident.span,
+            span,
             format!(
-                "`cast` target `{name}` is not a scalar type in dialect `{}`",
+                "`cast` target `{}` is not a scalar type in dialect `{}`",
+                path.display(),
                 self.dialect.name()
             ),
         );
@@ -5003,8 +5036,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             );
             return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
         }
-        let target_ident = match &args[1].kind {
-            ast::ExprKind::Path(p) if p.is_single() => p.first(),
+        let target_path = match &args[1].kind {
+            ast::ExprKind::Path(p) => p,
             _ => {
                 self.error(
                     args[1].span,
@@ -5014,7 +5047,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             }
         };
         let (val_ir, val_ty) = self.check_expr(&args[0], None);
-        let Some(target) = self.resolve_cast_target(target_ident) else {
+        let Some(target) = self.resolve_cast_target(target_path, args[1].span) else {
             return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
         };
         let out_ty = self.finish_cast_type(&val_ty, &target, span);
@@ -5043,8 +5076,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             );
             return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
         }
-        let target_ident = match &args[1].kind {
-            QExprKind::Ident(ident) => ident,
+        let target_path = match &args[1].kind {
+            QExprKind::Ident(ident) => ast::TypePath::single(ident.clone()),
             _ => {
                 self.error(
                     args[1].span,
@@ -5054,7 +5087,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             }
         };
         let (val_ir, val_ty) = self.check_qexpr(&args[0], qctx, None);
-        let Some(target) = self.resolve_cast_target(target_ident) else {
+        let Some(target) = self.resolve_cast_target(&target_path, args[1].span) else {
             return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
         };
         let out_ty = self.finish_cast_type(&val_ty, &target, span);

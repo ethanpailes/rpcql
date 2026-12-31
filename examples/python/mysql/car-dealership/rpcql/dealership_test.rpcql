@@ -1,9 +1,11 @@
 import inventory::InventoryFilter;
 import inventory::InventorySort;
 import inventory::NewMake;
+import inventory::catalog_overview;
 import inventory::counts_by_make;
 import inventory::get_vehicle;
 import inventory::import_makes;
+import inventory::lock_vehicle_status;
 import inventory::mark_vehicle_sold;
 import inventory::price_ranked_inventory;
 import inventory::search_inventory;
@@ -179,5 +181,39 @@ suite dealership_suite {
                 max_price_cents: 3150000,
             },
         ]);
+    }
+
+    test catalog_overview_materializes_fields() using with_sold {
+        let downtown = catalog_overview(1);
+        assert_eq(downtown.makes, [
+            {
+                make: "Toyota",
+                vehicle_count: 2,
+                min_price_cents: 2990000,
+                max_price_cents: 3150000,
+            },
+        ]);
+        assert_bag_eq(downtown.body_styles, [
+            { body_style: "sedan", vehicle_count: 1 },
+            { body_style: "suv", vehicle_count: 1 },
+        ]);
+        if let pick = downtown.featured_pick {
+            assert_eq(pick.id, "00000000-0000-4000-8000-000000000101");
+            assert_eq(pick.model, "Camry");
+            assert_eq(pick.price_cents, 3150000);
+        } else {
+            assert(false, "expected featured pick at Downtown Showroom");
+        }
+
+        let eastside = catalog_overview(2);
+        assert_eq(eastside.featured_pick, unknown);
+    }
+
+    test lock_vehicle_status_present_and_missing(vehicle_id: text, expected: Maybe<{ status: text }>) using with_sold {
+        assert_eq(lock_vehicle_status(vehicle_id), expected);
+    } params {
+        "available camry": ("00000000-0000-4000-8000-000000000101", { status: "available" }),
+        "sold camry": ("00000000-0000-4000-8000-000000000106", { status: "sold" }),
+        "missing id": ("00000000-0000-4000-8000-000000000999", unknown),
     }
 }

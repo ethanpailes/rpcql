@@ -57,6 +57,30 @@ impl Dialect for PgDialect {
         ScalarType::new("text")
     }
 
+    fn can_cast(&self, from: &ScalarType, to: &ScalarType) -> bool {
+        let (a, b) = (from.as_str(), to.as_str());
+        if !self.is_scalar(a) || !self.is_scalar(b) {
+            return false;
+        }
+        if a == b || a == "text" || b == "text" {
+            return true;
+        }
+        let is_num = |s: &str| matches!(s, "int" | "float8" | "numeric");
+        if is_num(a) && is_num(b) {
+            return true;
+        }
+        matches!(
+            (a, b),
+            ("date", "timestamp" | "timestamptz")
+                | ("timestamp", "date" | "timestamptz" | "time")
+                | ("timestamptz", "date" | "timestamp" | "time")
+                | ("time", "interval")
+                | ("interval", "time")
+                | ("json", "jsonb")
+                | ("jsonb", "json")
+        )
+    }
+
     fn avg_return_type(&self, ty: &ScalarType) -> Option<ScalarType> {
         match ty.as_str() {
             "int" | "float8" => Some(ScalarType::new("float8")),

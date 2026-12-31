@@ -232,7 +232,5 @@ Every serialized artifact includes a top-level integer `format_version` (current
 - Compact binary wire format for `CompiledModule` (currently `serde_json` for inspectability; evaluate `postcard` later).
 - Straight-line `LANGUAGE SQL` fast-path emission for non-dynamic PostgreSQL queries.
 - Optional client-side PostgreSQL runtime crate (for managed Postgres environments that disallow custom extensions).
-- MySQL 8 automatic double-wrapping for self-referencing `UPDATE`/`DELETE` subqueries (`ERROR 1093`).
 - `rpcql fmt` CLI wrapping the existing pretty-printer, and a TextMate grammar for non-LSP editors.
-- Tighter per-dialect `Dialect::can_cast` matrices (and scalar `type` alias resolution in `cast`).
 - Schema-qualified `import schema::<ns>::<table>;` syntax for disambiguating identically named tables across schemas.

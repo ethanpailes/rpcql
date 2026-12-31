@@ -938,3 +938,32 @@ modify sync(only_active: bool, batch_id: int, min_p: int, bonus: int) {
     assert!(lowered.sql.contains("RETURNING"), "{}", lowered.sql);
     assert_eq!(lowered.param_bindings.len(), 4);
 }
+
+#[test]
+fn pg_can_cast_enforces_valid_pairs_and_supports_scalar_type_aliases() {
+    let ddl = "CREATE TABLE items (id UUID PRIMARY KEY, price BIGINT NOT NULL, raw BYTEA NOT NULL);";
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+
+    // Scalar type aliases work in both script phase and qexpr.
+    let ok_src = r#"
+type ItemId = uuid;
+type Money = numeric;
+query q() {
+    let target = cast("00000000-0000-4000-8000-000000000101", ItemId);
+    schema::items
+        .filter(\r -> r.id == target)
+        .map(\r -> { id: r.id, amt: cast(r.price, Money) })
+}
+"#;
+    assert!(compile(ok_src, &cat, &PgDialect).is_ok());
+
+    // Invalid cast pairs and non-scalar aliases are rejected at compile time.
+    for bad in [
+        "query q() { let _ = cast(123, uuid); schema::items.map(\\r -> { id: r.id }) }",
+        "query q() { let _ = cast(true, int); schema::items.map(\\r -> { id: r.id }) }",
+        "query q() { schema::items.map(\\r -> { x: cast(r.raw, bool) }) }",
+        "type Row = { id: int }; query q() { let _ = cast(1, Row); schema::items.map(\\r -> { id: r.id }) }",
+    ] {
+        assert!(compile(bad, &cat, &PgDialect).is_err(), "expected error for: {bad}");
+    }
+}

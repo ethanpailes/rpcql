@@ -132,9 +132,60 @@ fn lower_graph_sql(
     Ok(sql)
 }
 
+fn graph_scans_table(graph: &RelGraph, target_table: &str) -> bool {
+    let mut stack = vec![graph.root];
+    let mut visited = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match &node(graph, id).kind {
+            RelNodeKind::Scan { table } => {
+                if table == target_table {
+                    return true;
+                }
+            }
+            RelNodeKind::Filter { input, .. }
+            | RelNodeKind::Map { input, .. }
+            | RelNodeKind::GroupBy { input, .. }
+            | RelNodeKind::Aggregate { input, .. }
+            | RelNodeKind::Window { input, .. }
+            | RelNodeKind::Sort { input, .. }
+            | RelNodeKind::Limit { input, .. }
+            | RelNodeKind::Offset { input, .. }
+            | RelNodeKind::Distinct { input } => stack.push(*input),
+            RelNodeKind::Join { left, right, .. } | RelNodeKind::SetOp { left, right, .. } => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+        }
+    }
+    false
+}
+
+/// MySQL 8 raises `ERROR 1093` when an `UPDATE` or `DELETE` subquery references the target table
+/// directly (or after `derived_merge` flattens a derived table). Materializing through a
+/// `NO_MERGE`-hinted wrapper avoids the error while leaving MariaDB untouched.
+fn maybe_wrap_self_ref(
+    sub_sql: String,
+    graph: &RelGraph,
+    target_table: &str,
+    flavor: crate::dialect::MysqlFlavor,
+    next_alias: &mut u32,
+) -> String {
+    if flavor == crate::dialect::MysqlFlavor::Mysql && graph_scans_table(graph, target_table) {
+        let alias = format!("__mat_{}", *next_alias);
+        *next_alias += 1;
+        format!("SELECT /*+ NO_MERGE({alias}) */ * FROM ({sub_sql}) AS `{alias}`")
+    } else {
+        sub_sql
+    }
+}
+
 fn emit_mod_exists_filters(
     exists_filters: &[rpcql_core::ModExistsFilter],
     table: &str,
+    flavor: crate::dialect::MysqlFlavor,
     param_shapes: &[ParamShape],
     emitter: &mut Emitter<'_>,
     rows: &mut HashMap<RowId, String>,
@@ -145,6 +196,8 @@ fn emit_mod_exists_filters(
         let sub_sql =
             lower_graph_sql(&ef.source, param_shapes, &mut bindings, &mut emitter.next_alias)?;
         emitter.bindings = bindings;
+        let sub_sql =
+            maybe_wrap_self_ref(sub_sql, &ef.source, table, flavor, &mut emitter.next_alias);
         let r_alias = row_alias(ef.right_row);
         rows.insert(ef.left_row, table.to_string());
         rows.insert(ef.right_row, r_alias.clone());
@@ -158,13 +211,21 @@ fn emit_mod_exists_filters(
     Ok(())
 }
 
-/// Lowers a `ModPlan` into parameterized MySQL / MariaDB SQL (`?` placeholders), returning
+/// Lowers a `ModPlan` into parameterized MySQL 8+ SQL (`?` placeholders), returning
 /// `Ok(None)` when a dynamically composed `update` assigns zero columns.
 ///
 /// Rejects `.returning(...)` because MySQL does not support `INSERT/UPDATE ... RETURNING`.
 pub fn lower_mod(
     plan: &ModPlan,
     param_shapes: &[ParamShape],
+) -> Result<Option<SqlQuery>, DialectError> {
+    lower_mod_with_flavor(plan, param_shapes, crate::dialect::MysqlFlavor::Mysql)
+}
+
+pub(crate) fn lower_mod_with_flavor(
+    plan: &ModPlan,
+    param_shapes: &[ParamShape],
+    flavor: crate::dialect::MysqlFlavor,
 ) -> Result<Option<SqlQuery>, DialectError> {
     if plan.returning.is_some() {
         return Err(DialectError(
@@ -331,6 +392,13 @@ pub fn lower_mod(
                     &mut emitter.next_alias,
                 )?;
                 emitter.bindings = bindings;
+                let sub_sql = maybe_wrap_self_ref(
+                    sub_sql,
+                    &f.source,
+                    &plan.table,
+                    flavor,
+                    &mut emitter.next_alias,
+                );
                 let on_sql = emitter.emit_scalar(&f.pred, &rows)?;
 
                 let mut set_parts = Vec::with_capacity(assignments.len());
@@ -347,6 +415,7 @@ pub fn lower_mod(
                 emit_mod_exists_filters(
                     exists_filters,
                     &plan.table,
+                    flavor,
                     param_shapes,
                     &mut emitter,
                     &mut rows,
@@ -377,6 +446,7 @@ pub fn lower_mod(
                 emit_mod_exists_filters(
                     exists_filters,
                     &plan.table,
+                    flavor,
                     param_shapes,
                     &mut emitter,
                     &mut rows,
@@ -409,6 +479,7 @@ pub fn lower_mod(
             emit_mod_exists_filters(
                 exists_filters,
                 &plan.table,
+                flavor,
                 param_shapes,
                 &mut emitter,
                 &mut rows,
