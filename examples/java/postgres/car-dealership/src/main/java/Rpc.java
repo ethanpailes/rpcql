@@ -1,6 +1,8 @@
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 
-/** Minimal self-contained RPC status, error, and context primitives (JDK stdlib only). */
+/** Minimal self-contained RPC status, error, context, and server (JDK stdlib only). */
 public final class Rpc {
     public enum StatusCode {
         OK,
@@ -31,18 +33,39 @@ public final class Rpc {
     public record RpcContext(String requestId) {}
 
     @FunctionalInterface
-    public interface Handler<T> {
-        T call(RpcContext context) throws Exception;
+    public interface Handler<State, Req, Resp> {
+        Resp handle(RpcContext context, State state, Req request) throws Exception;
     }
 
-    public static <T> T invoke(String requestId, Handler<T> handler) {
-        try {
-            return handler.call(new RpcContext(requestId));
-        } catch (RpcException rpcError) {
-            throw rpcError;
-        } catch (Exception error) {
-            String message = error.getMessage() != null ? error.getMessage() : error.toString();
-            throw new RpcException(StatusCode.INTERNAL, message, error);
+    public static final class Server<State> {
+        private final State state;
+        private final Map<String, Handler<State, ?, ?>> handlers = new HashMap<>();
+
+        public Server(State state) {
+            this.state = Objects.requireNonNull(state, "state");
+        }
+
+        public <Req, Resp> void handle(String method, Handler<State, Req, Resp> handler) {
+            handlers.put(
+                    Objects.requireNonNull(method, "method"),
+                    Objects.requireNonNull(handler, "handler"));
+        }
+
+        @SuppressWarnings("unchecked")
+        public <Req, Resp> Resp call(RpcContext context, String method, Req request) {
+            Objects.requireNonNull(context, "context");
+            Handler<State, Req, Resp> handler = (Handler<State, Req, Resp>) handlers.get(method);
+            if (handler == null) {
+                throw new RpcException(StatusCode.NOT_FOUND, "unknown method: " + method);
+            }
+            try {
+                return handler.handle(context, state, request);
+            } catch (RpcException rpcError) {
+                throw rpcError;
+            } catch (Exception error) {
+                String message = error.getMessage() != null ? error.getMessage() : error.toString();
+                throw new RpcException(StatusCode.INTERNAL, message, error);
+            }
         }
     }
 

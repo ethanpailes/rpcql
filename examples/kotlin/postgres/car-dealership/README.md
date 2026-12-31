@@ -1,8 +1,8 @@
 # Car Dealership Example (Kotlin + PostgreSQL)
 
-Minimal backend RPC microservice (`DealershipService`) in Kotlin (1.9+, stdlib + standard JDBC) backed by PostgreSQL and `rpcql-pg-ext`.
+Minimal backend RPC microservice in Kotlin (1.9+, stdlib + standard JDBC) backed by PostgreSQL and `rpcql-pg-ext`.
 
-Every handler in [DealershipService.kt](./src/main/kotlin/DealershipService.kt) calls the generated `InventoryClient`, `SalesClient`, and `ShowroomClient` directly inline with no thin database wrapper. Multi-statement handlers toggle `connection.autoCommit = false` and pass the connection straight into the generated clients. [Rpc.kt](./src/main/kotlin/Rpc.kt) defines a minimal `StatusCode`, `RpcException`, `RpcContext`, `RpcResult`, and `invoke` helper, and [Main.kt](./src/main/kotlin/Main.kt) runs a demo sequence exercising all RPCs (including `NOT_FOUND` and `FAILED_PRECONDITION` responses) and exits `0`.
+[Rpc.kt](./src/main/kotlin/Rpc.kt) defines a minimal `StatusCode`, `RpcException`, `RpcContext`, `RpcResult` (`Ok` / `Err`), and `RpcServer<State>` (`handle` / `call`). [Main.kt](./src/main/kotlin/Main.kt) defines 12 top-level `handle*` functions that call the generated `InventoryClient`, `SalesClient`, and `ShowroomClient` directly (toggling `connection.autoCommit = false` inside multi-statement handlers), binds them by reference on `RpcServer(connection)` in `buildServer` (e.g. `server.handle("GetVehicle", ::handleGetVehicle)`), runs a demo sequence exercising all RPCs (including `NOT_FOUND` and `FAILED_PRECONDITION` responses), and exits `0`.
 
 ## Showcased `rpcql` Features
 - **Inline `schema::` references**: `rpcql/sales.rpcql` queries `schema::<table>` directly without `import schema::...`.
@@ -12,22 +12,22 @@ Every handler in [DealershipService.kt](./src/main/kotlin/DealershipService.kt) 
   - `One<R>`: `require_location` returns `RequireLocationRow` and fails when missing (mapped to `NOT_FOUND`).
   - Composite struct: `catalog_overview` returns `CatalogOverview` (`makes`, `bodyStyles`, and nullable `featuredPick`).
 - **Partial updates & bulk upsert**: `Patch<T>` (`Keep` / `Set`) in `update_vehicle`, `on_conflict` in `import_makes` and `upsert_customer`.
-- **Transactions**: `bookTestDrive` (with `SELECT ... FOR UPDATE` row lock) and `recordSale` run atomically on the JDBC connection.
+- **Transactions**: `BookTestDrive` (with `SELECT ... FOR UPDATE` row lock) and `RecordSale` run atomically on the JDBC connection.
 - **Query test suite**: `rpcql/dealership_test.rpcql` defines isolated fixture and parameterized tests runnable via `rpcql test`.
 
 ## RPC Methods
-- `listLocations` — all locations with available vehicle counts
-- `getLocation` — single location via `requireLocation` (`NOT_FOUND` when missing)
-- `searchInventory` — filtered, sorted, paginated inventory search
-- `getCatalogOverview` — composite `CatalogOverview` (`makes`, `bodyStyles`, `featuredPick`)
-- `getPriceRankedInventory` — available vehicles ranked by price within each make
-- `getVehicle` — single vehicle via `getVehicle` (`NOT_FOUND` when `null`)
-- `updateVehicle` — partial update via `Patch<T>` (`NOT_FOUND` when missing)
-- `importMakes` — bulk insert with `on_conflict`
-- `bookTestDrive` — transactional `FOR UPDATE` check, customer upsert, and test-drive insert
-- `cancelTestDrive` — delete test drive (`NOT_FOUND` when 0 rows deleted)
-- `recordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` when 0 rows), `cancelScheduledTestDrives`, `upsertCustomer`, and `recordSale`
-- `getSalesDashboard` — `salespersonLeaderboard` + `recentSales`
+- `ListLocations` — all locations with available vehicle counts
+- `GetLocation` — single location via `requireLocation` (`NOT_FOUND` when missing)
+- `SearchInventory` — filtered, sorted, paginated inventory search
+- `GetCatalogOverview` — composite `CatalogOverview` (`makes`, `bodyStyles`, `featuredPick`)
+- `GetPriceRankedInventory` — available vehicles ranked by price within each make
+- `GetVehicle` — single vehicle via `getVehicle` (`NOT_FOUND` when `null`)
+- `UpdateVehicle` — partial update via `Patch<T>` (`NOT_FOUND` when missing)
+- `ImportMakes` — bulk insert with `on_conflict`
+- `BookTestDrive` — transactional `FOR UPDATE` check, customer upsert, and test-drive insert
+- `CancelTestDrive` — delete test drive (`NOT_FOUND` when 0 rows deleted)
+- `RecordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` when 0 rows), `cancelScheduledTestDrives`, `upsertCustomer`, and `recordSale`
+- `GetSalesDashboard` — `salespersonLeaderboard` + `recentSales`
 
 ## Prerequisites & Running
 

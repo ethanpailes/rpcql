@@ -1,12 +1,11 @@
 # Car Dealership Example (Go + MySQL)
 
-Backend `DealershipService` RPC microservice example backed by MySQL (`database/sql` + `go/rpcqlmysql` cgo planner).
+Backend car-dealership RPC microservice example backed by MySQL (`database/sql` + `go/rpcqlmysql` cgo planner).
 
 ## Layout
 
-- [rpc.go](./rpc.go) — tiny stdlib-only RPC envelope (`StatusCode`, `StatusError`, `Context`, `NewStatusError`, `Invoke`)
-- [service.go](./service.go) — `DealershipService` methods calling generated `internal/rpcql/{inventory,sales,showroom}` clients directly inline (no separate DB wrapper package)
-- [main.go](./main.go) — connects to MySQL via `database/sql`, applies embedded `schema.sql` / `seed.sql` on `--setup`, calls `VerifySchema` on all generated clients, runs a demo sequence exercising every RPC (including `NOT_FOUND` cases), and exits `0`
+- [rpc.go](./rpc.go) — tiny stdlib-only in-process RPC server (`StatusCode`, `StatusError`, `NewStatusError`, `Context`, `NewRPCContext`, `Server`, `NewServer`, `Handle`, `Call`)
+- [main.go](./main.go) — connects to MySQL via `database/sql`, applies embedded `schema.sql` / `seed.sql` on `--setup`, calls `VerifySchema` on all generated clients, registers all 12 top-level RPC handler functions by name on `Server` (calling generated `internal/rpcql/{inventory,sales,showroom}` clients directly with no wrapper struct), runs a demo sequence exercising every RPC (including `NOT_FOUND` cases), and exits `0`
 - [driver_mysql.go](./driver_mysql.go) — blank-imports `github.com/go-sql-driver/mysql` unless built with `-tags no_mysql_driver`
 - [rpcql/dealership_test.rpcql](./rpcql/dealership_test.rpcql) — `rpcql` query test suite
 

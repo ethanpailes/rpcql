@@ -1,22 +1,22 @@
 # Car Dealership Example (Rust + SQLite)
 
-Backend `DealershipService` RPC microservice example backed by embedded SQLite (`rusqlite` + `rpcql-sqlite`), using a tiny in-process RPC layer in [src/rpc.rs](./src/rpc.rs) (no network or gRPC framework dependencies).
+Backend car-dealership RPC microservice example backed by embedded SQLite (`rusqlite` + `rpcql-sqlite`), using a tiny generic in-process `RpcServer` in [src/rpc.rs](./src/rpc.rs) (no network or gRPC framework dependencies).
 
-Every handler in [src/main.rs](./src/main.rs) calls the generated `InventoryClient`, `SalesClient`, and `ShowroomClient` in `src/rpcql/` directly inline without a wrapper layer.
+Every registered handler in [src/main.rs](./src/main.rs) calls the generated `InventoryClient`, `SalesClient`, and `ShowroomClient` in `src/rpcql/` directly inline without a wrapper service struct.
 
 ## RPCs
-- `search_inventory` — filtered, sorted, paginated search (`inventory::search_inventory`)
-- `get_catalog_overview` — composite `CatalogOverview` struct with `makes`, `body_styles`, and `featured_pick` (`inventory::catalog_overview`)
-- `get_price_ranked_inventory` — chained `.window(...)` analytics with `row_number`, `lag`, and `sum` (`inventory::price_ranked_inventory`)
-- `get_vehicle` — single optional lookup via `First<R>` (`Option<GetVehicleRow>`), mapped to `NotFound` when `None` (`inventory::get_vehicle`)
-- `get_location` — required single-row lookup via `One<R>`, mapping missing-row errors to `NotFound` (`showroom::require_location`)
-- `list_locations` — dealership locations with available vehicle counts (`showroom::list_locations`)
-- `update_vehicle` — partial updates using `Patch<T>`, mapped to `NotFound` when missing (`inventory::update_vehicle`)
-- `import_makes` — bulk insert with `on_conflict` ignoring duplicates (`inventory::import_makes`)
-- `book_test_drive` — immediate transaction checking availability, upserting the customer, and inserting the appointment
-- `cancel_test_drive` — deletes a test drive, mapped to `NotFound` when 0 rows match (`showroom::delete_test_drive`)
-- `record_sale` — immediate transaction marking the vehicle sold (`FailedPrecondition` if 0 rows), cancelling scheduled test drives, upserting the customer, and recording the sale
-- `get_sales_dashboard` — salesperson leaderboard and recent sales from `rpcql/sales.rpcql` using inline `schema::` table references
+- `SearchInventory` — filtered, sorted, paginated search (`inventory::search_inventory`)
+- `GetCatalogOverview` — composite `CatalogOverview` struct with `makes`, `body_styles`, and `featured_pick` (`inventory::catalog_overview`)
+- `GetPriceRankedInventory` — chained `.window(...)` analytics with `row_number`, `lag`, and `sum` (`inventory::price_ranked_inventory`)
+- `GetVehicle` — single optional lookup via `First<R>` (`Option<GetVehicleRow>`), mapped to `NotFound` when `None` (`inventory::get_vehicle`)
+- `GetLocation` — required single-row lookup via `One<R>`, mapping missing-row errors to `NotFound` (`showroom::require_location`)
+- `ListLocations` — dealership locations with available vehicle counts (`showroom::list_locations`)
+- `UpdateVehicle` — partial updates using `Patch<T>`, mapped to `NotFound` when missing (`inventory::update_vehicle`)
+- `ImportMakes` — bulk insert with `on_conflict` ignoring duplicates (`inventory::import_makes`)
+- `BookTestDrive` — immediate transaction checking availability, upserting the customer, and inserting the appointment
+- `CancelTestDrive` — deletes a test drive, mapped to `NotFound` when 0 rows match (`showroom::delete_test_drive`)
+- `RecordSale` — immediate transaction marking the vehicle sold (`FailedPrecondition` if 0 rows), cancelling scheduled test drives, upserting the customer, and recording the sale
+- `GetSalesDashboard` — salesperson leaderboard and recent sales from `rpcql/sales.rpcql` using inline `schema::` table references
 
 ## Showcased `rpcql` Features
 - Inline `schema::<table>` references without `import schema::...` (`rpcql/sales.rpcql`)

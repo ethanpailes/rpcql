@@ -9,7 +9,7 @@ use rpcql::inventory::{
 use rpcql::sales::{LeaderboardSort, RecentSalesRow, SalesClient, SalespersonLeaderboardRow};
 use rpcql::showroom::{ListLocationsRow, RequireLocationRow, ShowroomClient};
 use std::env;
-use tokio_postgres::NoTls;
+use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 const SCHEMA_SQL: &str = include_str!("../schema.sql");
@@ -20,67 +20,26 @@ fn format_dollars(cents: i64) -> String {
     format!("${}.{:02}", cents / 100, (cents % 100).abs())
 }
 
-pub struct SearchInventoryRequest {
-    pub filter: InventoryFilter,
+fn internal_err(err: impl std::fmt::Display) -> Status {
+    Status::internal(err.to_string())
 }
 
-pub struct SearchInventoryResponse {
-    pub vehicles: Vec<SearchInventoryRow>,
-}
-
-pub struct GetCatalogOverviewRequest {
-    pub location_id: Option<i64>,
-}
-
-pub struct GetCatalogOverviewResponse {
-    pub overview: CatalogOverview,
-}
-
-pub struct GetPriceRankedInventoryRequest {
-    pub location_id: Option<i64>,
-}
-
-pub struct GetPriceRankedInventoryResponse {
-    pub rows: Vec<PriceRankedInventoryRow>,
-}
-
-pub struct GetVehicleRequest {
-    pub vehicle_id: Uuid,
-}
-
-pub struct GetVehicleResponse {
-    pub vehicle: GetVehicleRow,
-}
-
-pub struct GetLocationRequest {
-    pub location_id: i64,
-}
-
-pub struct GetLocationResponse {
-    pub location: RequireLocationRow,
-}
-
-pub struct ListLocationsRequest {}
-
-pub struct ListLocationsResponse {
-    pub locations: Vec<ListLocationsRow>,
+fn map_one_err(entity: &str, err: rpcql::showroom::Error) -> Status {
+    match err {
+        rpcql::showroom::Error::Db(db_err)
+            if db_err
+                .as_db_error()
+                .is_some_and(|inner| inner.message().contains("expected exactly 1 row, got 0")) =>
+        {
+            Status::not_found(format!("{entity} not found"))
+        }
+        other => Status::internal(other.to_string()),
+    }
 }
 
 pub struct UpdateVehicleRequest {
     pub vehicle_id: Uuid,
     pub patch: VehiclePatch,
-}
-
-pub struct UpdateVehicleResponse {
-    pub vehicle: UpdateVehicleRow,
-}
-
-pub struct ImportMakesRequest {
-    pub makes: Vec<NewMake>,
-}
-
-pub struct ImportMakesResponse {
-    pub inserted_rows: i64,
 }
 
 pub struct BookTestDriveRequest {
@@ -95,14 +54,6 @@ pub struct BookTestDriveRequest {
 pub struct BookTestDriveResponse {
     pub test_drive_id: Uuid,
     pub customer_id: Uuid,
-}
-
-pub struct CancelTestDriveRequest {
-    pub test_drive_id: Uuid,
-}
-
-pub struct CancelTestDriveResponse {
-    pub deleted_rows: i64,
 }
 
 pub struct RecordSaleRequest {
@@ -131,291 +82,251 @@ pub struct GetSalesDashboardResponse {
     pub recent_sales: Vec<RecentSalesRow>,
 }
 
-pub struct DealershipService<'client> {
-    client: &'client mut tokio_postgres::Client,
+async fn handle_search_inventory(
+    client: &Client,
+    _ctx: &RpcContext,
+    filter: InventoryFilter,
+) -> RpcResult<Vec<SearchInventoryRow>> {
+    InventoryClient::new(client)
+        .search_inventory(filter)
+        .await
+        .map_err(internal_err)
 }
 
-impl<'client> DealershipService<'client> {
-    pub fn new(client: &'client mut tokio_postgres::Client) -> Self {
-        Self { client }
+async fn handle_get_catalog_overview(
+    client: &Client,
+    _ctx: &RpcContext,
+    location_id: Option<i64>,
+) -> RpcResult<CatalogOverview> {
+    InventoryClient::new(client)
+        .catalog_overview(location_id)
+        .await
+        .map_err(internal_err)
+}
+
+async fn handle_get_price_ranked_inventory(
+    client: &Client,
+    _ctx: &RpcContext,
+    location_id: Option<i64>,
+) -> RpcResult<Vec<PriceRankedInventoryRow>> {
+    InventoryClient::new(client)
+        .price_ranked_inventory(location_id)
+        .await
+        .map_err(internal_err)
+}
+
+async fn handle_get_vehicle(
+    client: &Client,
+    _ctx: &RpcContext,
+    vehicle_id: Uuid,
+) -> RpcResult<GetVehicleRow> {
+    InventoryClient::new(client)
+        .get_vehicle(vehicle_id)
+        .await
+        .map_err(internal_err)?
+        .ok_or_else(|| Status::not_found(format!("vehicle {vehicle_id} not found")))
+}
+
+async fn handle_get_location(
+    client: &Client,
+    _ctx: &RpcContext,
+    location_id: i64,
+) -> RpcResult<RequireLocationRow> {
+    ShowroomClient::new(client)
+        .require_location(location_id)
+        .await
+        .map_err(|err| map_one_err(&format!("location {location_id}"), err))
+}
+
+async fn handle_list_locations(
+    client: &Client,
+    _ctx: &RpcContext,
+) -> RpcResult<Vec<ListLocationsRow>> {
+    ShowroomClient::new(client)
+        .list_locations()
+        .await
+        .map_err(internal_err)
+}
+
+async fn handle_update_vehicle(
+    client: &Client,
+    _ctx: &RpcContext,
+    request: UpdateVehicleRequest,
+) -> RpcResult<UpdateVehicleRow> {
+    let mut rows = InventoryClient::new(client)
+        .update_vehicle(request.vehicle_id, request.patch)
+        .await
+        .map_err(internal_err)?;
+    rows.pop()
+        .ok_or_else(|| Status::not_found(format!("vehicle {} not found", request.vehicle_id)))
+}
+
+async fn handle_import_makes(
+    client: &Client,
+    _ctx: &RpcContext,
+    makes: Vec<NewMake>,
+) -> RpcResult<i64> {
+    InventoryClient::new(client)
+        .import_makes(makes)
+        .await
+        .map_err(internal_err)
+}
+
+async fn handle_book_test_drive(
+    client: &mut Client,
+    _ctx: &RpcContext,
+    request: BookTestDriveRequest,
+) -> RpcResult<BookTestDriveResponse> {
+    if request.customer_name.trim().is_empty()
+        || request.customer_email.trim().is_empty()
+        || request.scheduled_for.trim().is_empty()
+    {
+        return Err(Status::invalid_argument(
+            "customer_name, customer_email, and scheduled_for are required",
+        ));
     }
 
-    pub async fn search_inventory(
-        &self,
-        _ctx: &RpcContext,
-        request: SearchInventoryRequest,
-    ) -> RpcResult<SearchInventoryResponse> {
-        let vehicles = InventoryClient::new(self.client)
-            .search_inventory(request.filter)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        Ok(SearchInventoryResponse { vehicles })
+    let tx = client.transaction().await.map_err(internal_err)?;
+
+    let available = tx
+        .query_opt(
+            "SELECT 1 FROM vehicles WHERE id = $1 AND status = 'available' FOR UPDATE",
+            &[&request.vehicle_id],
+        )
+        .await
+        .map_err(internal_err)?;
+    if available.is_none() {
+        return Err(Status::failed_precondition(format!(
+            "vehicle {} is not available",
+            request.vehicle_id
+        )));
     }
 
-    pub async fn get_catalog_overview(
-        &self,
-        _ctx: &RpcContext,
-        request: GetCatalogOverviewRequest,
-    ) -> RpcResult<GetCatalogOverviewResponse> {
-        let overview = InventoryClient::new(self.client)
-            .catalog_overview(request.location_id)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        Ok(GetCatalogOverviewResponse { overview })
+    let showroom_client = ShowroomClient::new(&tx);
+    let mut customer_rows = showroom_client
+        .upsert_customer(
+            Uuid::new_v4(),
+            request.customer_name,
+            request.customer_email,
+            request.customer_phone,
+        )
+        .await
+        .map_err(internal_err)?;
+    let customer_id = customer_rows
+        .pop()
+        .ok_or_else(|| Status::internal("upsert_customer returned no row"))?
+        .id;
+
+    let test_drive_id = Uuid::new_v4();
+    showroom_client
+        .insert_test_drive(
+            test_drive_id,
+            request.vehicle_id,
+            customer_id,
+            request.salesperson_id,
+            request.scheduled_for,
+        )
+        .await
+        .map_err(internal_err)?;
+
+    tx.commit().await.map_err(internal_err)?;
+    Ok(BookTestDriveResponse { test_drive_id, customer_id })
+}
+
+async fn handle_cancel_test_drive(
+    client: &Client,
+    _ctx: &RpcContext,
+    test_drive_id: Uuid,
+) -> RpcResult<i64> {
+    let deleted_rows = ShowroomClient::new(client)
+        .delete_test_drive(test_drive_id)
+        .await
+        .map_err(internal_err)?;
+    if deleted_rows == 0 {
+        return Err(Status::not_found(format!("test drive {test_drive_id} not found")));
+    }
+    Ok(deleted_rows)
+}
+
+async fn handle_record_sale(
+    client: &mut Client,
+    _ctx: &RpcContext,
+    request: RecordSaleRequest,
+) -> RpcResult<RecordSaleResponse> {
+    if request.customer_name.trim().is_empty()
+        || request.customer_email.trim().is_empty()
+        || request.sale_price_cents <= 0
+    {
+        return Err(Status::invalid_argument(
+            "customer_name, customer_email, and positive sale_price_cents are required",
+        ));
     }
 
-    pub async fn get_price_ranked_inventory(
-        &self,
-        _ctx: &RpcContext,
-        request: GetPriceRankedInventoryRequest,
-    ) -> RpcResult<GetPriceRankedInventoryResponse> {
-        let rows = InventoryClient::new(self.client)
-            .price_ranked_inventory(request.location_id)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        Ok(GetPriceRankedInventoryResponse { rows })
+    let tx = client.transaction().await.map_err(internal_err)?;
+
+    let updated = InventoryClient::new(&tx)
+        .mark_vehicle_sold(request.vehicle_id)
+        .await
+        .map_err(internal_err)?;
+    if updated == 0 {
+        return Err(Status::failed_precondition(format!(
+            "vehicle {} is not available for sale",
+            request.vehicle_id
+        )));
     }
 
-    pub async fn get_vehicle(
-        &self,
-        _ctx: &RpcContext,
-        request: GetVehicleRequest,
-    ) -> RpcResult<GetVehicleResponse> {
-        let vehicle = InventoryClient::new(self.client)
-            .get_vehicle(request.vehicle_id)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("vehicle {} not found", request.vehicle_id)))?;
-        Ok(GetVehicleResponse { vehicle })
+    let showroom_client = ShowroomClient::new(&tx);
+    let cancelled_test_drives = showroom_client
+        .cancel_scheduled_test_drives(request.vehicle_id)
+        .await
+        .map_err(internal_err)?;
+
+    let mut customer_rows = showroom_client
+        .upsert_customer(Uuid::new_v4(), request.customer_name, request.customer_email, None)
+        .await
+        .map_err(internal_err)?;
+    let customer_id = customer_rows
+        .pop()
+        .ok_or_else(|| Status::internal("upsert_customer returned no row"))?
+        .id;
+
+    let mut sale_rows = SalesClient::new(&tx)
+        .record_sale(
+            Uuid::new_v4(),
+            request.vehicle_id,
+            customer_id,
+            request.salesperson_id,
+            request.sale_price_cents,
+        )
+        .await
+        .map_err(internal_err)?;
+    let sale_id = sale_rows
+        .pop()
+        .ok_or_else(|| Status::internal("record_sale returned no row"))?
+        .id;
+
+    tx.commit().await.map_err(internal_err)?;
+    Ok(RecordSaleResponse { sale_id, customer_id, cancelled_test_drives })
+}
+
+async fn handle_get_sales_dashboard(
+    client: &Client,
+    _ctx: &RpcContext,
+    request: GetSalesDashboardRequest,
+) -> RpcResult<GetSalesDashboardResponse> {
+    if request.recent_limit <= 0 {
+        return Err(Status::invalid_argument("recent_limit must be positive"));
     }
-
-    pub async fn get_location(
-        &self,
-        _ctx: &RpcContext,
-        request: GetLocationRequest,
-    ) -> RpcResult<GetLocationResponse> {
-        match ShowroomClient::new(self.client)
-            .require_location(request.location_id)
-            .await
-        {
-            Ok(location) => Ok(GetLocationResponse { location }),
-            Err(rpcql::showroom::Error::Db(err))
-                if err
-                    .as_db_error()
-                    .is_some_and(|db_err| db_err.message().contains("expected exactly 1 row, got 0")) =>
-            {
-                Err(Status::not_found(format!("location {} not found", request.location_id)))
-            }
-            Err(err) => Err(Status::internal(err.to_string())),
-        }
-    }
-
-    pub async fn list_locations(
-        &self,
-        _ctx: &RpcContext,
-        _request: ListLocationsRequest,
-    ) -> RpcResult<ListLocationsResponse> {
-        let locations = ShowroomClient::new(self.client)
-            .list_locations()
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        Ok(ListLocationsResponse { locations })
-    }
-
-    pub async fn update_vehicle(
-        &self,
-        _ctx: &RpcContext,
-        request: UpdateVehicleRequest,
-    ) -> RpcResult<UpdateVehicleResponse> {
-        let mut rows = InventoryClient::new(self.client)
-            .update_vehicle(request.vehicle_id, request.patch)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        let vehicle = rows
-            .pop()
-            .ok_or_else(|| Status::not_found(format!("vehicle {} not found", request.vehicle_id)))?;
-        Ok(UpdateVehicleResponse { vehicle })
-    }
-
-    pub async fn import_makes(
-        &self,
-        _ctx: &RpcContext,
-        request: ImportMakesRequest,
-    ) -> RpcResult<ImportMakesResponse> {
-        let inserted_rows = InventoryClient::new(self.client)
-            .import_makes(request.makes)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        Ok(ImportMakesResponse { inserted_rows })
-    }
-
-    pub async fn book_test_drive(
-        &mut self,
-        _ctx: &RpcContext,
-        request: BookTestDriveRequest,
-    ) -> RpcResult<BookTestDriveResponse> {
-        if request.customer_name.trim().is_empty()
-            || request.customer_email.trim().is_empty()
-            || request.scheduled_for.trim().is_empty()
-        {
-            return Err(Status::invalid_argument(
-                "customer_name, customer_email, and scheduled_for are required",
-            ));
-        }
-
-        let tx = self
-            .client
-            .transaction()
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-
-        let available = tx
-            .query_opt(
-                "SELECT 1 FROM vehicles WHERE id = $1 AND status = 'available' FOR UPDATE",
-                &[&request.vehicle_id],
-            )
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        if available.is_none() {
-            return Err(Status::failed_precondition(format!(
-                "vehicle {} is not available",
-                request.vehicle_id
-            )));
-        }
-
-        let showroom_client = ShowroomClient::new(&tx);
-        let mut customer_rows = showroom_client
-            .upsert_customer(
-                Uuid::new_v4(),
-                request.customer_name,
-                request.customer_email,
-                request.customer_phone,
-            )
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        let customer_id = customer_rows
-            .pop()
-            .ok_or_else(|| Status::internal("upsert_customer returned no row"))?
-            .id;
-
-        let test_drive_id = Uuid::new_v4();
-        showroom_client
-            .insert_test_drive(
-                test_drive_id,
-                request.vehicle_id,
-                customer_id,
-                request.salesperson_id,
-                request.scheduled_for,
-            )
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-
-        tx.commit().await.map_err(|err| Status::internal(err.to_string()))?;
-        Ok(BookTestDriveResponse { test_drive_id, customer_id })
-    }
-
-    pub async fn cancel_test_drive(
-        &self,
-        _ctx: &RpcContext,
-        request: CancelTestDriveRequest,
-    ) -> RpcResult<CancelTestDriveResponse> {
-        let deleted_rows = ShowroomClient::new(self.client)
-            .delete_test_drive(request.test_drive_id)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        if deleted_rows == 0 {
-            return Err(Status::not_found(format!(
-                "test drive {} not found",
-                request.test_drive_id
-            )));
-        }
-        Ok(CancelTestDriveResponse { deleted_rows })
-    }
-
-    pub async fn record_sale(
-        &mut self,
-        _ctx: &RpcContext,
-        request: RecordSaleRequest,
-    ) -> RpcResult<RecordSaleResponse> {
-        if request.customer_name.trim().is_empty()
-            || request.customer_email.trim().is_empty()
-            || request.sale_price_cents <= 0
-        {
-            return Err(Status::invalid_argument(
-                "customer_name, customer_email, and positive sale_price_cents are required",
-            ));
-        }
-
-        let tx = self
-            .client
-            .transaction()
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-
-        let updated = InventoryClient::new(&tx)
-            .mark_vehicle_sold(request.vehicle_id)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        if updated == 0 {
-            return Err(Status::failed_precondition(format!(
-                "vehicle {} is not available for sale",
-                request.vehicle_id
-            )));
-        }
-
-        let showroom_client = ShowroomClient::new(&tx);
-        let cancelled_test_drives = showroom_client
-            .cancel_scheduled_test_drives(request.vehicle_id)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-
-        let mut customer_rows = showroom_client
-            .upsert_customer(Uuid::new_v4(), request.customer_name, request.customer_email, None)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        let customer_id = customer_rows
-            .pop()
-            .ok_or_else(|| Status::internal("upsert_customer returned no row"))?
-            .id;
-
-        let mut sale_rows = SalesClient::new(&tx)
-            .record_sale(
-                Uuid::new_v4(),
-                request.vehicle_id,
-                customer_id,
-                request.salesperson_id,
-                request.sale_price_cents,
-            )
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        let sale_id = sale_rows
-            .pop()
-            .ok_or_else(|| Status::internal("record_sale returned no row"))?
-            .id;
-
-        tx.commit().await.map_err(|err| Status::internal(err.to_string()))?;
-        Ok(RecordSaleResponse { sale_id, customer_id, cancelled_test_drives })
-    }
-
-    pub async fn get_sales_dashboard(
-        &self,
-        _ctx: &RpcContext,
-        request: GetSalesDashboardRequest,
-    ) -> RpcResult<GetSalesDashboardResponse> {
-        if request.recent_limit <= 0 {
-            return Err(Status::invalid_argument("recent_limit must be positive"));
-        }
-        let sales_client = SalesClient::new(self.client);
-        let leaderboard = sales_client
-            .salesperson_leaderboard(request.location_id, request.active_only, request.sort)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        let recent_sales = sales_client
-            .recent_sales(request.recent_limit)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
-        Ok(GetSalesDashboardResponse { leaderboard, recent_sales })
-    }
+    let sales_client = SalesClient::new(client);
+    let leaderboard = sales_client
+        .salesperson_leaderboard(request.location_id, request.active_only, request.sort)
+        .await
+        .map_err(internal_err)?;
+    let recent_sales = sales_client
+        .recent_sales(request.recent_limit)
+        .await
+        .map_err(internal_err)?;
+    Ok(GetSalesDashboardResponse { leaderboard, recent_sales })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -446,7 +357,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         client.batch_execute(QUERIES_SQL).await?;
     }
 
-    let mut service = DealershipService::new(&mut client);
     let camry_id = Uuid::parse_str("00000000-0000-4000-8000-000000000101")?;
     let civic_id = Uuid::parse_str("00000000-0000-4000-8000-000000000103")?;
     let rivian_id = Uuid::parse_str("00000000-0000-4000-8000-000000000105")?;
@@ -454,47 +364,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let missing_id = Uuid::parse_str("00000000-0000-4000-8000-000000000999")?;
 
     let ctx = RpcContext::new("req-01");
-    call_rpc(
-        &ctx,
-        "ListLocations",
-        service.list_locations(&ctx, ListLocationsRequest {}),
-        |resp| {
-            let names: Vec<String> = resp
-                .locations
-                .iter()
-                .map(|loc| format!("{} ({} avail)", loc.name, loc.available_vehicles))
-                .collect();
-            names.join(", ")
-        },
-    )
+    call_rpc(&ctx, "ListLocations", handle_list_locations(&client, &ctx), |locations| {
+        let names: Vec<String> = locations
+            .iter()
+            .map(|loc| format!("{} ({} avail)", loc.name, loc.available_vehicles))
+            .collect();
+        names.join(", ")
+    })
     .await;
 
     let ctx = RpcContext::new("req-02");
-    call_rpc(
-        &ctx,
-        "GetLocation(1)",
-        service.get_location(&ctx, GetLocationRequest { location_id: 1 }),
-        |resp| format!("{} — {}, {}", resp.location.name, resp.location.city, resp.location.state),
-    )
+    call_rpc(&ctx, "GetLocation(1)", handle_get_location(&client, &ctx, 1), |location| {
+        format!("{} — {}, {}", location.name, location.city, location.state)
+    })
     .await;
 
     let ctx = RpcContext::new("req-03");
-    call_rpc(
-        &ctx,
-        "GetLocation(999)",
-        service.get_location(&ctx, GetLocationRequest { location_id: 999 }),
-        |resp| resp.location.name.clone(),
-    )
+    call_rpc(&ctx, "GetLocation(999)", handle_get_location(&client, &ctx, 999), |location| {
+        location.name.clone()
+    })
     .await;
 
     let ctx = RpcContext::new("req-04");
     call_rpc(
         &ctx,
         "GetCatalogOverview",
-        service.get_catalog_overview(&ctx, GetCatalogOverviewRequest { location_id: None }),
-        |resp| {
-            let featured = resp
-                .overview
+        handle_get_catalog_overview(&client, &ctx, None),
+        |overview| {
+            let featured = overview
                 .featured_pick
                 .as_ref()
                 .map(|pick| {
@@ -509,8 +406,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| "none".to_string());
             format!(
                 "{} makes, {} body styles, featured: {featured}",
-                resp.overview.makes.len(),
-                resp.overview.body_styles.len()
+                overview.makes.len(),
+                overview.body_styles.len()
             )
         },
     )
@@ -520,13 +417,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     call_rpc(
         &ctx,
         "GetPriceRankedInventory",
-        service.get_price_ranked_inventory(
-            &ctx,
-            GetPriceRankedInventoryRequest { location_id: None },
-        ),
-        |resp| {
-            let summary: Vec<String> = resp
-                .rows
+        handle_get_price_ranked_inventory(&client, &ctx, None),
+        |rows| {
+            let summary: Vec<String> = rows
                 .iter()
                 .map(|row| {
                     let prev = row
@@ -555,30 +448,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     call_rpc(
         &ctx,
         "SearchInventory(hybrid)",
-        service.search_inventory(
+        handle_search_inventory(
+            &client,
             &ctx,
-            SearchInventoryRequest {
-                filter: InventoryFilter {
-                    makes: Vec::new(),
-                    body_styles: Vec::new(),
-                    conditions: Vec::new(),
-                    fuel_types: vec!["hybrid".to_string()],
-                    location_id: None,
-                    min_year: None,
-                    max_year: None,
-                    min_price_cents: None,
-                    max_price_cents: None,
-                    max_mileage: None,
-                    include_unavailable: false,
-                    sort: InventorySort::PriceAsc,
-                    limit: Some(10),
-                    offset: 0,
-                },
+            InventoryFilter {
+                makes: Vec::new(),
+                body_styles: Vec::new(),
+                conditions: Vec::new(),
+                fuel_types: vec!["hybrid".to_string()],
+                location_id: None,
+                min_year: None,
+                max_year: None,
+                min_price_cents: None,
+                max_price_cents: None,
+                max_mileage: None,
+                include_unavailable: false,
+                sort: InventorySort::PriceAsc,
+                limit: Some(10),
+                offset: 0,
             },
         ),
-        |resp| {
-            let labels: Vec<String> = resp
-                .vehicles
+        |vehicles| {
+            let labels: Vec<String> = vehicles
                 .iter()
                 .map(|vehicle| {
                     format!(
@@ -590,52 +481,43 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 })
                 .collect();
-            format!("{} match(es): {}", resp.vehicles.len(), labels.join(", "))
+            format!("{} match(es): {}", vehicles.len(), labels.join(", "))
         },
     )
     .await;
 
     let ctx = RpcContext::new("req-07");
-    call_rpc(
-        &ctx,
-        "GetVehicle(hit)",
-        service.get_vehicle(&ctx, GetVehicleRequest { vehicle_id: camry_id }),
-        |resp| {
-            format!(
-                "{} {} {} ({}, {})",
-                resp.vehicle.year,
-                resp.vehicle.make,
-                resp.vehicle.model,
-                resp.vehicle.status,
-                format_dollars(resp.vehicle.price_cents)
-            )
-        },
-    )
+    call_rpc(&ctx, "GetVehicle(hit)", handle_get_vehicle(&client, &ctx, camry_id), |vehicle| {
+        format!(
+            "{} {} {} ({}, {})",
+            vehicle.year,
+            vehicle.make,
+            vehicle.model,
+            vehicle.status,
+            format_dollars(vehicle.price_cents)
+        )
+    })
     .await;
 
     let ctx = RpcContext::new("req-08");
-    call_rpc(
-        &ctx,
-        "GetVehicle(miss)",
-        service.get_vehicle(&ctx, GetVehicleRequest { vehicle_id: missing_id }),
-        |resp| resp.vehicle.model.clone(),
-    )
+    call_rpc(&ctx, "GetVehicle(miss)", handle_get_vehicle(&client, &ctx, missing_id), |vehicle| {
+        vehicle.model.clone()
+    })
     .await;
 
     let ctx = RpcContext::new("req-09");
     call_rpc(
         &ctx,
         "ImportMakes",
-        service.import_makes(
+        handle_import_makes(
+            &client,
             &ctx,
-            ImportMakesRequest {
-                makes: vec![
-                    NewMake { id: 100, name: "Lucid".to_string(), country: "USA".to_string() },
-                    NewMake { id: 101, name: "Toyota".to_string(), country: "Japan".to_string() },
-                ],
-            },
+            vec![
+                NewMake { id: 100, name: "Lucid".to_string(), country: "USA".to_string() },
+                NewMake { id: 101, name: "Toyota".to_string(), country: "Japan".to_string() },
+            ],
         ),
-        |resp| format!("inserted {} row(s) (duplicate ignored)", resp.inserted_rows),
+        |inserted_rows| format!("inserted {inserted_rows} row(s) (duplicate ignored)"),
     )
     .await;
 
@@ -643,7 +525,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     call_rpc(
         &ctx,
         "UpdateVehicle(hit)",
-        service.update_vehicle(
+        handle_update_vehicle(
+            &client,
             &ctx,
             UpdateVehicleRequest {
                 vehicle_id: civic_id,
@@ -655,11 +538,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 },
             },
         ),
-        |resp| {
+        |vehicle| {
             format!(
                 "price={}, notes={}",
-                format_dollars(resp.vehicle.price_cents),
-                resp.vehicle.notes.as_deref().unwrap_or("none")
+                format_dollars(vehicle.price_cents),
+                vehicle.notes.as_deref().unwrap_or("none")
             )
         },
     )
@@ -669,7 +552,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     call_rpc(
         &ctx,
         "UpdateVehicle(miss)",
-        service.update_vehicle(
+        handle_update_vehicle(
+            &client,
             &ctx,
             UpdateVehicleRequest {
                 vehicle_id: missing_id,
@@ -681,7 +565,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 },
             },
         ),
-        |resp| resp.vehicle.id.to_string(),
+        |vehicle| vehicle.id.to_string(),
     )
     .await;
 
@@ -689,7 +573,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let booked = call_rpc(
         &ctx,
         "BookTestDrive",
-        service.book_test_drive(
+        handle_book_test_drive(
+            &mut client,
             &ctx,
             BookTestDriveRequest {
                 vehicle_id: camry_id,
@@ -709,11 +594,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         call_rpc(
             &ctx,
             "CancelTestDrive(hit)",
-            service.cancel_test_drive(
-                &ctx,
-                CancelTestDriveRequest { test_drive_id: booking.test_drive_id },
-            ),
-            |resp| format!("deleted {} row(s)", resp.deleted_rows),
+            handle_cancel_test_drive(&client, &ctx, booking.test_drive_id),
+            |deleted_rows| format!("deleted {deleted_rows} row(s)"),
         )
         .await;
 
@@ -721,11 +603,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         call_rpc(
             &ctx,
             "CancelTestDrive(miss)",
-            service.cancel_test_drive(
-                &ctx,
-                CancelTestDriveRequest { test_drive_id: booking.test_drive_id },
-            ),
-            |resp| format!("deleted {} row(s)", resp.deleted_rows),
+            handle_cancel_test_drive(&client, &ctx, booking.test_drive_id),
+            |deleted_rows| format!("deleted {deleted_rows} row(s)"),
         )
         .await;
     }
@@ -734,7 +613,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     call_rpc(
         &ctx,
         "RecordSale(available)",
-        service.record_sale(
+        handle_record_sale(
+            &mut client,
             &ctx,
             RecordSaleRequest {
                 vehicle_id: rivian_id,
@@ -757,7 +637,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     call_rpc(
         &ctx,
         "RecordSale(already_sold)",
-        service.record_sale(
+        handle_record_sale(
+            &mut client,
             &ctx,
             RecordSaleRequest {
                 vehicle_id: sold_id,
@@ -775,7 +656,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     call_rpc(
         &ctx,
         "GetSalesDashboard",
-        service.get_sales_dashboard(
+        handle_get_sales_dashboard(
+            &client,
             &ctx,
             GetSalesDashboardRequest {
                 location_id: None,

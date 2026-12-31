@@ -1,8 +1,8 @@
 # Car Dealership Example (Node.js / TypeScript + PostgreSQL)
 
-Backend `DealershipService` RPC microservice in TypeScript backed by PostgreSQL (`pg`) and `rpcql-pg-ext`.
+Backend car-dealership RPC microservice in TypeScript backed by PostgreSQL (`pg`) and `rpcql-pg-ext`.
 
-Service handlers in [main.ts](./src/main.ts) call the generated `InventoryClient`, `SalesClient`, and `ShowroomClient` from `src/rpcql/*.ts` directly (no separate DB wrapper class). Multi-statement handlers check out a `PoolClient`, run `BEGIN`/`COMMIT`/`ROLLBACK`, and pass it straight into the same generated clients. [rpc.ts](./src/rpc.ts) provides a minimal zero-dependency RPC envelope (`StatusCode`, `RpcError`, `RpcContext`, and `invokeRpc`).
+Top-level `handle*` RPC functions in [main.ts](./src/main.ts) receive the PostgreSQL pool via `RpcServer` and call the generated `InventoryClient`, `SalesClient`, and `ShowroomClient` from `src/rpcql/*.ts` directly (no separate service or DB wrapper class), and are registered by name in `createServer`. Multi-statement handlers check out a `PoolClient`, run `BEGIN`/`COMMIT`/`ROLLBACK`, and pass it straight into the same generated clients. [rpc.ts](./src/rpc.ts) provides a minimal zero-dependency RPC server and result envelope (`StatusCode`, `RpcError`, `RpcContext`, `RpcResult`, and `RpcServer`).
 
 ## Showcased `rpcql` Features
 - **Inline `schema::` module references** in `rpcql/sales.rpcql` (`schema::salespeople`, `schema::sales`, etc.)
@@ -11,19 +11,19 @@ Service handlers in [main.ts](./src/main.ts) call the generated `InventoryClient
 - **Typed partial updates & bulk conflict handling**: `Patch<T>` in `updateVehicle` and `on_conflict` in `importMakes`
 - **Query test suite** via `rpcql test` in `rpcql/dealership_test.rpcql`
 
-## RPC Methods (`DealershipService`)
-- `searchInventory` — filtered, sorted, paginated inventory search
-- `getCatalogOverview` — composite make counts, body-style counts, and featured pick
-- `getPriceRankedInventory` — per-make price ranking with previous price and running total
-- `getVehicle` — load vehicle by ID (`NOT_FOUND` when missing)
-- `getLocation` — load location via `requireLocation` (`NOT_FOUND` when missing)
-- `listLocations` — list locations with available vehicle counts
-- `updateVehicle` — partial update using `Patch<T>` (`NOT_FOUND` when missing)
-- `importMakes` — bulk insert ignoring duplicate names
-- `bookTestDrive` — transactional test-drive booking (with `SELECT ... FOR UPDATE` row lock)
-- `cancelTestDrive` — delete test drive by ID (`NOT_FOUND` when missing)
-- `recordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` if unavailable), `cancelScheduledTestDrives`, `upsertCustomer`, and `recordSale`
-- `getSalesDashboard` — salesperson leaderboard and recent sales
+## RPC Methods
+- `SearchInventory` — filtered, sorted, paginated inventory search
+- `GetCatalogOverview` — composite make counts, body-style counts, and featured pick
+- `GetPriceRankedInventory` — per-make price ranking with previous price and running total
+- `GetVehicle` — load vehicle by ID (`NOT_FOUND` when missing)
+- `GetLocation` — load location via `requireLocation` (`NOT_FOUND` when missing)
+- `ListLocations` — list locations with available vehicle counts
+- `UpdateVehicle` — partial update using `Patch<T>` (`NOT_FOUND` when missing)
+- `ImportMakes` — bulk insert ignoring duplicate names
+- `BookTestDrive` — transactional test-drive booking (with `SELECT ... FOR UPDATE` row lock)
+- `CancelTestDrive` — delete test drive by ID (`NOT_FOUND` when missing)
+- `RecordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` if unavailable), `cancelScheduledTestDrives`, `upsertCustomer`, and `recordSale`
+- `GetSalesDashboard` — salesperson leaderboard and recent sales
 
 ## Running
 

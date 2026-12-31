@@ -14,31 +14,45 @@ class RpcException(
 
 data class RpcContext(val requestId: String)
 
-data class RpcResult<out T>(
-    val status: StatusCode,
-    val value: T? = null,
-    val errorMessage: String? = null,
-) {
-    val isOk: Boolean get() = status == StatusCode.OK
+sealed interface RpcResult<out T> {
+    data class Ok<out T>(val value: T) : RpcResult<T>
+    data class Err(val status: StatusCode, val message: String) : RpcResult<Nothing>
 }
 
-inline fun <T> invoke(
-    method: String,
-    requestId: String,
-    format: (T) -> String = { response -> response.toString() },
-    handler: (RpcContext) -> T,
-): RpcResult<T> {
-    val context = RpcContext(requestId)
-    return try {
-        val response = handler(context)
-        println("[$requestId] $method -> ${StatusCode.OK}: ${format(response)}")
-        RpcResult(status = StatusCode.OK, value = response)
-    } catch (err: RpcException) {
-        println("[$requestId] $method -> ${err.code}: ${err.message}")
-        RpcResult(status = err.code, errorMessage = err.message)
-    } catch (err: Exception) {
-        val detail = err.message ?: err::class.simpleName ?: "unknown error"
-        println("[$requestId] $method -> ${StatusCode.INTERNAL}: $detail")
-        RpcResult(status = StatusCode.INTERNAL, errorMessage = detail)
+class RpcServer<State>(private val state: State) {
+    private val handlers = LinkedHashMap<String, (RpcContext, State, Any?) -> Any?>()
+
+    @Suppress("UNCHECKED_CAST")
+    fun <Req, Resp> handle(method: String, handler: (RpcContext, State, Req) -> Resp) {
+        handlers[method] = { context, currentState, request ->
+            handler(context, currentState, request as Req)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun <Req, Resp> call(context: RpcContext, method: String, request: Req): RpcResult<Resp> {
+        if (context.requestId.isBlank()) {
+            val message = "requestId is required"
+            println("[${context.requestId}] $method -> ${StatusCode.INVALID_ARGUMENT}: $message")
+            return RpcResult.Err(StatusCode.INVALID_ARGUMENT, message)
+        }
+        val handler = handlers[method]
+        if (handler == null) {
+            val message = "unknown method $method"
+            println("[${context.requestId}] $method -> ${StatusCode.NOT_FOUND}: $message")
+            return RpcResult.Err(StatusCode.NOT_FOUND, message)
+        }
+        return try {
+            val response = handler(context, state, request) as Resp
+            println("[${context.requestId}] $method -> ${StatusCode.OK}")
+            RpcResult.Ok(response)
+        } catch (err: RpcException) {
+            println("[${context.requestId}] $method -> ${err.code}: ${err.message}")
+            RpcResult.Err(err.code, err.message)
+        } catch (err: Exception) {
+            val detail = err.message ?: err::class.simpleName ?: "unknown error"
+            println("[${context.requestId}] $method -> ${StatusCode.INTERNAL}: $detail")
+            RpcResult.Err(StatusCode.INTERNAL, detail)
+        }
     }
 }

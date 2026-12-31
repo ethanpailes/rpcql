@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { invokeRpc, RpcError, type RpcContext, type RpcResult } from "./rpc.ts";
+import * as planner from "../../../../../node/rpcqlmysql/index.mjs";
+import { RpcError, RpcServer, type RpcContext, type RpcResult } from "./rpc.ts";
 import {
   InventoryClient,
   InventorySort,
@@ -11,7 +12,6 @@ import {
   type GetVehicleRow,
   type InventoryFilter,
   type NewMake,
-  type Planner,
   type PriceRankedInventoryRow,
   type Queryable,
   type SearchInventoryRow,
@@ -42,67 +42,9 @@ export interface PoolLike extends Queryable {
 
 const BASE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-export interface SearchInventoryRequest {
-  readonly filter: InventoryFilter;
-}
-
-export interface SearchInventoryResponse {
-  readonly vehicles: readonly SearchInventoryRow[];
-}
-
-export interface GetCatalogOverviewRequest {
-  readonly locationId: number | null;
-}
-
-export interface GetCatalogOverviewResponse {
-  readonly overview: CatalogOverview;
-}
-
-export interface GetPriceRankedInventoryRequest {
-  readonly locationId: number | null;
-}
-
-export interface GetPriceRankedInventoryResponse {
-  readonly entries: readonly PriceRankedInventoryRow[];
-}
-
-export interface GetVehicleRequest {
-  readonly vehicleId: string;
-}
-
-export interface GetVehicleResponse {
-  readonly vehicle: GetVehicleRow;
-}
-
-export interface GetLocationRequest {
-  readonly locationId: number;
-}
-
-export interface GetLocationResponse {
-  readonly location: RequireLocationRow;
-}
-
-export type ListLocationsRequest = Record<string, never>;
-
-export interface ListLocationsResponse {
-  readonly locations: readonly ListLocationsRow[];
-}
-
 export interface UpdateVehicleRequest {
   readonly vehicleId: string;
   readonly patch: VehiclePatch;
-}
-
-export interface UpdateVehicleResponse {
-  readonly updatedCount: number;
-}
-
-export interface ImportMakesRequest {
-  readonly makes: readonly NewMake[];
-}
-
-export interface ImportMakesResponse {
-  readonly insertedCount: number;
 }
 
 export interface BookTestDriveRequest {
@@ -117,14 +59,6 @@ export interface BookTestDriveRequest {
 export interface BookTestDriveResponse {
   readonly testDriveId: string;
   readonly customerId: string;
-}
-
-export interface CancelTestDriveRequest {
-  readonly testDriveId: string;
-}
-
-export interface CancelTestDriveResponse {
-  readonly deletedCount: number;
 }
 
 export interface RecordSaleRequest {
@@ -179,203 +113,201 @@ async function withTransaction<Result>(
   }
 }
 
-export class DealershipService {
-  readonly #pool: PoolLike;
-  readonly #planner: Planner;
+function handleSearchInventory(
+  _context: RpcContext,
+  pool: PoolLike,
+  filter: InventoryFilter,
+): Promise<SearchInventoryRow[]> {
+  return new InventoryClient(pool, planner).searchInventory(filter);
+}
 
-  constructor(pool: PoolLike, planner: Planner) {
-    this.#pool = pool;
-    this.#planner = planner;
+function handleGetCatalogOverview(
+  _context: RpcContext,
+  pool: PoolLike,
+  locationId: number | null,
+): Promise<CatalogOverview> {
+  return new InventoryClient(pool, planner).catalogOverview(locationId);
+}
+
+function handleGetPriceRankedInventory(
+  _context: RpcContext,
+  pool: PoolLike,
+  locationId: number | null,
+): Promise<PriceRankedInventoryRow[]> {
+  return new InventoryClient(pool, planner).priceRankedInventory(locationId);
+}
+
+async function handleGetVehicle(
+  _context: RpcContext,
+  pool: PoolLike,
+  vehicleId: string,
+): Promise<GetVehicleRow> {
+  const vehicle = await new InventoryClient(pool, planner).getVehicle(vehicleId);
+  if (vehicle === null) {
+    throw new RpcError("NOT_FOUND", `vehicle ${vehicleId} not found`);
   }
+  return vehicle;
+}
 
-  async searchInventory(
-    _context: RpcContext,
-    request: SearchInventoryRequest,
-  ): Promise<SearchInventoryResponse> {
-    const vehicles = await new InventoryClient(this.#pool, this.#planner).searchInventory(
-      request.filter,
+async function handleGetLocation(
+  _context: RpcContext,
+  pool: PoolLike,
+  locationId: number,
+): Promise<RequireLocationRow> {
+  try {
+    return await new ShowroomClient(pool, planner).requireLocation(locationId);
+  } catch (error) {
+    if (isMissingRowError(error)) {
+      throw new RpcError("NOT_FOUND", `location ${locationId} not found`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
+function handleListLocations(
+  _context: RpcContext,
+  pool: PoolLike,
+  _request: void,
+): Promise<ListLocationsRow[]> {
+  return new ShowroomClient(pool, planner).listLocations();
+}
+
+async function handleUpdateVehicle(
+  _context: RpcContext,
+  pool: PoolLike,
+  request: UpdateVehicleRequest,
+): Promise<number> {
+  const updatedCount = await new InventoryClient(pool, planner).updateVehicle(
+    request.vehicleId,
+    request.patch,
+  );
+  if (updatedCount === 0) {
+    throw new RpcError("NOT_FOUND", `vehicle ${request.vehicleId} not found`);
+  }
+  return updatedCount;
+}
+
+function handleImportMakes(
+  _context: RpcContext,
+  pool: PoolLike,
+  makes: readonly NewMake[],
+): Promise<number> {
+  return new InventoryClient(pool, planner).importMakes(makes);
+}
+
+async function handleBookTestDrive(
+  _context: RpcContext,
+  pool: PoolLike,
+  request: BookTestDriveRequest,
+): Promise<BookTestDriveResponse> {
+  if (!request.customerName.trim() || !request.customerEmail.trim()) {
+    throw new RpcError("INVALID_ARGUMENT", "customerName and customerEmail are required");
+  }
+  return withTransaction(pool, async (client) => {
+    const [lockRows] = await client.query(
+      "SELECT 1 FROM vehicles WHERE id = ? AND status = 'available' FOR UPDATE",
+      [request.vehicleId],
     );
-    return { vehicles };
-  }
-
-  async getCatalogOverview(
-    _context: RpcContext,
-    request: GetCatalogOverviewRequest,
-  ): Promise<GetCatalogOverviewResponse> {
-    const overview = await new InventoryClient(this.#pool, this.#planner).catalogOverview(
-      request.locationId,
+    if ((lockRows as readonly unknown[]).length === 0) {
+      throw new RpcError("FAILED_PRECONDITION", `vehicle ${request.vehicleId} is not available`);
+    }
+    const showroomClient = new ShowroomClient(client, planner);
+    await showroomClient.upsertCustomer(
+      randomUUID(),
+      request.customerName,
+      request.customerEmail,
+      request.customerPhone,
     );
-    return { overview };
-  }
-
-  async getPriceRankedInventory(
-    _context: RpcContext,
-    request: GetPriceRankedInventoryRequest,
-  ): Promise<GetPriceRankedInventoryResponse> {
-    const entries = await new InventoryClient(this.#pool, this.#planner).priceRankedInventory(
-      request.locationId,
-    );
-    return { entries };
-  }
-
-  async getVehicle(_context: RpcContext, request: GetVehicleRequest): Promise<GetVehicleResponse> {
-    const vehicle = await new InventoryClient(this.#pool, this.#planner).getVehicle(
+    const customer = await showroomClient.getCustomerByEmail(request.customerEmail);
+    if (customer === null) {
+      throw new Error("getCustomerByEmail returned no row");
+    }
+    const testDriveId = randomUUID();
+    await showroomClient.insertTestDrive(
+      testDriveId,
       request.vehicleId,
+      customer.id,
+      request.salespersonId,
+      request.scheduledFor,
     );
-    if (vehicle === null) {
-      throw new RpcError("NOT_FOUND", `vehicle ${request.vehicleId} not found`);
+    return { testDriveId, customerId: customer.id };
+  });
+}
+
+async function handleCancelTestDrive(
+  _context: RpcContext,
+  pool: PoolLike,
+  testDriveId: string,
+): Promise<number> {
+  const deletedCount = await new ShowroomClient(pool, planner).deleteTestDrive(testDriveId);
+  if (deletedCount === 0) {
+    throw new RpcError("NOT_FOUND", `test drive ${testDriveId} not found`);
+  }
+  return deletedCount;
+}
+
+async function handleRecordSale(
+  _context: RpcContext,
+  pool: PoolLike,
+  request: RecordSaleRequest,
+): Promise<RecordSaleResponse> {
+  if (!request.buyerName.trim() || !request.buyerEmail.trim()) {
+    throw new RpcError("INVALID_ARGUMENT", "buyerName and buyerEmail are required");
+  }
+  return withTransaction(pool, async (client) => {
+    const soldCount = await new InventoryClient(client, planner).markVehicleSold(request.vehicleId);
+    if (soldCount === 0) {
+      throw new RpcError("FAILED_PRECONDITION", `vehicle ${request.vehicleId} is not available`);
     }
-    return { vehicle };
-  }
-
-  async getLocation(
-    _context: RpcContext,
-    request: GetLocationRequest,
-  ): Promise<GetLocationResponse> {
-    try {
-      const location = await new ShowroomClient(this.#pool, this.#planner).requireLocation(
-        request.locationId,
-      );
-      return { location };
-    } catch (error) {
-      if (isMissingRowError(error)) {
-        throw new RpcError("NOT_FOUND", `location ${request.locationId} not found`, {
-          cause: error,
-        });
-      }
-      throw error;
+    const showroomClient = new ShowroomClient(client, planner);
+    const cancelledTestDrives = await showroomClient.cancelScheduledTestDrives(request.vehicleId);
+    await showroomClient.upsertCustomer(randomUUID(), request.buyerName, request.buyerEmail, null);
+    const customer = await showroomClient.getCustomerByEmail(request.buyerEmail);
+    if (customer === null) {
+      throw new Error("getCustomerByEmail returned no row");
     }
-  }
-
-  async listLocations(
-    _context: RpcContext,
-    _request: ListLocationsRequest,
-  ): Promise<ListLocationsResponse> {
-    const locations = await new ShowroomClient(this.#pool, this.#planner).listLocations();
-    return { locations };
-  }
-
-  async updateVehicle(
-    _context: RpcContext,
-    request: UpdateVehicleRequest,
-  ): Promise<UpdateVehicleResponse> {
-    const updatedCount = await new InventoryClient(this.#pool, this.#planner).updateVehicle(
+    const saleId = randomUUID();
+    await new SalesClient(client, planner).recordSale(
+      saleId,
       request.vehicleId,
-      request.patch,
+      customer.id,
+      request.salespersonId,
+      request.salePriceCents,
     );
-    if (updatedCount === 0) {
-      throw new RpcError("NOT_FOUND", `vehicle ${request.vehicleId} not found`);
-    }
-    return { updatedCount };
-  }
+    return { saleId, customerId: customer.id, cancelledTestDrives };
+  });
+}
 
-  async importMakes(
-    _context: RpcContext,
-    request: ImportMakesRequest,
-  ): Promise<ImportMakesResponse> {
-    const insertedCount = await new InventoryClient(this.#pool, this.#planner).importMakes(
-      request.makes,
-    );
-    return { insertedCount };
-  }
+async function handleGetSalesDashboard(
+  _context: RpcContext,
+  pool: PoolLike,
+  request: GetSalesDashboardRequest,
+): Promise<GetSalesDashboardResponse> {
+  const salesClient = new SalesClient(pool, planner);
+  const [leaderboard, recentSales] = await Promise.all([
+    salesClient.salespersonLeaderboard(request.locationId, request.activeOnly, request.sort),
+    salesClient.recentSales(request.recentLimit),
+  ]);
+  return { leaderboard, recentSales };
+}
 
-  async bookTestDrive(
-    _context: RpcContext,
-    request: BookTestDriveRequest,
-  ): Promise<BookTestDriveResponse> {
-    if (!request.customerName.trim() || !request.customerEmail.trim()) {
-      throw new RpcError("INVALID_ARGUMENT", "customerName and customerEmail are required");
-    }
-    return withTransaction(this.#pool, async (client) => {
-      const [lockRows] = await client.query(
-        "SELECT 1 FROM vehicles WHERE id = ? AND status = 'available' FOR UPDATE",
-        [request.vehicleId],
-      );
-      if ((lockRows as readonly unknown[]).length === 0) {
-        throw new RpcError("FAILED_PRECONDITION", `vehicle ${request.vehicleId} is not available`);
-      }
-      const showroomClient = new ShowroomClient(client, this.#planner);
-      await showroomClient.upsertCustomer(
-        randomUUID(),
-        request.customerName,
-        request.customerEmail,
-        request.customerPhone,
-      );
-      const customer = await showroomClient.getCustomerByEmail(request.customerEmail);
-      if (customer === null) {
-        throw new Error("getCustomerByEmail returned no row");
-      }
-      const testDriveId = randomUUID();
-      await showroomClient.insertTestDrive(
-        testDriveId,
-        request.vehicleId,
-        customer.id,
-        request.salespersonId,
-        request.scheduledFor,
-      );
-      return { testDriveId, customerId: customer.id };
-    });
-  }
-
-  async cancelTestDrive(
-    _context: RpcContext,
-    request: CancelTestDriveRequest,
-  ): Promise<CancelTestDriveResponse> {
-    const deletedCount = await new ShowroomClient(this.#pool, this.#planner).deleteTestDrive(
-      request.testDriveId,
-    );
-    if (deletedCount === 0) {
-      throw new RpcError("NOT_FOUND", `test drive ${request.testDriveId} not found`);
-    }
-    return { deletedCount };
-  }
-
-  async recordSale(_context: RpcContext, request: RecordSaleRequest): Promise<RecordSaleResponse> {
-    if (!request.buyerName.trim() || !request.buyerEmail.trim()) {
-      throw new RpcError("INVALID_ARGUMENT", "buyerName and buyerEmail are required");
-    }
-    return withTransaction(this.#pool, async (client) => {
-      const soldCount = await new InventoryClient(client, this.#planner).markVehicleSold(
-        request.vehicleId,
-      );
-      if (soldCount === 0) {
-        throw new RpcError("FAILED_PRECONDITION", `vehicle ${request.vehicleId} is not available`);
-      }
-      const showroomClient = new ShowroomClient(client, this.#planner);
-      const cancelledTestDrives = await showroomClient.cancelScheduledTestDrives(request.vehicleId);
-      await showroomClient.upsertCustomer(
-        randomUUID(),
-        request.buyerName,
-        request.buyerEmail,
-        null,
-      );
-      const customer = await showroomClient.getCustomerByEmail(request.buyerEmail);
-      if (customer === null) {
-        throw new Error("getCustomerByEmail returned no row");
-      }
-      const saleId = randomUUID();
-      await new SalesClient(client, this.#planner).recordSale(
-        saleId,
-        request.vehicleId,
-        customer.id,
-        request.salespersonId,
-        request.salePriceCents,
-      );
-      return { saleId, customerId: customer.id, cancelledTestDrives };
-    });
-  }
-
-  async getSalesDashboard(
-    _context: RpcContext,
-    request: GetSalesDashboardRequest,
-  ): Promise<GetSalesDashboardResponse> {
-    const salesClient = new SalesClient(this.#pool, this.#planner);
-    const [leaderboard, recentSales] = await Promise.all([
-      salesClient.salespersonLeaderboard(request.locationId, request.activeOnly, request.sort),
-      salesClient.recentSales(request.recentLimit),
-    ]);
-    return { leaderboard, recentSales };
-  }
+export function createServer(pool: PoolLike): RpcServer<PoolLike> {
+  const server = new RpcServer(pool);
+  server.handle("SearchInventory", handleSearchInventory);
+  server.handle("GetCatalogOverview", handleGetCatalogOverview);
+  server.handle("GetPriceRankedInventory", handleGetPriceRankedInventory);
+  server.handle("GetVehicle", handleGetVehicle);
+  server.handle("GetLocation", handleGetLocation);
+  server.handle("ListLocations", handleListLocations);
+  server.handle("UpdateVehicle", handleUpdateVehicle);
+  server.handle("ImportMakes", handleImportMakes);
+  server.handle("BookTestDrive", handleBookTestDrive);
+  server.handle("CancelTestDrive", handleCancelTestDrive);
+  server.handle("RecordSale", handleRecordSale);
+  server.handle("GetSalesDashboard", handleGetSalesDashboard);
+  return server;
 }
 
 function formatDollars(cents: number): string {
@@ -386,24 +318,26 @@ function formatDollars(cents: number): string {
   return `$${whole}.${fraction}`;
 }
 
-export async function runDemo(service: DealershipService): Promise<void> {
+export async function runDemo(server: RpcServer<PoolLike>): Promise<void> {
   let requestCounter = 0;
+  let currentRequestId = "";
 
-  async function callRpc<Request, Response>(
-    method: string,
-    request: Request,
-    handler: (context: RpcContext, request: Request) => Response | Promise<Response>,
-    summarize: (response: Response) => string,
-  ): Promise<RpcResult<Response>> {
+  function nextContext(): RpcContext {
     requestCounter += 1;
-    const requestId = `req-${String(requestCounter).padStart(2, "0")}`;
-    const result = await invokeRpc(method, { requestId }, request, handler);
-    if (result.code === "OK") {
-      console.log(`[${requestId}] ${method} -> OK: ${summarize(result.response)}`);
+    currentRequestId = `req-${String(requestCounter).padStart(2, "0")}`;
+    return { requestId: currentRequestId };
+  }
+
+  function logResult<Response>(
+    method: string,
+    result: RpcResult<Response>,
+    summarize: (response: Response) => string,
+  ): void {
+    if (result.ok) {
+      console.log(`[${currentRequestId}] ${method} -> OK: ${summarize(result.response)}`);
     } else {
-      console.log(`[${requestId}] ${method} -> ${result.code}: ${result.message}`);
+      console.log(`[${currentRequestId}] ${method} -> ${result.code}: ${result.message}`);
     }
-    return result;
   }
 
   const camryId = "00000000-0000-4000-8000-000000000101";
@@ -411,39 +345,35 @@ export async function runDemo(service: DealershipService): Promise<void> {
   const rivianId = "00000000-0000-4000-8000-000000000105";
   const missingVehicleId = "00000000-0000-4000-8000-000000000999";
 
-  await callRpc(
-    "DealershipService/searchInventory",
-    {
-      filter: {
-        makes: [],
-        body_styles: [],
-        conditions: [],
-        fuel_types: [],
-        location_id: null,
-        min_year: null,
-        max_year: null,
-        min_price_cents: null,
-        max_price_cents: null,
-        max_mileage: null,
-        include_unavailable: false,
-        sort: InventorySort.FeaturedFirst,
-        limit: null,
-        offset: 0,
-      },
-    },
-    (context, request) => service.searchInventory(context, request),
-    ({ vehicles }) => {
+  logResult(
+    "SearchInventory",
+    await server.call<InventoryFilter, SearchInventoryRow[]>(nextContext(), "SearchInventory", {
+      makes: [],
+      body_styles: [],
+      conditions: [],
+      fuel_types: [],
+      location_id: null,
+      min_year: null,
+      max_year: null,
+      min_price_cents: null,
+      max_price_cents: null,
+      max_mileage: null,
+      include_unavailable: false,
+      sort: InventorySort.FeaturedFirst,
+      limit: null,
+      offset: 0,
+    }),
+    (vehicles) => {
       const top = vehicles[0];
       const topLabel = top ? `${top.year} ${top.make} ${top.model}` : "none";
       return `${vehicles.length} available (top: ${topLabel})`;
     },
   );
 
-  await callRpc(
-    "DealershipService/getCatalogOverview",
-    { locationId: null },
-    (context, request) => service.getCatalogOverview(context, request),
-    ({ overview }) => {
+  logResult(
+    "GetCatalogOverview",
+    await server.call<number | null, CatalogOverview>(nextContext(), "GetCatalogOverview", null),
+    (overview) => {
       const pick = overview.featured_pick;
       const pickLabel = pick
         ? `${pick.year} ${pick.make} ${pick.model} @ ${formatDollars(pick.price_cents)}`
@@ -452,11 +382,14 @@ export async function runDemo(service: DealershipService): Promise<void> {
     },
   );
 
-  await callRpc(
-    "DealershipService/getPriceRankedInventory",
-    { locationId: null },
-    (context, request) => service.getPriceRankedInventory(context, request),
-    ({ entries }) =>
+  logResult(
+    "GetPriceRankedInventory",
+    await server.call<number | null, PriceRankedInventoryRow[]>(
+      nextContext(),
+      "GetPriceRankedInventory",
+      null,
+    ),
+    (entries) =>
       entries
         .map((entry) => {
           const previous =
@@ -470,46 +403,41 @@ export async function runDemo(service: DealershipService): Promise<void> {
         .join("; "),
   );
 
-  await callRpc(
-    "DealershipService/getVehicle",
-    { vehicleId: camryId },
-    (context, request) => service.getVehicle(context, request),
-    ({ vehicle }) =>
+  logResult(
+    "GetVehicle",
+    await server.call<string, GetVehicleRow>(nextContext(), "GetVehicle", camryId),
+    (vehicle) =>
       `${vehicle.year} ${vehicle.make} ${vehicle.model} ${formatDollars(vehicle.price_cents)} [${vehicle.status}]`,
   );
 
-  await callRpc(
-    "DealershipService/getVehicle",
-    { vehicleId: missingVehicleId },
-    (context, request) => service.getVehicle(context, request),
-    ({ vehicle }) => vehicle.id,
+  logResult(
+    "GetVehicle",
+    await server.call<string, GetVehicleRow>(nextContext(), "GetVehicle", missingVehicleId),
+    (vehicle) => vehicle.id,
   );
 
-  await callRpc(
-    "DealershipService/listLocations",
-    {},
-    (context, request) => service.listLocations(context, request),
-    ({ locations }) =>
+  logResult(
+    "ListLocations",
+    await server.call<void, ListLocationsRow[]>(nextContext(), "ListLocations", undefined),
+    (locations) =>
       locations.map((location) => `${location.name} (${location.available_vehicles})`).join(", "),
   );
 
-  await callRpc(
-    "DealershipService/getLocation",
-    { locationId: 1 },
-    (context, request) => service.getLocation(context, request),
-    ({ location }) => `${location.name} — ${location.city}, ${location.state}`,
+  logResult(
+    "GetLocation",
+    await server.call<number, RequireLocationRow>(nextContext(), "GetLocation", 1),
+    (location) => `${location.name} — ${location.city}, ${location.state}`,
   );
 
-  await callRpc(
-    "DealershipService/getLocation",
-    { locationId: 999 },
-    (context, request) => service.getLocation(context, request),
-    ({ location }) => location.name,
+  logResult(
+    "GetLocation",
+    await server.call<number, RequireLocationRow>(nextContext(), "GetLocation", 999),
+    (location) => location.name,
   );
 
-  await callRpc(
-    "DealershipService/updateVehicle",
-    {
+  logResult(
+    "UpdateVehicle",
+    await server.call<UpdateVehicleRequest, number>(nextContext(), "UpdateVehicle", {
       vehicleId: civicId,
       patch: {
         price_cents: { Set: 2140000 },
@@ -517,25 +445,22 @@ export async function runDemo(service: DealershipService): Promise<void> {
         featured: "Keep" as const,
         notes: { Set: "Price reduced for weekend event." },
       },
-    },
-    (context, request) => service.updateVehicle(context, request),
-    ({ updatedCount }) => `${civicId} updated=${updatedCount}`,
+    }),
+    (updatedCount) => `${civicId} updated=${updatedCount}`,
   );
 
-  await callRpc(
-    "DealershipService/importMakes",
-    {
-      makes: [
-        { id: 100, name: "Lucid", country: "USA" },
-        { id: 101, name: "Toyota", country: "Japan" },
-      ],
-    },
-    (context, request) => service.importMakes(context, request),
-    ({ insertedCount }) => `inserted=${insertedCount}`,
+  logResult(
+    "ImportMakes",
+    await server.call<readonly NewMake[], number>(nextContext(), "ImportMakes", [
+      { id: 100, name: "Lucid", country: "USA" },
+      { id: 101, name: "Toyota", country: "Japan" },
+    ]),
+    (insertedCount) => `inserted=${insertedCount}`,
   );
 
-  const booked = await callRpc(
-    "DealershipService/bookTestDrive",
+  const booked = await server.call<BookTestDriveRequest, BookTestDriveResponse>(
+    nextContext(),
+    "BookTestDrive",
     {
       vehicleId: camryId,
       customerName: "Taylor Morgan",
@@ -544,55 +469,62 @@ export async function runDemo(service: DealershipService): Promise<void> {
       salespersonId: 1,
       scheduledFor: "2026-03-10T14:00:00Z",
     },
-    (context, request) => service.bookTestDrive(context, request),
+  );
+  logResult(
+    "BookTestDrive",
+    booked,
     ({ testDriveId, customerId }) => `testDriveId=${testDriveId} customerId=${customerId}`,
   );
 
-  if (booked.code === "OK") {
-    await callRpc(
-      "DealershipService/cancelTestDrive",
-      { testDriveId: booked.response.testDriveId },
-      (context, request) => service.cancelTestDrive(context, request),
-      ({ deletedCount }) => `deleted=${deletedCount}`,
+  if (booked.ok) {
+    logResult(
+      "CancelTestDrive",
+      await server.call<string, number>(
+        nextContext(),
+        "CancelTestDrive",
+        booked.response.testDriveId,
+      ),
+      (deletedCount) => `deleted=${deletedCount}`,
     );
   }
 
-  await callRpc(
-    "DealershipService/recordSale",
-    {
+  logResult(
+    "RecordSale",
+    await server.call<RecordSaleRequest, RecordSaleResponse>(nextContext(), "RecordSale", {
       vehicleId: rivianId,
       buyerName: "Casey Nguyen",
       buyerEmail: "casey@example.com",
       salespersonId: 2,
       salePriceCents: 7850000,
-    },
-    (context, request) => service.recordSale(context, request),
+    }),
     ({ saleId, cancelledTestDrives }) =>
       `saleId=${saleId} cancelledTestDrives=${cancelledTestDrives}`,
   );
 
-  await callRpc(
-    "DealershipService/recordSale",
-    {
+  logResult(
+    "RecordSale",
+    await server.call<RecordSaleRequest, RecordSaleResponse>(nextContext(), "RecordSale", {
       vehicleId: rivianId,
       buyerName: "Repeat Buyer",
       buyerEmail: "repeat@example.com",
       salespersonId: 2,
       salePriceCents: 7850000,
-    },
-    (context, request) => service.recordSale(context, request),
+    }),
     ({ saleId }) => saleId,
   );
 
-  await callRpc(
-    "DealershipService/getSalesDashboard",
-    {
-      locationId: null,
-      activeOnly: true,
-      sort: LeaderboardSort.RevenueDesc,
-      recentLimit: 5,
-    },
-    (context, request) => service.getSalesDashboard(context, request),
+  logResult(
+    "GetSalesDashboard",
+    await server.call<GetSalesDashboardRequest, GetSalesDashboardResponse>(
+      nextContext(),
+      "GetSalesDashboard",
+      {
+        locationId: null,
+        activeOnly: true,
+        sort: LeaderboardSort.RevenueDesc,
+        recentLimit: 5,
+      },
+    ),
     ({ leaderboard, recentSales }) => {
       const leader = leaderboard[0];
       const leaderLabel = leader
@@ -605,7 +537,6 @@ export async function runDemo(service: DealershipService): Promise<void> {
 
 async function main(): Promise<void> {
   const mysql = await import("mysql2/promise");
-  const planner: Planner = await import("../../../../../node/rpcqlmysql/index.mjs");
   const setup = process.argv.includes("--setup");
   const databaseUrl =
     process.env["DATABASE_URL"] || "mysql://root@127.0.0.1:3306/car_dealership";
@@ -619,7 +550,7 @@ async function main(): Promise<void> {
     await new InventoryClient(pool, planner).verifySchema();
     await new ShowroomClient(pool, planner).verifySchema();
     await new SalesClient(pool, planner).verifySchema();
-    await runDemo(new DealershipService(pool, planner));
+    await runDemo(createServer(pool));
   } finally {
     await pool.end();
   }

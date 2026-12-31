@@ -1,23 +1,23 @@
 # Car Dealership Example (Java + MySQL)
 
-Backend Java 22+ `DealershipService` RPC microservice example showcasing `rpcql` with the `mysql` dialect (standard JDBC + JDK 22+ FFM `java/rpcqlmysql` planner).
+Backend Java 22+ RPC microservice example showcasing `rpcql` with the `mysql` dialect (standard JDBC + JDK 22+ FFM `java/rpcqlmysql` planner).
 
-Handlers in [DealershipService.java](./src/main/java/DealershipService.java) call the generated `src/main/java/rpcql/*Client.java` classes directly inline (no separate DB wrapper), using the minimal JDK-only primitives in [Rpc.java](./src/main/java/Rpc.java). [Main.java](./src/main/java/Main.java) verifies the live schema with `verifySchema()`, runs a demo sequence exercising every RPC (including hit and `NOT_FOUND` / `FAILED_PRECONDITION` paths), and exits `0`.
+In [Main.java](./src/main/java/Main.java), RPC handlers are named `static` methods bound by method reference on the minimal JDK-only `Rpc.Server<Connection>` from [Rpc.java](./src/main/java/Rpc.java), calling the generated `src/main/java/rpcql/*Client.java` classes directly (no manual service or DB wrapper). `Main` verifies the live schema with `verifySchema()`, calls every RPC directly on the server (including hit and `NOT_FOUND` / `FAILED_PRECONDITION` paths), and exits `0`.
 
 ## RPCs
 
-- `listLocations` — all dealership locations with available vehicle counts
-- `getLocation` — single location via `requireLocation` (`One<R>`), mapping missing rows to `NOT_FOUND`
-- `getCatalogOverview` — composite `CatalogOverview` (`makes`, `bodyStyles`, and `featuredPick`)
-- `searchInventory` — filtered, sorted, paginated catalog search
-- `getPriceRankedInventory` — chained `.window(...)` queries using `row_number`, `lag`, and framed `sum`
-- `getVehicle` — single vehicle via `getVehicle` (`First<R>`), throwing `NOT_FOUND` when empty
-- `updateVehicle` — partial update using `Patch<T>`, throwing `NOT_FOUND` when missing
-- `importMakes` — bulk insert with `on_conflict` duplicate handling
-- `bookTestDrive` — transactional `SELECT ... FOR UPDATE` lock, `upsertCustomer`, `getCustomerByEmail`, and `insertTestDrive`
-- `cancelTestDrive` — delete test drive, throwing `NOT_FOUND` when 0 rows are affected
-- `recordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` if unavailable), `cancelScheduledTestDrives`, `upsertCustomer`, `getCustomerByEmail`, and `recordSale`
-- `getSalesDashboard` — salesperson leaderboard and recent sales from the inline `schema::` `sales` module
+- `ListLocations` — all dealership locations with available vehicle counts
+- `GetLocation` — single location via `requireLocation` (`One<R>`), mapping missing rows to `NOT_FOUND`
+- `GetCatalogOverview` — composite `CatalogOverview` (`makes`, `bodyStyles`, and `featuredPick`)
+- `SearchInventory` — filtered, sorted, paginated catalog search
+- `GetPriceRankedInventory` — chained `.window(...)` queries using `row_number`, `lag`, and framed `sum`
+- `GetVehicle` — single vehicle via `getVehicle` (`First<R>`), throwing `NOT_FOUND` when empty
+- `UpdateVehicle` — partial update using `Patch<T>`, throwing `NOT_FOUND` when missing
+- `ImportMakes` — bulk insert with `on_conflict` duplicate handling
+- `BookTestDrive` — transactional `SELECT ... FOR UPDATE` lock, `upsertCustomer`, `getCustomerByEmail`, and `insertTestDrive`
+- `CancelTestDrive` — delete test drive, throwing `NOT_FOUND` when 0 rows are affected
+- `RecordSale` — transactional `markVehicleSold` (`FAILED_PRECONDITION` if unavailable), `cancelScheduledTestDrives`, `upsertCustomer`, `getCustomerByEmail`, and `recordSale`
+- `GetSalesDashboard` — salesperson leaderboard and recent sales from the inline `schema::` `sales` module
 
 ## Showcased `rpcql` Features
 

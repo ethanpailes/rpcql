@@ -20,23 +20,44 @@ export interface RpcContext {
 }
 
 export type RpcResult<Response> =
-  | { readonly code: "OK"; readonly response: Response }
-  | { readonly code: Exclude<StatusCode, "OK">; readonly message: string };
+  | { readonly ok: true; readonly code: "OK"; readonly response: Response }
+  | { readonly ok: false; readonly code: Exclude<StatusCode, "OK">; readonly message: string };
 
-export async function invokeRpc<Request, Response>(
-  method: string,
-  context: RpcContext,
-  request: Request,
-  handler: (context: RpcContext, request: Request) => Response | Promise<Response>,
-): Promise<RpcResult<Response>> {
-  try {
-    const response = await handler(context, request);
-    return { code: "OK", response };
-  } catch (error) {
-    if (error instanceof RpcError && error.code !== "OK") {
-      return { code: error.code, message: error.message };
+type AnyHandler<State> = (context: RpcContext, state: State, request: unknown) => unknown;
+
+export class RpcServer<State> {
+  readonly #state: State;
+  readonly #handlers = new Map<string, AnyHandler<State>>();
+
+  constructor(state: State) {
+    this.#state = state;
+  }
+
+  handle<Request, Response>(
+    method: string,
+    handler: (context: RpcContext, state: State, request: Request) => Response | Promise<Response>,
+  ): void {
+    this.#handlers.set(method, handler as AnyHandler<State>);
+  }
+
+  async call<Request, Response>(
+    context: RpcContext,
+    method: string,
+    request: Request,
+  ): Promise<RpcResult<Response>> {
+    const handler = this.#handlers.get(method);
+    if (!handler) {
+      return { ok: false, code: "NOT_FOUND", message: `unknown method: ${method}` };
     }
-    const detail = error instanceof Error ? error.message : String(error);
-    return { code: "INTERNAL", message: `${method}: ${detail}` };
+    try {
+      const response = (await handler(context, this.#state, request)) as Response;
+      return { ok: true, code: "OK", response };
+    } catch (error) {
+      if (error instanceof RpcError && error.code !== "OK") {
+        return { ok: false, code: error.code, message: error.message };
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      return { ok: false, code: "INTERNAL", message: `${method}: ${detail}` };
+    }
   }
 }

@@ -1,12 +1,11 @@
 # Car Dealership Example (Go + PostgreSQL)
 
-Backend `DealershipService` RPC microservice example backed by PostgreSQL (`github.com/jackc/pgx/v5/pgxpool`) and `rpcql-pg-ext`.
+Backend car-dealership RPC microservice example backed by PostgreSQL (`github.com/jackc/pgx/v5/pgxpool`) and `rpcql-pg-ext`.
 
 ## Layout
 
-- [rpc.go](./rpc.go) — tiny stdlib-only RPC envelope (`StatusCode`, `StatusError`, `Context`, `NewStatusError`, `Invoke`)
-- [service.go](./service.go) — `DealershipService` methods calling generated `internal/rpcql/{inventory,sales,showroom}` clients directly inline (no separate DB wrapper package)
-- [main.go](./main.go) — connects to PostgreSQL, applies `rpcql_pg_ext` / `schema.sql` / `seed.sql` on `--setup` and installs `rpcql/sql/queries.sql`, runs a demo sequence exercising every RPC (including `NOT_FOUND` cases), and exits `0`
+- [rpc.go](./rpc.go) — tiny stdlib-only in-process RPC server (`StatusCode`, `StatusError`, `NewStatusError`, `Context`, `NewRPCContext`, `Server`, `NewServer`, `Handle`, `Call`)
+- [main.go](./main.go) — connects to PostgreSQL, applies `rpcql_pg_ext` / `schema.sql` / `seed.sql` on `--setup` and installs `rpcql/sql/queries.sql`, registers all 12 top-level RPC handler functions by name on `Server` (calling generated `internal/rpcql/{inventory,sales,showroom}` clients directly with no wrapper struct), runs a demo sequence exercising every RPC (including `NOT_FOUND` cases), and exits `0`
 - [rpcql/dealership_test.rpcql](./rpcql/dealership_test.rpcql) — `rpcql` query test suite
 
 ## Showcased RPCQL Features
