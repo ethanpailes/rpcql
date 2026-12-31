@@ -3,6 +3,7 @@ mod config;
 mod go;
 mod interface;
 mod java;
+mod kotlin;
 mod python;
 mod rust;
 
@@ -23,6 +24,7 @@ enum LangArg {
     Go,
     Python,
     Java,
+    Kotlin,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -90,7 +92,7 @@ struct Cli {
     #[arg(long = "client-name")]
     client_name: Option<String>,
 
-    /// Override the generated Go or Java package name.
+    /// Override the generated Go, Java, or Kotlin package name.
     #[arg(long = "package-name")]
     package_name: Option<String>,
 
@@ -187,6 +189,7 @@ fn run(cli: Cli) -> Result<(), String> {
         LangArg::Go => &go::GoBackend,
         LangArg::Python => &python::PythonBackend,
         LangArg::Java => &java::JavaBackend,
+        LangArg::Kotlin => &kotlin::KotlinBackend,
     };
     let driver = match &cli.driver {
         Some(d) => d.as_str(),

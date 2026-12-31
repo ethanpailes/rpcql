@@ -1,0 +1,12 @@
+dialect = "postgres"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[postgres]
+sql_out = "rpcql/sql"
+versioned = true
+
+[codegen]
+lang = "kotlin"
+# driver = "jdbc"                # default for kotlin + postgres
+# out = "src/main/kotlin/rpcql"  # default for kotlin

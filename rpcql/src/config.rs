@@ -29,6 +29,7 @@ pub enum Lang {
     Go,
     Python,
     Java,
+    Kotlin,
 }
 
 impl Lang {
@@ -38,6 +39,7 @@ impl Lang {
             Self::Go => "go",
             Self::Python => "python",
             Self::Java => "java",
+            Self::Kotlin => "kotlin",
         }
     }
 
@@ -47,6 +49,7 @@ impl Lang {
             Self::Go => "go",
             Self::Python => "py",
             Self::Java => "java",
+            Self::Kotlin => "kt",
         }
     }
 
@@ -56,6 +59,7 @@ impl Lang {
             Self::Go => "internal/rpcql",
             Self::Python => "src/rpcql",
             Self::Java => "src/main/java/rpcql",
+            Self::Kotlin => "src/main/kotlin/rpcql",
         }
     }
 }
@@ -100,6 +104,7 @@ pub struct CodegenConfig {
     pub go: GoCodegenConfig,
     pub python: PythonCodegenConfig,
     pub java: JavaCodegenConfig,
+    pub kotlin: KotlinCodegenConfig,
 }
 
 impl Default for CodegenConfig {
@@ -112,6 +117,7 @@ impl Default for CodegenConfig {
             go: GoCodegenConfig::default(),
             python: PythonCodegenConfig::default(),
             java: JavaCodegenConfig::default(),
+            kotlin: KotlinCodegenConfig::default(),
         }
     }
 }
@@ -166,6 +172,17 @@ pub struct JavaCodegenConfig {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct KotlinCodegenConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DialectTypesConfig {
     pub types: BTreeMap<String, String>,
 }
@@ -177,6 +194,7 @@ struct GenToolConfig<'a> {
     go: &'a GoCodegenConfig,
     python: &'a PythonCodegenConfig,
     java: &'a JavaCodegenConfig,
+    kotlin: &'a KotlinCodegenConfig,
 }
 
 impl ProjectConfig {
@@ -186,6 +204,7 @@ impl ProjectConfig {
             go: &self.codegen.go,
             python: &self.codegen.python,
             java: &self.codegen.java,
+            kotlin: &self.codegen.kotlin,
         };
         toml::to_string(&cfg)
             .map_err(|e| format!("failed to serialize codegen config: {e}"))
@@ -285,6 +304,8 @@ pub fn render_init_template(
             (Lang::Python, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
             (Lang::Java, Dialect::Postgres) => "# driver = \"jdbc\"".to_string(),
             (Lang::Java, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
+            (Lang::Kotlin, Dialect::Postgres) => "# driver = \"jdbc\"".to_string(),
+            (Lang::Kotlin, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
         },
     };
     let postgres_section = match dialect {
@@ -306,6 +327,8 @@ versioned = true
         (Lang::Python, Dialect::Sqlite) => "text = \"str\"",
         (Lang::Java, Dialect::Postgres) => "uuid = \"java.util.UUID\"",
         (Lang::Java, Dialect::Sqlite) => "text = \"String\"",
+        (Lang::Kotlin, Dialect::Postgres) => "uuid = \"java.util.UUID\"",
+        (Lang::Kotlin, Dialect::Sqlite) => "text = \"String\"",
     };
 
     format!(

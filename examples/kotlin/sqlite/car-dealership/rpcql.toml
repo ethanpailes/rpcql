@@ -1,0 +1,8 @@
+dialect = "sqlite"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "kotlin"
+# driver = "rpcql-sqlite"        # default for kotlin + sqlite
+# out = "src/main/kotlin/rpcql"  # default for kotlin

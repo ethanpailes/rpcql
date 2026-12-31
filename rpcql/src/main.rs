@@ -227,23 +227,25 @@ fn run_gen(
                 validate_py_mod_stem(&q.stem, &q.path)?;
             }
         }
-        Lang::Java => {
-            if project.config.codegen.java.client_name.is_some() && queries.len() > 1 {
-                return Err(
-                    "`codegen.java.client_name` cannot be set when generating multiple `.rpcql` modules into one package"
-                        .to_string(),
-                );
+        Lang::Java | Lang::Kotlin => {
+            let client_override = match lang {
+                Lang::Java => project.config.codegen.java.client_name.as_deref(),
+                Lang::Kotlin => project.config.codegen.kotlin.client_name.as_deref(),
+                _ => None,
+            };
+            if client_override.is_some() && queries.len() > 1 {
+                return Err(format!(
+                    "`codegen.{}.client_name` cannot be set when generating multiple `.rpcql` modules into one package",
+                    lang.as_str()
+                ));
             }
             let mut seen_classes = BTreeSet::new();
             for q in &queries {
                 validate_java_mod_stem(&q.stem, &q.path)?;
-                let class_name = java_client_class_name(
-                    &q.stem,
-                    project.config.codegen.java.client_name.as_deref(),
-                );
+                let class_name = java_client_class_name(&q.stem, client_override);
                 if !seen_classes.insert(class_name.clone()) {
                     return Err(format!(
-                        "query file `{}` collides with another module producing `{class_name}.java`",
+                        "query file `{}` collides with another module producing `{class_name}.{ext}`",
                         q.path.display()
                     ));
                 }
@@ -277,13 +279,14 @@ fn run_gen(
             let code_name = match lang {
                 Lang::Rust | Lang::Python => format!("{}.{ext}", q.stem),
                 Lang::Go => format!("{}/{}.{ext}", q.stem, q.stem),
-                Lang::Java => format!(
-                    "{}.{ext}",
-                    java_client_class_name(
-                        &q.stem,
-                        project.config.codegen.java.client_name.as_deref(),
-                    )
-                ),
+                Lang::Java | Lang::Kotlin => {
+                    let client_override = match lang {
+                        Lang::Java => project.config.codegen.java.client_name.as_deref(),
+                        Lang::Kotlin => project.config.codegen.kotlin.client_name.as_deref(),
+                        _ => None,
+                    };
+                    format!("{}.{ext}", java_client_class_name(&q.stem, client_override))
+                }
             };
             let staged_code_path = stage_code.join(&code_name);
 
@@ -301,13 +304,21 @@ fn run_gen(
                 .arg(&staged_code_path);
             if lang == Lang::Go {
                 cmd.arg("--package-name").arg(&q.stem);
-            } else if lang == Lang::Java {
-                let class_name = java_client_class_name(
-                    &q.stem,
-                    project.config.codegen.java.client_name.as_deref(),
-                );
+            } else if matches!(lang, Lang::Java | Lang::Kotlin) {
+                let (client_override, pkg_override) = match lang {
+                    Lang::Java => (
+                        project.config.codegen.java.client_name.as_deref(),
+                        project.config.codegen.java.package_name.as_deref(),
+                    ),
+                    Lang::Kotlin => (
+                        project.config.codegen.kotlin.client_name.as_deref(),
+                        project.config.codegen.kotlin.package_name.as_deref(),
+                    ),
+                    _ => (None, None),
+                };
+                let class_name = java_client_class_name(&q.stem, client_override);
                 cmd.arg("--client-name").arg(class_name);
-                if let Some(pkg) = &project.config.codegen.java.package_name {
+                if let Some(pkg) = pkg_override {
                     cmd.arg("--package-name").arg(pkg);
                 }
             }
