@@ -720,3 +720,144 @@ fn make_other(min_id: int) {
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn suite_contextual_keywords_are_highlighted_only_in_suite_positions() {
+    let proj = TempProject::new("suite_kw");
+    proj.write(
+        "rpcql.toml",
+        "dialect = \"sqlite\"\nschema = \"schema.sql\"\nentry = \"rpcql/queries.rpcql\"\n",
+    );
+    proj.write(
+        "schema.sql",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n",
+    );
+    proj.write(
+        "rpcql/queries.rpcql",
+        "query list_users() { schema::users.map(\\row -> { id: row.id, name: row.name }) }\n",
+    );
+
+    let src = "\
+fn regular_identifiers() {
+    let db = 1;
+    let test = 2;
+    let from = 3;
+    let using = 4;
+    let params = 5;
+    db + test + from + using + params
+}
+
+suite example_suite {
+    db seed {
+        users { { id: 1, name: \"ada\" } }
+    }
+
+    db from {
+        users { { id: 2, name: \"grace\" } }
+    }
+
+    db child from from {
+        users { { id: 3, name: \"lin\" } }
+    }
+
+    test check_case(using: int, expected: Maybe<{ id: int }>) using child {
+        let params = using;
+        seed users { { id: 4, name: \"extra\" } };
+        assert_eq(params, using);
+    } params {
+        \"one\": (1, unknown),
+    }
+
+    test second_case() {}
+}
+";
+    let file_path = proj.write("rpcql/example_test.rpcql", src);
+    let uri = path_to_uri(&file_path).unwrap();
+
+    let (server_conn, client_conn) = Connection::memory();
+    let handle = thread::spawn(move || rpcql_lsp::run_loop(&server_conn).unwrap());
+
+    client_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            DidOpenTextDocument::METHOD.to_string(),
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "rpcql".to_string(),
+                    version: 1,
+                    text: src.to_string(),
+                },
+            },
+        )))
+        .unwrap();
+    let _ = recv_diagnostics(&client_conn);
+
+    let sem: Option<SemanticTokensResult> = send_req::<SemanticTokensFullRequest>(
+        &client_conn,
+        1,
+        SemanticTokensParams {
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+        },
+    )
+    .unwrap();
+    let SemanticTokensResult::Tokens(tokens) = sem.unwrap() else {
+        panic!("expected full tokens");
+    };
+
+    let mut decoded: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut line = 0u32;
+    let mut start = 0u32;
+    for tok in &tokens.data {
+        line += tok.delta_line;
+        start = if tok.delta_line == 0 {
+            start + tok.delta_start
+        } else {
+            tok.delta_start
+        };
+        decoded.push((line, start, tok.length, tok.token_type));
+    }
+
+    let is_keyword_at = |needle: &str, offset: usize| -> bool {
+        let pos = pos_of(src, needle, offset);
+        decoded
+            .iter()
+            .any(|&(l, s, _, tt)| l == pos.line && s == pos.character && tt == 0)
+    };
+
+    // Suite contextual keywords are highlighted as KEYWORD (token type 0).
+    assert!(is_keyword_at("suite example_suite", 0));
+    assert!(is_keyword_at("db seed", 0));
+    assert!(is_keyword_at("db from", 0));
+    assert!(is_keyword_at("db child from from", 0));
+    assert!(is_keyword_at("db child from from", 9));
+    assert!(is_keyword_at("test check_case", 0));
+    assert!(is_keyword_at(") using child", 2));
+    assert!(is_keyword_at("seed users {", 0));
+    assert!(is_keyword_at("} params {", 2));
+    assert!(is_keyword_at("test second_case", 0));
+
+    // Identical names outside contextual keyword positions are not highlighted as KEYWORD.
+    assert!(!is_keyword_at("let db = 1", 4));
+    assert!(!is_keyword_at("let test = 2", 4));
+    assert!(!is_keyword_at("let from = 3", 4));
+    assert!(!is_keyword_at("let using = 4", 4));
+    assert!(!is_keyword_at("let params = 5", 4));
+    assert!(!is_keyword_at("db seed", 3));
+    assert!(!is_keyword_at("db from", 3));
+    assert!(!is_keyword_at("db child from from", 14));
+    assert!(!is_keyword_at("check_case(using: int", 11));
+    assert!(!is_keyword_at("let params = using", 4));
+
+    let _: () = send_req::<Shutdown>(&client_conn, 99, ()).unwrap();
+    client_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            Exit::METHOD.to_string(),
+            (),
+        )))
+        .unwrap();
+    handle.join().unwrap();
+}

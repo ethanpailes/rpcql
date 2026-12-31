@@ -17,7 +17,7 @@ use rpcql_compiler::ast::{
 };
 use rpcql_compiler::infer::InfType;
 use rpcql_compiler::semantics::{Symbol, SymbolKind};
-use rpcql_compiler::token::TokenKind;
+use rpcql_compiler::token::{Token, TokenKind};
 use rpcql_core::{LineIndex, Span, find_ddl_symbol_span};
 use std::collections::{BTreeSet, HashMap};
 
@@ -79,9 +79,12 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokensResult {
         .iter()
         .map(|(s, _)| (s.start, s.end))
         .collect();
+    let contextual_kw_spans = collect_suite_keyword_spans(&doc.analysis.tokens);
 
     for tok in &doc.analysis.tokens {
-        let Some((tt, mods)) = classify_token(doc, &tok.kind, tok.span, &def_spans) else {
+        let Some((tt, mods)) =
+            classify_token(doc, &tok.kind, tok.span, &def_spans, &contextual_kw_spans)
+        else {
             continue;
         };
         push_multiline_token(&doc.line_index, &doc.text, tok.span, tt, mods, &mut raw);
@@ -130,11 +133,240 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokensResult {
     })
 }
 
+fn collect_suite_keyword_spans(tokens: &[Token]) -> BTreeSet<(usize, usize)> {
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum State {
+        Outside,
+        SuiteHeader,
+        Body,
+        SkipSemi,
+        DbName,
+        DbAfterName,
+        DbParent,
+        TestName,
+        TestAfterName,
+        TestParams,
+        TestAfterParams,
+        TestUsingDb,
+        InsideBlock,
+        InsideTestBody,
+        AfterTestBody,
+        ParamsWaitBrace,
+    }
+
+    let toks: Vec<&Token> = tokens
+        .iter()
+        .filter(|tok| !matches!(tok.kind, TokenKind::DocComment(_)))
+        .collect();
+    let mut out = BTreeSet::new();
+    let mut state = State::Outside;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < toks.len() {
+        let tok = toks[i];
+        match state {
+            State::Outside => {
+                if matches!(tok.kind, TokenKind::Suite) {
+                    state = State::SuiteHeader;
+                }
+            }
+            State::SuiteHeader => match tok.kind {
+                TokenKind::LBrace => {
+                    brace_depth = 1;
+                    state = State::Body;
+                }
+                TokenKind::Semi => state = State::Outside,
+                _ => {}
+            },
+            State::Body => match &tok.kind {
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                TokenKind::Import => state = State::SkipSemi,
+                TokenKind::Ident(name) if name == "db" => {
+                    out.insert((tok.span.start, tok.span.end));
+                    state = State::DbName;
+                }
+                TokenKind::Ident(name) if name == "test" => {
+                    out.insert((tok.span.start, tok.span.end));
+                    state = State::TestName;
+                }
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    state = State::InsideBlock;
+                }
+                _ => {}
+            },
+            State::SkipSemi => match tok.kind {
+                TokenKind::Semi => state = State::Body,
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                _ => {}
+            },
+            State::DbName => match tok.kind {
+                TokenKind::Ident(_) => state = State::DbAfterName,
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    state = State::InsideBlock;
+                }
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                _ => {}
+            },
+            State::DbAfterName => match &tok.kind {
+                TokenKind::Ident(name) if name == "from" => {
+                    out.insert((tok.span.start, tok.span.end));
+                    state = State::DbParent;
+                }
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    state = State::InsideBlock;
+                }
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                _ => {}
+            },
+            State::DbParent | State::TestUsingDb | State::ParamsWaitBrace => match tok.kind {
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    state = if state == State::TestUsingDb {
+                        State::InsideTestBody
+                    } else {
+                        State::InsideBlock
+                    };
+                }
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                _ => {}
+            },
+            State::TestName => match tok.kind {
+                TokenKind::Ident(_) => state = State::TestAfterName,
+                TokenKind::LParen => {
+                    paren_depth = 1;
+                    state = State::TestParams;
+                }
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    state = State::InsideTestBody;
+                }
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                _ => {}
+            },
+            State::TestAfterName => match &tok.kind {
+                TokenKind::LParen => {
+                    paren_depth = 1;
+                    state = State::TestParams;
+                }
+                TokenKind::Ident(name) if name == "using" => {
+                    out.insert((tok.span.start, tok.span.end));
+                    state = State::TestUsingDb;
+                }
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    state = State::InsideTestBody;
+                }
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                _ => {}
+            },
+            State::TestParams => match tok.kind {
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        state = State::TestAfterParams;
+                    }
+                }
+                _ => {}
+            },
+            State::TestAfterParams => match &tok.kind {
+                TokenKind::Ident(name) if name == "using" => {
+                    out.insert((tok.span.start, tok.span.end));
+                    state = State::TestUsingDb;
+                }
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    state = State::InsideTestBody;
+                }
+                TokenKind::RBrace => {
+                    brace_depth = 0;
+                    state = State::Outside;
+                }
+                _ => {}
+            },
+            State::InsideBlock => match tok.kind {
+                TokenKind::LBrace => brace_depth += 1,
+                TokenKind::RBrace => {
+                    brace_depth -= 1;
+                    if brace_depth == 1 {
+                        state = State::Body;
+                    } else if brace_depth == 0 {
+                        state = State::Outside;
+                    }
+                }
+                _ => {}
+            },
+            State::InsideTestBody => match &tok.kind {
+                TokenKind::LBrace => brace_depth += 1,
+                TokenKind::RBrace => {
+                    brace_depth -= 1;
+                    if brace_depth == 1 {
+                        state = State::AfterTestBody;
+                    } else if brace_depth == 0 {
+                        state = State::Outside;
+                    }
+                }
+                TokenKind::Ident(name)
+                    if name == "seed"
+                        && matches!(toks.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(_)))
+                        && matches!(toks.get(i + 2).map(|t| &t.kind), Some(TokenKind::LBrace))
+                        && !matches!(
+                            i.checked_sub(1).and_then(|prev| toks.get(prev)).map(|t| &t.kind),
+                            Some(TokenKind::Dot | TokenKind::Colon | TokenKind::ColonColon)
+                        ) =>
+                {
+                    out.insert((tok.span.start, tok.span.end));
+                }
+                _ => {}
+            },
+            State::AfterTestBody => {
+                if matches!(&tok.kind, TokenKind::Ident(name) if name == "params") {
+                    out.insert((tok.span.start, tok.span.end));
+                    state = State::ParamsWaitBrace;
+                } else {
+                    state = State::Body;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
 fn classify_token(
     doc: &Document,
     kind: &TokenKind,
     span: Span,
     def_spans: &BTreeSet<(usize, usize)>,
+    contextual_kw_spans: &BTreeSet<(usize, usize)>,
 ) -> Option<(u32, u32)> {
     match kind {
         TokenKind::Eof => None,
@@ -188,6 +420,9 @@ fn classify_token(
         | TokenKind::FatArrow
         | TokenKind::Pipe => Some((TT_OPERATOR, 0)),
         TokenKind::Ident(name) => {
+            if contextual_kw_spans.contains(&(span.start, span.end)) {
+                return Some((TT_KEYWORD, 0));
+            }
             if name == "Maybe" || name == "List" {
                 return Some((TT_TYPE, 0));
             }
