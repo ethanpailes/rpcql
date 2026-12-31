@@ -264,6 +264,12 @@ pub enum InsertSourceIr {
     Values(QueryCallbackIr),
     /// `INSERT INTO table (...) SELECT ...` from an explicit `rel S` expression.
     Rel(Box<ExprIr>),
+    /// Multi-row `INSERT INTO table (...) VALUES (...), ...` from a script-phase `List<Struct>`.
+    List {
+        expr: Box<ExprIr>,
+        /// Struct field names (= target column names) and their expected target column types.
+        columns: Vec<(String, Type)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -543,6 +549,12 @@ pub enum ModPlanKind {
     InsertValues {
         columns: Vec<String>,
         values: Vec<ScalarIr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_conflict: Option<OnConflictClause>,
+    },
+    InsertMany {
+        columns: Vec<String>,
+        rows: Vec<Vec<ScalarIr>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_conflict: Option<OnConflictClause>,
     },

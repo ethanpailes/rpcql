@@ -157,6 +157,33 @@ pub fn lower_mod(
             let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
             format!("{kw} {table_sql} {body}{suffix}")
         }
+        ModPlanKind::InsertMany {
+            columns,
+            rows,
+            on_conflict,
+        } => {
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let empty_rows = HashMap::new();
+            let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+            let mut tuples_sql = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut vals_sql = Vec::with_capacity(row.len());
+                for val in row {
+                    vals_sql.push(emitter.emit_scalar(val, &empty_rows)?);
+                }
+                tuples_sql.push(format!("({})", vals_sql.join(", ")));
+            }
+            let (ignore, suffix) =
+                classify_on_conflict(on_conflict.as_ref(), &mut emitter, &plan.table)?;
+            let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
+            format!(
+                "{kw} {table_sql} ({}) VALUES {}{suffix}",
+                cols_sql.join(", "),
+                tuples_sql.join(", ")
+            )
+        }
         ModPlanKind::InsertRel {
             columns,
             source,

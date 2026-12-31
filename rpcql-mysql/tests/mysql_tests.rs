@@ -286,3 +286,45 @@ fn plans_delete_and_on_conflict_and_rejects_targeted_conflict() {
         .unwrap_err();
     assert!(err_ret.to_string().to_lowercase().contains("returning"), "{err_ret}");
 }
+
+#[test]
+fn plans_bulk_insert_and_empty_noop() {
+    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, sku VARCHAR(64) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL);";
+    let src = r#"
+        import schema::items;
+        struct NewItem { id: int, sku: text, name: text }
+        modify bulk(rows: List<NewItem>) {
+            items.insert(rows)
+        }
+        modify bulk_upsert(rows: List<NewItem>) {
+            items.insert(rows).on_conflict(\(e, x) -> e { name: x.name })
+        }
+    "#;
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let planner = MysqlPlanner::new();
+
+    assert!(
+        planner
+            .plan_mod_json(&compiled.module, "bulk", &json!([[]]))
+            .unwrap()
+            .is_none()
+    );
+
+    let plan = planner
+        .plan_mod_json(
+            &compiled.module,
+            "bulk_upsert",
+            &json!([[
+                { "id": 1, "sku": "A", "name": "One" },
+                { "id": 2, "sku": "B", "name": "Two" },
+            ]]),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        plan.sql,
+        "INSERT INTO `items` (`id`, `sku`, `name`) VALUES (?, ?, ?), (?, ?, ?) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)"
+    );
+    assert_eq!(plan.params.len(), 6);
+}

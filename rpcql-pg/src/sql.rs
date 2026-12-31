@@ -185,6 +185,35 @@ pub fn lower_mod_with_catalog(
             }
             s
         }
+        ModPlanKind::InsertMany {
+            columns,
+            rows,
+            on_conflict,
+        } => {
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let empty_rows = HashMap::new();
+            let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+            let mut tuples_sql = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut vals_sql = Vec::with_capacity(row.len());
+                for (col, val) in columns.iter().zip(row.iter()) {
+                    let v = emitter.emit_scalar(val, &empty_rows)?;
+                    vals_sql.push(wrap_assign(col, v));
+                }
+                tuples_sql.push(format!("({})", vals_sql.join(", ")));
+            }
+            let mut s = format!(
+                "INSERT INTO {table_sql} ({}) VALUES {}",
+                cols_sql.join(", "),
+                tuples_sql.join(", ")
+            );
+            if let Some(oc) = on_conflict {
+                s.push_str(&emit_on_conflict(oc, &mut emitter, &plan.table)?);
+            }
+            s
+        }
         ModPlanKind::InsertRel {
             columns,
             source,

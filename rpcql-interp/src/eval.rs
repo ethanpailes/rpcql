@@ -1328,6 +1328,52 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     on_conflict: None,
                 }
             }
+            InsertSourceIr::List { expr, columns } => {
+                let lv = self.eval_expr(expr)?;
+                let Value::List(items) = lv else {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(
+                        "bulk `insert` source was not a list".to_string(),
+                    )));
+                };
+                let col_names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
+                let mut rows = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Struct { mut fields, .. } = item else {
+                        return Err(Flow::Error(RuntimeError::InternalTypeError(
+                            "bulk `insert` list element was not a struct".to_string(),
+                        )));
+                    };
+                    let mut row_scalars = Vec::with_capacity(columns.len());
+                    for (col, ty) in columns {
+                        let val = fields.remove(col).ok_or_else(|| {
+                            Flow::Error(RuntimeError::InternalTypeError(format!(
+                                "bulk `insert` struct missing field `{col}`"
+                            )))
+                        })?;
+                        let pv = match val {
+                            Value::Scalar(s) => ParamValue::Scalar(s),
+                            Value::Unknown => ParamValue::Unknown,
+                            _ => {
+                                return Err(Flow::Error(RuntimeError::InternalTypeError(format!(
+                                    "bulk `insert` field `{col}` was not a scalar or unknown"
+                                ))));
+                            }
+                        };
+                        let idx = self.params.len();
+                        self.params.push(pv);
+                        row_scalars.push(ScalarIr {
+                            kind: ScalarIrKind::Param(idx),
+                            ty: ty.clone(),
+                        });
+                    }
+                    rows.push(row_scalars);
+                }
+                ModPlanKind::InsertMany {
+                    columns: col_names,
+                    rows,
+                    on_conflict: None,
+                }
+            }
         };
         Ok(Value::Mod(ModPlan {
             table,
@@ -1465,6 +1511,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         };
         match &mut plan.kind {
             ModPlanKind::InsertValues { on_conflict, .. }
+            | ModPlanKind::InsertMany { on_conflict, .. }
             | ModPlanKind::InsertRel { on_conflict, .. } => {
                 if on_conflict.is_some() {
                     return Err(Flow::Error(RuntimeError::InternalTypeError(

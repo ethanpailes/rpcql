@@ -557,13 +557,15 @@ A **modification expression** is an immutable script-phase value (with value sem
 ```text
 table.insert({ col1: expr1, col2: expr2, ... })
 table.insert(rel_expr)
+table.insert(list_expr)
 ```
 
 Let `table` be a **base table** imported via `import schema::...` with record type `R`. Calling `.insert(...)` on a derived relation (such as a filtered, mapped, or joined relation) is a compile-time error.
 
 - **Single-row form (`record_lit`)**: Each `expri` is checked as a `qexpr` with no row parameters in scope (only literals, operators, `is_unknown`, host scalar functions, captured script values/callbacks, and type ascriptions). Lowers to a parameterized `INSERT INTO table (col1, col2, ...) VALUES ($1, $2, ...)`. If `{}` is supplied (valid only when every column is optional), lowers to `INSERT INTO table DEFAULT VALUES`.
 - **Query-source form (`rel_expr`)**: `rel_expr` is a script expression of type `rel S` whose column shape is statically **explicit** (see §2.3). Inserts one row per row yielded by `rel_expr` (preserving multiplicity), lowering to `INSERT INTO table (col1, col2, ...) SELECT ...`. (In SQL, `rel_expr` evaluates against the pre-insert snapshot of `table` if `table` is also read by `rel_expr`.)
-- **Column validity rules** (both forms; violations are compile-time errors):
+- **Bulk-list form (`list_expr`)**: `list_expr` is a script expression of type `List<S>` where `S` is a script `struct` with at least one field (all fields must satisfy the column validity rules below). Each struct element is snapshotted during the script phase into bound parameters, lowering to `INSERT INTO table (col1, col2, ...) VALUES (...), (...), ...`. If `list_expr` is empty at runtime (`[]`), no SQL statement is executed and the modification evaluates to `0` (for `mod int`) or an empty relation (for `mod rel R`). Works with both `.on_conflict(...)` and `.returning(...)`.
+- **Column validity rules** (all three forms; violations are compile-time errors):
   1. Every supplied column name `col` must exist in `R`. (Duplicate column names in `record_lit` are a compile-time error per §3.6.)
   2. `col` must **not** be a generated (`GENERATED ALWAYS`) column.
   3. The supplied value's type must unify with `R[col]` (including implicit widening `T -> Maybe<T>`).
@@ -656,7 +658,7 @@ The following are intentionally out of scope for v1, and v1 is designed not to p
 - **Recursive queries** (`WITH RECURSIVE`).
 - **Nested record / tuple / relation fields** inside record types.
 - **First-class field accessors** (`Field<R, T>`).
-- **Additional data modification forms**: dynamic-length batch `VALUES` inserts and multi-statement transactional `modify` blocks.
+- **Additional data modification forms**: multi-statement transactional `modify` blocks.
 - **Explicit table aliases** in imports (e.g. `import schema::users as u;`) and multi-schema namespaces.
 
 ---

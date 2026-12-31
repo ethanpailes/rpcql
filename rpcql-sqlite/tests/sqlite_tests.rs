@@ -705,3 +705,118 @@ fn sqlite_delete_and_upsert_end_to_end() {
         .unwrap();
     assert_eq!(remaining, 2);
 }
+
+#[test]
+fn sqlite_bulk_insert_empty_on_conflict_and_returning() {
+    let ddl = r#"
+        CREATE TABLE items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sku TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            note TEXT
+        );
+    "#;
+    let src = r#"
+        import schema::items;
+
+        struct NewItem {
+            sku: text,
+            name: text,
+            note: Maybe<text>,
+        }
+
+        modify add_items(rows: List<NewItem>) {
+            items.insert(rows)
+        }
+
+        modify upsert_items(rows: List<NewItem>) {
+            items
+                .insert(rows)
+                .on_conflict(:sku, \(e, x) -> e { name: x.name, note: x.note })
+                .returning(\r -> { id: r.id, sku: r.sku, name: r.name, note: r.note })
+        }
+
+        modify add_script_list() {
+            let rows = [
+                NewItem { sku: "C", name: "Gamma", note: unknown },
+                NewItem { sku: "D", name: "Delta", note: "ok" },
+            ];
+            items.insert(rows).returning(\r -> { id: r.id, sku: r.sku, note: r.note })
+        }
+    "#;
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(ddl).unwrap();
+    let catalog = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = compile(src, &catalog, &SqliteDialect).unwrap();
+    let runner = SqliteRunner::new(&conn);
+    let sid = compiled.module.structs[0].id;
+
+    let mk = |sku: &str, name: &str, note: Option<&str>| Value::Struct {
+        struct_id: sid,
+        fields: BTreeMap::from([
+            ("sku".to_string(), Value::Scalar(SqliteScalar::Text(sku.into()))),
+            ("name".to_string(), Value::Scalar(SqliteScalar::Text(name.into()))),
+            (
+                "note".to_string(),
+                match note {
+                    Some(n) => Value::Scalar(SqliteScalar::Text(n.into())),
+                    None => Value::Unknown,
+                },
+            ),
+        ]),
+    };
+
+    // Empty list executes no SQL and returns 0 / empty vec.
+    let empty = runner
+        .execute_mod_with_sql(&compiled.module, "add_items", vec![Value::List(vec![])])
+        .unwrap();
+    assert_eq!(
+        empty,
+        rpcql_sqlite::ModExecution::Count {
+            sql: None,
+            affected: 0
+        }
+    );
+    let empty_rows = runner
+        .execute_mod_rows(&compiled.module, "upsert_items", vec![Value::List(vec![])])
+        .unwrap();
+    assert!(empty_rows.is_empty());
+
+    // Multi-row insert via `List<NewItem>`.
+    let count = runner
+        .execute_mod_count(
+            &compiled.module,
+            "add_items",
+            vec![Value::List(vec![
+                mk("A", "Alpha", Some("first")),
+                mk("B", "Beta", None),
+            ])],
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+
+    // Bulk upsert with `on_conflict` + `returning`.
+    let upserted = runner
+        .execute_mod_rows(
+            &compiled.module,
+            "upsert_items",
+            vec![Value::List(vec![
+                mk("A", "Alpha2", Some("updated")),
+                mk("E", "Epsilon", None),
+            ])],
+        )
+        .unwrap();
+    assert_eq!(upserted.len(), 2);
+    assert_eq!(upserted[0]["sku"], Value::Scalar(SqliteScalar::Text("A".into())));
+    assert_eq!(upserted[0]["name"], Value::Scalar(SqliteScalar::Text("Alpha2".into())));
+    assert_eq!(upserted[1]["sku"], Value::Scalar(SqliteScalar::Text("E".into())));
+    assert_eq!(upserted[1]["note"], Value::Unknown);
+
+    // Script-constructed list literal.
+    let lit_rows = runner
+        .execute_mod_rows(&compiled.module, "add_script_list", vec![])
+        .unwrap();
+    assert_eq!(lit_rows.len(), 2);
+    assert_eq!(lit_rows[0]["note"], Value::Unknown);
+    assert_eq!(lit_rows[1]["note"], Value::Scalar(SqliteScalar::Text("ok".into())));
+}

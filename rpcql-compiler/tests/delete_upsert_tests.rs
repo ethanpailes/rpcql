@@ -72,3 +72,31 @@ fn validates_delete_and_on_conflict_errors() {
         "generated column",
     );
 }
+
+#[test]
+fn validates_bulk_insert_errors() {
+    expect_err(
+        "import schema::users;\nstruct Empty {}\nmodify bad(rows: List<Empty>) { users.insert(rows) }\n",
+        "at least one field",
+    );
+    expect_err(
+        "import schema::users;\nmodify bad(rows: List<int>) { users.insert(rows) }\n",
+        "expects `List<Struct>`",
+    );
+    expect_err(
+        "import schema::users;\nmodify bad() { users.insert([]) }\n",
+        "cannot infer element struct type",
+    );
+    expect_err(
+        "import schema::users;\nstruct Bad { id: int, email: string, name: string, extra: int }\nmodify bad(rows: List<Bad>) { users.insert(rows) }\n",
+        "unknown column `extra`",
+    );
+    expect_err(
+        "import schema::users;\nstruct Missing { id: int }\nmodify bad(rows: List<Missing>) { users.insert(rows) }\n",
+        "missing required column",
+    );
+    expect_err(
+        "import schema::users;\nstruct WithGen { id: int, email: string, name: string, full: string }\nmodify bad(rows: List<WithGen>) { users.insert(rows) }\n",
+        "generated column",
+    );
+}

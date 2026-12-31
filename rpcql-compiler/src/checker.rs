@@ -794,6 +794,12 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 match source {
                     InsertSourceIr::Values(cb) => self.finalize_callback(cb, span),
                     InsertSourceIr::Rel(rel_expr) => self.finalize_expr(rel_expr, span),
+                    InsertSourceIr::List { expr, columns } => {
+                        self.finalize_expr(expr, span);
+                        for (_, ty) in columns {
+                            self.finalize_type(ty, span);
+                        }
+                    }
                 }
             }
             ExprIrKind::Update { base, updater } => {
@@ -4916,29 +4922,100 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     }
                     ast::InsertSource::Expr(rel_expr) => {
                         let (rir, rty) = self.check_expr(rel_expr, None);
-                        if let Some(src_fields) =
-                            self.expect_rel_record(&rty, rel_expr.span, "insert")
-                        {
-                            for (col, src_ty) in &src_fields {
-                                match row_fields.get(col) {
-                                    Some(dst_ty) => {
-                                        if let Err(msg) = self.tctx.coerce(src_ty, dst_ty) {
+                        let resolved_rty = self.tctx.deep_resolve(&rty);
+                        if let InfType::List(elem) = resolved_rty {
+                            let elem_r = self.tctx.deep_resolve(&elem);
+                            let mut columns = Vec::new();
+                            match elem_r {
+                                InfType::Struct { id, name, args } => {
+                                    if let Some(def) = self.structs.get(&id).cloned() {
+                                        if def.fields.is_empty() {
                                             self.error(
                                                 rel_expr.span,
-                                                format!("insert column `{col}`: {msg}"),
+                                                format!(
+                                                    "bulk `insert` requires a struct with at least one field (struct `{name}` is empty)"
+                                                ),
+                                            );
+                                        }
+                                        for f in &def.fields {
+                                            let src_ty = InfType::from_core(&f.ty)
+                                                .substitute_params(&args);
+                                            match row_fields.get(&f.name) {
+                                                Some(dst_ty) => {
+                                                    if let Err(msg) =
+                                                        self.tctx.coerce(&src_ty, dst_ty)
+                                                    {
+                                                        self.error(
+                                                            rel_expr.span,
+                                                            format!(
+                                                                "insert column `{}`: {msg}",
+                                                                f.name
+                                                            ),
+                                                        );
+                                                    }
+                                                    let enc =
+                                                        self.encode_type(dst_ty, rel_expr.span);
+                                                    columns.push((f.name.clone(), enc));
+                                                }
+                                                None => {
+                                                    self.error(
+                                                        rel_expr.span,
+                                                        format!(
+                                                            "unknown column `{}` in `insert`",
+                                                            f.name
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                InfType::Var(_) => {
+                                    self.error(
+                                        rel_expr.span,
+                                        "cannot infer element struct type for bulk `insert`; add a type annotation",
+                                    );
+                                }
+                                InfType::Error => {}
+                                other => {
+                                    self.error(
+                                        rel_expr.span,
+                                        format!(
+                                            "bulk `insert` expects `List<Struct>`, found `List<{}>`",
+                                            self.tctx.fmt(&other)
+                                        ),
+                                    );
+                                }
+                            }
+                            InsertSourceIr::List {
+                                expr: Box::new(rir),
+                                columns,
+                            }
+                        } else {
+                            if let Some(src_fields) =
+                                self.expect_rel_record(&rty, rel_expr.span, "insert")
+                            {
+                                for (col, src_ty) in &src_fields {
+                                    match row_fields.get(col) {
+                                        Some(dst_ty) => {
+                                            if let Err(msg) = self.tctx.coerce(src_ty, dst_ty) {
+                                                self.error(
+                                                    rel_expr.span,
+                                                    format!("insert column `{col}`: {msg}"),
+                                                );
+                                            }
+                                        }
+                                        None => {
+                                            self.error(
+                                                rel_expr.span,
+                                                format!("unknown column `{col}` in `insert`"),
                                             );
                                         }
                                     }
-                                    None => {
-                                        self.error(
-                                            rel_expr.span,
-                                            format!("unknown column `{col}` in `insert`"),
-                                        );
-                                    }
                                 }
                             }
+                            InsertSourceIr::Rel(Box::new(rir))
                         }
-                        InsertSourceIr::Rel(Box::new(rir))
                     }
                 };
                 self.make_expr(

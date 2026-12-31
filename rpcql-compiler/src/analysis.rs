@@ -723,6 +723,12 @@ impl<'a> Analyzer<'a> {
                             supplied.extend(rec.fields.keys().cloned());
                         }
                     }
+                    InsertSourceIr::List { expr, columns } => {
+                        let _ = self.eval_expr(expr, locals, escaped, return_val);
+                        for (col, _) in columns {
+                            supplied.insert(col.clone());
+                        }
+                    }
                 }
                 if let Some(ref tbl_name) = table {
                     self.mark_table(tbl_name);

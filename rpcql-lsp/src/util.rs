@@ -143,8 +143,8 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
     ("except", "except(rhs: rel R) -> rel R", "Set difference (`self` minus `rhs`)."),
     (
         "insert",
-        "insert(values: { ... } | source: rel R) -> mod int",
-        "Insert a row literal or relation into the target base table.",
+        "insert(values: { ... } | source: rel R | rows: List<Struct>) -> mod int",
+        "Insert a row literal, relation, or list of structs into the target base table.",
     ),
     (
         "update",

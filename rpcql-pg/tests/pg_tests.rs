@@ -644,3 +644,44 @@ fn lowers_delete_and_on_conflict_to_valid_postgres_sql() {
     .unwrap_err();
     assert!(err.0.contains("conflict target"), "{}", err.0);
 }
+
+#[test]
+fn lowers_bulk_insert_to_valid_postgres_sql() {
+    let ddl = "CREATE TABLE items (id INT PRIMARY KEY, sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL);";
+    let src = r#"
+        import schema::items;
+        struct NewItem { id: int, sku: text, name: text }
+        modify bulk(rows: List<NewItem>) {
+            items
+                .insert(rows)
+                .on_conflict(:sku, \(e, x) -> e { name: x.name })
+                .returning(\r -> { id: r.id, sku: r.sku })
+        }
+    "#;
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+    let m = &compiled.module.modifications[0];
+    let args = rpcql_pg::decode_mod_args_json(
+        &compiled.module,
+        m,
+        &json!([[
+            { "id": 1, "sku": "A", "name": "One" },
+            { "id": 2, "sku": "B", "name": "Two" },
+        ]]),
+    )
+    .unwrap();
+    let interp = Interpreter::new(&compiled.module, &PgRuntime);
+    let res = interp.eval_modify("bulk", args).unwrap();
+    let shapes = vec![ParamShape::Scalar; res.params.len()];
+    let lowered = rpcql_pg::sql::lower_mod(&res.plan, &shapes).unwrap().unwrap();
+    assert_eq!(res.params.len(), 6);
+    assert!(lowered.sql.contains("VALUES ($1, $2, $3), ($4, $5, $6)"), "{}", lowered.sql);
+    assert!(lowered.sql.contains("ON CONFLICT (\"sku\") DO UPDATE SET"), "{}", lowered.sql);
+    assert!(lowered.sql.contains("RETURNING"), "{}", lowered.sql);
+    assert_valid_pg_sql(&lowered.sql);
+
+    // Empty list lowers to None.
+    let empty_args = rpcql_pg::decode_mod_args_json(&compiled.module, m, &json!([[]])).unwrap();
+    let empty_res = interp.eval_modify("bulk", empty_args).unwrap();
+    assert!(rpcql_pg::sql::lower_mod(&empty_res.plan, &[]).unwrap().is_none());
+}
