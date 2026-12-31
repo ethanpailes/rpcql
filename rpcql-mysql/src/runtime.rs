@@ -361,6 +361,72 @@ impl HostRuntime for MysqlRuntime {
             _ => Err(format!("cannot compare {left:?} and {right:?}")),
         }
     }
+
+    fn eval_cast(
+        &self,
+        val: &Self::Scalar,
+        to: &rpcql_core::ScalarType,
+    ) -> Result<Self::Scalar, String> {
+        match (val, to.as_str()) {
+            (MysqlScalar::Bool(b), "bool") => Ok(MysqlScalar::Bool(*b)),
+            (MysqlScalar::Int(i), "int") => Ok(MysqlScalar::Int(*i)),
+            (MysqlScalar::Float8(f), "float8") => Ok(MysqlScalar::Float8(*f)),
+            (MysqlScalar::Numeric(s), "numeric") => Ok(MysqlScalar::Numeric(s.clone())),
+            (MysqlScalar::Text(s), "text") => Ok(MysqlScalar::Text(s.clone())),
+            (MysqlScalar::Blob(b), "blob") => Ok(MysqlScalar::Blob(b.clone())),
+            (MysqlScalar::Datetime(s), "datetime") => Ok(MysqlScalar::Datetime(s.clone())),
+            (MysqlScalar::Timestamp(s), "timestamp") => Ok(MysqlScalar::Timestamp(s.clone())),
+            (MysqlScalar::Date(s), "date") => Ok(MysqlScalar::Date(s.clone())),
+            (MysqlScalar::Time(s), "time") => Ok(MysqlScalar::Time(s.clone())),
+            (MysqlScalar::Json(s), "json") => Ok(MysqlScalar::Json(s.clone())),
+            (MysqlScalar::Text(s), "numeric") => Ok(MysqlScalar::Numeric(s.clone())),
+            (MysqlScalar::Text(s), "datetime") => Ok(MysqlScalar::Datetime(s.clone())),
+            (MysqlScalar::Text(s), "timestamp") => Ok(MysqlScalar::Timestamp(s.clone())),
+            (MysqlScalar::Text(s), "date") => Ok(MysqlScalar::Date(s.clone())),
+            (MysqlScalar::Text(s), "time") => Ok(MysqlScalar::Time(s.clone())),
+            (MysqlScalar::Text(s), "json") => Ok(MysqlScalar::Json(s.clone())),
+            (MysqlScalar::Int(i), "numeric") => Ok(MysqlScalar::Numeric(i.to_string())),
+            (MysqlScalar::Float8(f), "numeric") => Ok(MysqlScalar::Numeric(f.to_string())),
+            (MysqlScalar::Int(i), "float8") => Ok(MysqlScalar::Float8(*i as f64)),
+            (MysqlScalar::Numeric(s), "float8") | (MysqlScalar::Text(s), "float8") => s
+                .trim()
+                .parse::<f64>()
+                .map(MysqlScalar::Float8)
+                .map_err(|e| format!("cannot cast `{s}` to `float8`: {e}")),
+            (MysqlScalar::Bool(b), "int") => Ok(MysqlScalar::Int(i64::from(*b))),
+            (MysqlScalar::Float8(f), "int") => Ok(MysqlScalar::Int(*f as i64)),
+            (MysqlScalar::Numeric(s), "int") | (MysqlScalar::Text(s), "int") => s
+                .trim()
+                .parse::<i64>()
+                .map(MysqlScalar::Int)
+                .map_err(|e| format!("cannot cast `{s}` to `int`: {e}")),
+            (MysqlScalar::Int(i), "bool") => Ok(MysqlScalar::Bool(*i != 0)),
+            (MysqlScalar::Text(s), "bool") => match s.trim() {
+                "true" | "1" => Ok(MysqlScalar::Bool(true)),
+                "false" | "0" => Ok(MysqlScalar::Bool(false)),
+                _ => Err(format!("cannot cast `{s}` to `bool`")),
+            },
+            (MysqlScalar::Text(s), "blob") => Ok(MysqlScalar::Blob(s.as_bytes().to_vec())),
+            (MysqlScalar::Bool(b), "text") => {
+                Ok(MysqlScalar::Text(if *b { "1" } else { "0" }.to_string()))
+            }
+            (MysqlScalar::Int(i), "text") => Ok(MysqlScalar::Text(i.to_string())),
+            (MysqlScalar::Float8(f), "text") => Ok(MysqlScalar::Text(f.to_string())),
+            (
+                MysqlScalar::Numeric(s)
+                | MysqlScalar::Datetime(s)
+                | MysqlScalar::Timestamp(s)
+                | MysqlScalar::Date(s)
+                | MysqlScalar::Time(s)
+                | MysqlScalar::Json(s),
+                "text",
+            ) => Ok(MysqlScalar::Text(s.clone())),
+            (MysqlScalar::Blob(b), "text") => String::from_utf8(b.clone())
+                .map(MysqlScalar::Text)
+                .map_err(|e| format!("cannot cast blob to `text`: {e}")),
+            _ => Err(format!("cannot cast {val:?} to `{to}`")),
+        }
+    }
 }
 
 /// Pure, connection-free planner that executes the script phase of a compiled MySQL `rpcql`

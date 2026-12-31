@@ -868,6 +868,19 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 }
             }
             ExprIrKind::Binary { op, left, right } => self.eval_binop(*op, left, right),
+            ExprIrKind::Cast { expr, target } => match self.eval_expr(expr)? {
+                Value::Unknown => Ok(Value::Unknown),
+                Value::Scalar(s) => {
+                    let cast_val = self
+                        .rt
+                        .eval_cast(&s, target)
+                        .map_err(RuntimeError::HostError)?;
+                    Ok(Value::Scalar(cast_val))
+                }
+                _ => Err(Flow::Error(RuntimeError::InternalTypeError(
+                    "cast on non-scalar".to_string(),
+                ))),
+            },
             ExprIrKind::Call { callee, arg } => {
                 let c = self.eval_expr(callee)?;
                 let a = self.eval_expr(arg)?;
@@ -2182,6 +2195,10 @@ fn materialize_scalar(
         ScalarIrKind::IsUnknown(expr) => {
             ScalarIrKind::IsUnknown(Box::new(materialize_scalar(expr, caps, row_map, budget)?))
         }
+        ScalarIrKind::Cast { expr, target } => ScalarIrKind::Cast {
+            expr: Box::new(materialize_scalar(expr, caps, row_map, budget)?),
+            target: target.clone(),
+        },
         ScalarIrKind::If {
             cond,
             then_expr,

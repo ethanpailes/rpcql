@@ -77,6 +77,7 @@ fn assert_scalar_pure(s: &ScalarIr) {
         }
         ScalarIrKind::Unary { expr, .. }
         | ScalarIrKind::IsUnknown(expr)
+        | ScalarIrKind::Cast { expr, .. }
         | ScalarIrKind::InParam { expr, .. } => assert_scalar_pure(expr),
         ScalarIrKind::Binary { left, right, .. } => {
             assert_scalar_pure(left);

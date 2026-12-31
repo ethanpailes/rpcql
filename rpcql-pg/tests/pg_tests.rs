@@ -750,3 +750,19 @@ query q() {
     assert!(lowered.sql.contains("RANGE BETWEEN 7 PRECEDING AND CURRENT ROW"), "{}", lowered.sql);
     assert!(lowered.sql.contains("OVER ()"), "{}", lowered.sql);
 }
+
+#[test]
+fn cast_builtin_handles_pg_uuid_and_lowers_to_sql_cast() {
+    let ddl = "CREATE TABLE items (id UUID PRIMARY KEY, price BIGINT NOT NULL);";
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+query find_item() {
+    let target = cast("00000000-0000-4000-8000-000000000101", uuid);
+    schema::items
+        .filter(\row -> row.id == target)
+        .map(\row -> { id: row.id, price_num: cast(row.price, numeric) })
+}
+"#;
+    let lowered = lower_query(&cat, src, "find_item", vec![]);
+    assert!(lowered.sql.contains("CAST(") && lowered.sql.contains("AS NUMERIC)"), "{}", lowered.sql);
+}

@@ -1181,3 +1181,45 @@ suite app_tests {
     assert_eq!(fail.full_name, "app_tests::failing_case");
     assert!(fail.error.as_deref().unwrap().contains("wrong count"));
 }
+
+#[test]
+fn cast_builtin_works_in_script_and_query_phases_and_propagates_unknown() {
+    let ddl = "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, raw_num TEXT NOT NULL);";
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(ddl).unwrap();
+    conn.execute_batch("INSERT INTO items VALUES (7, NULL, '42');").unwrap();
+
+    let src = r#"
+query demo(id_str: text, opt: Maybe<text>) {
+    let id = cast(id_str, int);
+    let _opt_id = cast(opt, int);
+    schema::items
+        .filter(\row -> row.id == id)
+        .map(\row -> {
+            id_text: cast(row.id, text),
+            parsed: cast(row.raw_num, int),
+            missing_int: cast(row.label, int),
+            opt_out: _opt_id,
+        })
+        .one()
+}
+"#;
+    let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let compiled = rpcql_compiler::compile(src, &cat, &SqliteDialect).unwrap();
+    let runner = SqliteRunner::new(&conn);
+    let val = runner
+        .execute_value(
+            &compiled.module,
+            "demo",
+            vec![Value::Scalar(SqliteScalar::Text("7".to_string())), Value::Unknown],
+        )
+        .unwrap();
+    assert_eq!(val["id_text"], serde_json::json!("7"));
+    assert_eq!(val["parsed"], serde_json::json!(42));
+    assert_eq!(val["missing_int"], serde_json::Value::Null);
+    assert_eq!(val["opt_out"], serde_json::Value::Null);
+
+    let bad = "query bad() { schema::items.map(\\r -> { x: cast(r.id, uuid) }) }\n";
+    let errs = rpcql_compiler::compile(bad, &cat, &SqliteDialect).unwrap_err();
+    assert!(errs.iter().any(|d| d.message.contains("not a scalar type")), "{errs:?}");
+}

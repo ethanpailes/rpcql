@@ -28,6 +28,7 @@ impl AstBudget {
             | ScalarIrKind::Param(_) => Ok(()),
             ScalarIrKind::Unary { expr, .. }
             | ScalarIrKind::IsUnknown(expr)
+            | ScalarIrKind::Cast { expr, .. }
             | ScalarIrKind::InCapture { expr, .. }
             | ScalarIrKind::InParam { expr, .. } => self.count_scalar(expr),
             ScalarIrKind::Binary { left, right, .. } => {
@@ -161,6 +162,10 @@ pub fn subst_scalar(
         ScalarIrKind::IsUnknown(expr) => {
             ScalarIrKind::IsUnknown(Box::new(subst_scalar(expr, subst, budget)?))
         }
+        ScalarIrKind::Cast { expr, target } => ScalarIrKind::Cast {
+            expr: Box::new(subst_scalar(expr, subst, budget)?),
+            target: target.clone(),
+        },
         ScalarIrKind::If {
             cond,
             then_expr,

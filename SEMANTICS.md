@@ -365,6 +365,7 @@ Because scripts do not have method syntax, core operations are provided as free 
 
 | Signature | Phases | Behavior |
 | --- | --- | --- |
+| `cast(x: S, T) -> T` | script, query | Explicitly converts a scalar `S` (or `Maybe<S>` → `Maybe<T>`) to a dialect scalar type `T` (evaluated by `HostRuntime::eval_cast` in script phase; lowers to SQL `CAST(... AS ...)` in queries) |
 | `is_unknown<T>(x: Maybe<T>) -> bool` | script, query | `true` iff `x` is `unknown` (lowers to SQL `IS NULL` in queries) |
 | `len<T>(xs: List<T>) -> int` | script | Number of elements in `xs` |
 | `is_empty<T>(xs: List<T>) -> bool` | script | `true` iff `len(xs) == 0` |

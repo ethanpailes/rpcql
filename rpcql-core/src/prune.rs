@@ -236,6 +236,7 @@ fn collect_scalar_cols(s: &ScalarIr, target_row: RowId, out: &mut BTreeSet<Strin
         }
         ScalarIrKind::Unary { expr, .. }
         | ScalarIrKind::IsUnknown(expr)
+        | ScalarIrKind::Cast { expr, .. }
         | ScalarIrKind::InCapture { expr, .. }
         | ScalarIrKind::InParam { expr, .. } => collect_scalar_cols(expr, target_row, out),
         ScalarIrKind::Binary { left, right, .. } => {

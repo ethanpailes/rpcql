@@ -583,7 +583,8 @@ impl<'a> Analyzer<'a> {
                     AbsVal::Other
                 }
             }
-            ExprIrKind::Unary { expr: inner, .. } => {
+            ExprIrKind::Unary { expr: inner, .. }
+            | ExprIrKind::Cast { expr: inner, .. } => {
                 let _ = self.eval_expr(inner, locals, escaped, return_val);
                 AbsVal::Other
             }
@@ -1406,7 +1407,9 @@ impl<'a> Analyzer<'a> {
                 }
             }
             ScalarIrKind::Literal(_) | ScalarIrKind::Capture(_) | ScalarIrKind::Param(_) => {}
-            ScalarIrKind::Unary { expr, .. } | ScalarIrKind::IsUnknown(expr) => {
+            ScalarIrKind::Unary { expr, .. }
+            | ScalarIrKind::IsUnknown(expr)
+            | ScalarIrKind::Cast { expr, .. } => {
                 self.mark_scalar(expr, cb, rows, locals);
             }
             ScalarIrKind::Binary { left, right, .. } => {
@@ -1683,6 +1686,7 @@ fn collect_cb_fields<'a>(
         }
         ScalarIrKind::Unary { expr, .. }
         | ScalarIrKind::IsUnknown(expr)
+        | ScalarIrKind::Cast { expr, .. }
         | ScalarIrKind::InCapture { expr, .. }
         | ScalarIrKind::InParam { expr, .. } => collect_cb_fields(expr, cb, locals, out),
         ScalarIrKind::Binary { left, right, .. } => {

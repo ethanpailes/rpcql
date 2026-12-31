@@ -845,6 +845,26 @@ impl<'a> Emitter<'a> {
                 let e = self.emit_scalar(expr, rows)?;
                 Ok(format!("(({e}) IS NULL)"))
             }
+            ScalarIrKind::Cast { expr, target } => {
+                let e = self.emit_scalar(expr, rows)?;
+                let sql_ty = match target.as_str() {
+                    "bool" | "int" => "SIGNED",
+                    "float8" => "DOUBLE",
+                    "numeric" => "DECIMAL(38, 10)",
+                    "text" => "CHAR",
+                    "blob" => "BINARY",
+                    "datetime" | "timestamp" => "DATETIME",
+                    "date" => "DATE",
+                    "time" => "TIME",
+                    "json" => "JSON",
+                    other => {
+                        return Err(DialectError(format!(
+                            "cannot lower MySQL CAST to `{other}`"
+                        )));
+                    }
+                };
+                Ok(format!("CAST(({e}) AS {sql_ty})"))
+            }
             ScalarIrKind::If {
                 cond,
                 then_expr,

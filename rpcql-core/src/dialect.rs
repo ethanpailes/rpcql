@@ -114,6 +114,11 @@ pub trait Dialect {
         ScalarType::new("string")
     }
 
+    /// Returns true if `from` may be explicitly cast to `to` via `cast(expr, to)`.
+    fn can_cast(&self, from: &ScalarType, to: &ScalarType) -> bool {
+        from == to || (self.is_scalar(from.as_str()) && self.is_scalar(to.as_str()))
+    }
+
     /// Return type of `avg(e)` when `e` has numeric scalar type `ty` (before `Maybe` wrapping).
     fn avg_return_type(&self, ty: &ScalarType) -> Option<ScalarType>;
 
@@ -194,6 +199,11 @@ pub trait HostRuntime {
         right: &Self::Scalar,
     ) -> Result<Self::Scalar, String>;
     fn cmp_scalar(&self, left: &Self::Scalar, right: &Self::Scalar) -> Result<Ordering, String>;
+
+    /// Evaluates an explicit script-phase `cast(val, to)` between dialect scalar types.
+    fn eval_cast(&self, _val: &Self::Scalar, to: &ScalarType) -> Result<Self::Scalar, String> {
+        Err(format!("runtime does not support casting to `{to}`"))
+    }
 }
 
 /// Minimal in-memory dialect used for compiler unit tests and examples.

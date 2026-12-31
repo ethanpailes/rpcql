@@ -118,8 +118,8 @@ pub(crate) fn bind_pg_params(
             ParamBinding::Whole(idx) => match &eval_params[*idx] {
                 ParamValue::Scalar(s) => out.push(PgParam::from_scalar(s)),
                 ParamValue::Unknown => out.push(PgParam::Null(PgAnyNull)),
-                ParamValue::List(_) => {
-                    return Err("unexpected whole list param in PostgreSQL test runner".to_string());
+                ParamValue::List(items) => {
+                    out.push(PgParam::Text(PgTextParam(format_pg_array(items))));
                 }
             },
             ParamBinding::ListElem { param, index } => match &eval_params[*param] {
@@ -132,6 +132,54 @@ pub(crate) fn bind_pg_params(
         }
     }
     Ok(out)
+}
+
+fn format_pg_array(items: &[Option<PgScalar>]) -> String {
+    let mut out = String::from("{");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match item {
+            None => out.push_str("NULL"),
+            Some(PgScalar::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+            Some(PgScalar::Int(n)) => out.push_str(&n.to_string()),
+            Some(PgScalar::Float8(f)) => out.push_str(&f.to_string()),
+            Some(PgScalar::Bytea(bytes)) => {
+                out.push_str("\"\\\\x");
+                for byte in bytes {
+                    use std::fmt::Write;
+                    let _ = write!(out, "{byte:02x}");
+                }
+                out.push('"');
+            }
+            Some(
+                PgScalar::Numeric(t)
+                | PgScalar::Text(t)
+                | PgScalar::Uuid(t)
+                | PgScalar::Timestamp(t)
+                | PgScalar::Timestamptz(t)
+                | PgScalar::Date(t)
+                | PgScalar::Time(t)
+                | PgScalar::Interval(t)
+                | PgScalar::Json(t)
+                | PgScalar::Jsonb(t)
+                | PgScalar::Inet(t)
+                | PgScalar::Opaque { value: t, .. },
+            ) => {
+                out.push('"');
+                for ch in t.chars() {
+                    if ch == '\\' || ch == '"' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            }
+        }
+    }
+    out.push('}');
+    out
 }
 
 fn quote_pg_ident(name: &str) -> String {
@@ -246,7 +294,11 @@ fn seed_pg_rows(
                 .columns
                 .get(col)
                 .ok_or_else(|| format!("unknown column `{col}` on table `{table}`"))?;
-            let sql_ty = pg_sql_type(col_ty);
+            let sql_ty = ts
+                .custom_types
+                .get(col)
+                .map(|ct| quote_pg_ident(ct))
+                .unwrap_or_else(|| pg_sql_type(col_ty));
             placeholders.push(format!("${}::{sql_ty}", i + 1));
             let p = match val {
                 Value::Scalar(s) => PgParam::from_scalar(s),

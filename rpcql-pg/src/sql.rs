@@ -813,6 +813,11 @@ impl<'a> Emitter<'a> {
                 let e = self.emit_scalar(expr, rows)?;
                 Ok(format!("(({e}) IS NULL)"))
             }
+            ScalarIrKind::Cast { expr, target } => {
+                let e = self.emit_scalar(expr, rows)?;
+                let sql_ty = crate::codegen::pg_sql_type(&rpcql_core::Type::Scalar(target.clone()));
+                Ok(format!("CAST(({e}) AS {sql_ty})"))
+            }
             ScalarIrKind::If {
                 cond,
                 then_expr,

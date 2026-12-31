@@ -141,6 +141,90 @@ impl HostRuntime for PgRuntime {
             _ => Err(format!("cannot compare {left:?} and {right:?}")),
         }
     }
+
+    fn eval_cast(
+        &self,
+        val: &Self::Scalar,
+        to: &rpcql_core::ScalarType,
+    ) -> Result<Self::Scalar, String> {
+        match (val, to.as_str()) {
+            (PgScalar::Bool(b), "bool") => Ok(PgScalar::Bool(*b)),
+            (PgScalar::Int(i), "int") => Ok(PgScalar::Int(*i)),
+            (PgScalar::Float8(f), "float8") => Ok(PgScalar::Float8(*f)),
+            (PgScalar::Numeric(s), "numeric") => Ok(PgScalar::Numeric(s.clone())),
+            (PgScalar::Text(s), "text") => Ok(PgScalar::Text(s.clone())),
+            (PgScalar::Bytea(b), "bytea") => Ok(PgScalar::Bytea(b.clone())),
+            (PgScalar::Uuid(s), "uuid") => Ok(PgScalar::Uuid(s.clone())),
+            (PgScalar::Timestamp(s), "timestamp") => Ok(PgScalar::Timestamp(s.clone())),
+            (PgScalar::Timestamptz(s), "timestamptz") => Ok(PgScalar::Timestamptz(s.clone())),
+            (PgScalar::Date(s), "date") => Ok(PgScalar::Date(s.clone())),
+            (PgScalar::Time(s), "time") => Ok(PgScalar::Time(s.clone())),
+            (PgScalar::Interval(s), "interval") => Ok(PgScalar::Interval(s.clone())),
+            (PgScalar::Json(s), "json") => Ok(PgScalar::Json(s.clone())),
+            (PgScalar::Jsonb(s), "jsonb") => Ok(PgScalar::Jsonb(s.clone())),
+            (PgScalar::Inet(s), "inet") => Ok(PgScalar::Inet(s.clone())),
+            (PgScalar::Opaque { ty, value }, other) if ty == other => Ok(PgScalar::Opaque {
+                ty: ty.clone(),
+                value: value.clone(),
+            }),
+            // Widening / text parsing into dialect-specific PostgreSQL scalar representations.
+            (PgScalar::Text(s), "uuid") => Ok(PgScalar::Uuid(s.clone())),
+            (PgScalar::Text(s), "numeric") => Ok(PgScalar::Numeric(s.clone())),
+            (PgScalar::Text(s), "timestamp") => Ok(PgScalar::Timestamp(s.clone())),
+            (PgScalar::Text(s), "timestamptz") => Ok(PgScalar::Timestamptz(s.clone())),
+            (PgScalar::Text(s), "date") => Ok(PgScalar::Date(s.clone())),
+            (PgScalar::Text(s), "time") => Ok(PgScalar::Time(s.clone())),
+            (PgScalar::Text(s), "interval") => Ok(PgScalar::Interval(s.clone())),
+            (PgScalar::Text(s), "json") => Ok(PgScalar::Json(s.clone())),
+            (PgScalar::Text(s), "jsonb") => Ok(PgScalar::Jsonb(s.clone())),
+            (PgScalar::Text(s), "inet") => Ok(PgScalar::Inet(s.clone())),
+            (PgScalar::Json(s), "jsonb") => Ok(PgScalar::Jsonb(s.clone())),
+            (PgScalar::Jsonb(s), "json") => Ok(PgScalar::Json(s.clone())),
+            (PgScalar::Int(i), "numeric") => Ok(PgScalar::Numeric(i.to_string())),
+            (PgScalar::Float8(f), "numeric") => Ok(PgScalar::Numeric(f.to_string())),
+            (PgScalar::Int(i), "float8") => Ok(PgScalar::Float8(*i as f64)),
+            (PgScalar::Numeric(s), "float8") | (PgScalar::Text(s), "float8") => s
+                .trim()
+                .parse::<f64>()
+                .map(PgScalar::Float8)
+                .map_err(|e| format!("cannot cast `{s}` to `float8`: {e}")),
+            (PgScalar::Bool(b), "int") => Ok(PgScalar::Int(i64::from(*b))),
+            (PgScalar::Float8(f), "int") => Ok(PgScalar::Int(*f as i64)),
+            (PgScalar::Numeric(s), "int") | (PgScalar::Text(s), "int") => s
+                .trim()
+                .parse::<i64>()
+                .map(PgScalar::Int)
+                .map_err(|e| format!("cannot cast `{s}` to `int`: {e}")),
+            (PgScalar::Int(i), "bool") => Ok(PgScalar::Bool(*i != 0)),
+            (PgScalar::Text(s), "bool") => match s.trim() {
+                "true" | "t" | "1" => Ok(PgScalar::Bool(true)),
+                "false" | "f" | "0" => Ok(PgScalar::Bool(false)),
+                _ => Err(format!("cannot cast `{s}` to `bool`")),
+            },
+            (PgScalar::Text(s), "bytea") => Ok(PgScalar::Bytea(s.as_bytes().to_vec())),
+            (PgScalar::Bool(b), "text") => Ok(PgScalar::Text(b.to_string())),
+            (PgScalar::Int(i), "text") => Ok(PgScalar::Text(i.to_string())),
+            (PgScalar::Float8(f), "text") => Ok(PgScalar::Text(f.to_string())),
+            (
+                PgScalar::Numeric(s)
+                | PgScalar::Uuid(s)
+                | PgScalar::Timestamp(s)
+                | PgScalar::Timestamptz(s)
+                | PgScalar::Date(s)
+                | PgScalar::Time(s)
+                | PgScalar::Interval(s)
+                | PgScalar::Json(s)
+                | PgScalar::Jsonb(s)
+                | PgScalar::Inet(s)
+                | PgScalar::Opaque { value: s, .. },
+                "text",
+            ) => Ok(PgScalar::Text(s.clone())),
+            (PgScalar::Bytea(b), "text") => String::from_utf8(b.clone())
+                .map(PgScalar::Text)
+                .map_err(|e| format!("cannot cast bytea to `text`: {e}")),
+            _ => Err(format!("cannot cast {val:?} to `{to}`")),
+        }
+    }
 }
 
 /// Decodes positional JSON array arguments (from generated SQL wrapper `jsonb_build_array(...)`)

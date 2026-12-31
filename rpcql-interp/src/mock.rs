@@ -1,4 +1,4 @@
-use rpcql_core::{BinOp, HostRuntime, Literal, UnOp};
+use rpcql_core::{BinOp, HostRuntime, Literal, ScalarType, UnOp};
 use std::cmp::Ordering;
 
 /// Minimal scalar value type pairing with `rpcql_core::MockDialect`.
@@ -110,6 +110,45 @@ impl HostRuntime for MockRuntime {
                 .partial_cmp(b)
                 .ok_or_else(|| "cannot compare NaN".to_string()),
             _ => Err(format!("cannot compare {left:?} and {right:?}")),
+        }
+    }
+
+    fn eval_cast(&self, val: &Self::Scalar, to: &ScalarType) -> Result<Self::Scalar, String> {
+        match (val, to.as_str()) {
+            (MockScalar::Bool(b), "bool") => Ok(MockScalar::Bool(*b)),
+            (MockScalar::Int(i), "int" | "int64") => Ok(MockScalar::Int(*i)),
+            (MockScalar::Float(f), "float64") => Ok(MockScalar::Float(*f)),
+            (MockScalar::Str(s), "string") => Ok(MockScalar::Str(s.clone())),
+            (MockScalar::Int(i), "float64") => Ok(MockScalar::Float(*i as f64)),
+            (MockScalar::Float(f), "int" | "int64") => Ok(MockScalar::Int(*f as i64)),
+            (MockScalar::Bool(b), "string") => Ok(MockScalar::Str(b.to_string())),
+            (MockScalar::Int(i), "string") => Ok(MockScalar::Str(i.to_string())),
+            (MockScalar::Float(f), "string") => Ok(MockScalar::Str(f.to_string())),
+            (MockScalar::Str(s), "int" | "int64") => s
+                .trim()
+                .parse::<i64>()
+                .map(MockScalar::Int)
+                .map_err(|e| format!("cannot cast `{s}` to `{to}`: {e}")),
+            (MockScalar::Str(s), "float64") => s
+                .trim()
+                .parse::<f64>()
+                .map(MockScalar::Float)
+                .map_err(|e| format!("cannot cast `{s}` to `{to}`: {e}")),
+            (MockScalar::Str(s), "bool") => match s.trim() {
+                "true" | "1" => Ok(MockScalar::Bool(true)),
+                "false" | "0" => Ok(MockScalar::Bool(false)),
+                _ => Err(format!("cannot cast `{s}` to `bool`")),
+            },
+            (MockScalar::Str(s), other) => Ok(MockScalar::Opaque {
+                ty: other.to_string(),
+                value: s.clone(),
+            }),
+            (MockScalar::Opaque { value, .. }, "string") => Ok(MockScalar::Str(value.clone())),
+            (MockScalar::Opaque { ty, value }, other) if ty == other => Ok(MockScalar::Opaque {
+                ty: ty.clone(),
+                value: value.clone(),
+            }),
+            _ => Err(format!("cannot cast {val:?} to `{to}`")),
         }
     }
 }

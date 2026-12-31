@@ -1,3 +1,4 @@
+use crate::ScalarType;
 use crate::catalog::Catalog;
 use crate::ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
 use crate::types::{
@@ -184,6 +185,10 @@ pub enum ExprIrKind {
     Unary {
         op: UnOp,
         expr: Box<ExprIr>,
+    },
+    Cast {
+        expr: Box<ExprIr>,
+        target: ScalarType,
     },
     /// `&place` referencing an existing `var` arena cell (or dereferenced pointer place).
     AddrOfPlace(LValueIr),
@@ -562,6 +567,10 @@ pub enum ScalarIrKind {
         param: usize,
     },
     IsUnknown(Box<ScalarIr>),
+    Cast {
+        expr: Box<ScalarIr>,
+        target: ScalarType,
+    },
     If {
         cond: Box<ScalarIr>,
         then_expr: Box<ScalarIr>,

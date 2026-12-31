@@ -778,6 +778,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             ExprIrKind::FieldAccess { base, .. }
             | ExprIrKind::TupleAccess { base, .. }
             | ExprIrKind::Unary { expr: base, .. }
+            | ExprIrKind::Cast { expr: base, .. }
             | ExprIrKind::AddrOfValue(base)
             | ExprIrKind::Deref(base) => self.finalize_expr(base, span),
             ExprIrKind::Binary { left, right, .. } => {
@@ -947,6 +948,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             | ScalarIrKind::Param(_) => {}
             ScalarIrKind::Unary { expr, .. }
             | ScalarIrKind::IsUnknown(expr)
+            | ScalarIrKind::Cast { expr, .. }
             | ScalarIrKind::InCapture { expr, .. }
             | ScalarIrKind::InParam { expr, .. } => self.finalize_scalar(expr, span),
             ScalarIrKind::Binary { left, right, .. } => {
@@ -4336,6 +4338,12 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 )
             }
             ast::ExprKind::Call { callee, args } => {
+                if let ast::ExprKind::Path(path) = &callee.kind
+                    && path.is_single()
+                    && path.first().node == "cast"
+                {
+                    return self.check_cast_expr(&path.first(), args, span);
+                }
                 if self.in_test
                     && let ast::ExprKind::Path(path) = &callee.kind
                     && let Some(res) = self.try_check_test_call(path, args, span)
@@ -4775,6 +4783,164 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 self.make_expr(ExprIrKind::TupleLit(irs), InfType::Tuple(tys), span)
             }
         }
+    }
+
+    fn resolve_cast_target(&mut self, ident: &Ident) -> Option<ScalarType> {
+        let name = ident.node.as_str();
+        if self.dialect.is_scalar(name) {
+            if let Some(sem) = &mut self.semantics {
+                sem.record_resolution(
+                    ident.span,
+                    Symbol {
+                        name: ident.node.clone(),
+                        kind: SymbolKind::ScalarType,
+                        def_span: None,
+                        owner: None,
+                        doc: None,
+                        module: None,
+                    },
+                );
+            }
+            return Some(ScalarType::new(name));
+        }
+        self.error(
+            ident.span,
+            format!(
+                "`cast` target `{name}` is not a scalar type in dialect `{}`",
+                self.dialect.name()
+            ),
+        );
+        None
+    }
+
+    fn finish_cast_type(
+        &mut self,
+        src_ty: &InfType,
+        target: &ScalarType,
+        span: Span,
+    ) -> InfType {
+        let (is_maybe, inner) = unwrap_inf_maybe(&mut self.tctx, src_ty);
+        let resolved = self.tctx.resolve(&inner);
+        match resolved {
+            InfType::Scalar(from) => {
+                if !self.dialect.can_cast(&from, target) {
+                    self.error(
+                        span,
+                        format!(
+                            "cannot cast `{from}` to `{target}` in dialect `{}`",
+                            self.dialect.name()
+                        ),
+                    );
+                }
+            }
+            InfType::Error | InfType::Var(_) => {}
+            other => {
+                self.error(
+                    span,
+                    format!("`cast` expects a scalar value, found `{}`", self.tctx.fmt(&other)),
+                );
+            }
+        }
+        if is_maybe {
+            InfType::maybe(InfType::Scalar(target.clone()))
+        } else {
+            InfType::Scalar(target.clone())
+        }
+    }
+
+    fn record_cast_builtin(&mut self, callee_ident: &Ident) {
+        if let Some(sem) = &mut self.semantics {
+            sem.record_resolution(
+                callee_ident.span,
+                Symbol {
+                    name: callee_ident.node.clone(),
+                    kind: SymbolKind::Builtin,
+                    def_span: None,
+                    owner: None,
+                    doc: None,
+                    module: None,
+                },
+            );
+        }
+    }
+
+    fn check_cast_expr(
+        &mut self,
+        callee_ident: &Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> (ExprIr, InfType) {
+        self.record_cast_builtin(callee_ident);
+        if args.len() != 2 {
+            self.error(
+                span,
+                format!("`cast` expects 2 arguments `cast(expr, type)`, found {}", args.len()),
+            );
+            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        }
+        let target_ident = match &args[1].kind {
+            ast::ExprKind::Path(p) if p.is_single() => p.first(),
+            _ => {
+                self.error(
+                    args[1].span,
+                    "`cast` second argument must be a scalar type name (e.g. `cast(x, uuid)`)",
+                );
+                return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
+        };
+        let (val_ir, val_ty) = self.check_expr(&args[0], None);
+        let Some(target) = self.resolve_cast_target(target_ident) else {
+            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        };
+        let out_ty = self.finish_cast_type(&val_ty, &target, span);
+        self.make_expr(
+            ExprIrKind::Cast {
+                expr: Box::new(val_ir),
+                target,
+            },
+            out_ty,
+            span,
+        )
+    }
+
+    fn check_cast_qexpr(
+        &mut self,
+        callee_ident: &Ident,
+        args: &[QExpr],
+        qctx: &mut QueryCtx,
+        span: Span,
+    ) -> (ScalarIr, InfType) {
+        self.record_cast_builtin(callee_ident);
+        if args.len() != 2 {
+            self.error(
+                span,
+                format!("`cast` expects 2 arguments `cast(expr, type)`, found {}", args.len()),
+            );
+            return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+        }
+        let target_ident = match &args[1].kind {
+            QExprKind::Ident(ident) => ident,
+            _ => {
+                self.error(
+                    args[1].span,
+                    "`cast` second argument must be a scalar type name (e.g. `cast(x, uuid)`)",
+                );
+                return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
+        };
+        let (val_ir, val_ty) = self.check_qexpr(&args[0], qctx, None);
+        let Some(target) = self.resolve_cast_target(target_ident) else {
+            return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+        };
+        let out_ty = self.finish_cast_type(&val_ty, &target, span);
+        self.make_scalar(
+            ScalarIrKind::Cast {
+                expr: Box::new(val_ir),
+                target,
+            },
+            out_ty,
+            span,
+        )
     }
 
     fn lookup_builtin(&mut self, name: &str) -> Option<(BuiltinFn, InfType)> {
@@ -6955,6 +7121,10 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         span: Span,
     ) -> (ScalarIr, InfType) {
         let fname = name.node.as_str();
+
+        if fname == "cast" {
+            return self.check_cast_qexpr(name, args, qctx, span);
+        }
 
         // Standard and custom aggregate functions.
         let is_std_agg = matches!(fname, "count" | "count_distinct" | "sum" | "avg" | "min" | "max");

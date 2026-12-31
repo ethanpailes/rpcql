@@ -758,6 +758,21 @@ impl<'a> Emitter<'a> {
                 let e = self.emit_scalar(expr, rows)?;
                 Ok(format!("(({e}) IS NULL)"))
             }
+            ScalarIrKind::Cast { expr, target } => {
+                let e = self.emit_scalar(expr, rows)?;
+                let sql_ty = match target.as_str() {
+                    "bool" | "int" => "INTEGER",
+                    "real" => "REAL",
+                    "text" => "TEXT",
+                    "blob" => "BLOB",
+                    other => {
+                        return Err(DialectError(format!(
+                            "cannot lower SQLite CAST to `{other}`"
+                        )));
+                    }
+                };
+                Ok(format!("CAST(({e}) AS {sql_ty})"))
+            }
             ScalarIrKind::If {
                 cond,
                 then_expr,

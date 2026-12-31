@@ -139,6 +139,50 @@ impl HostRuntime for SqliteRuntime {
             _ => Err(format!("cannot compare {left:?} and {right:?}")),
         }
     }
+
+    fn eval_cast(
+        &self,
+        val: &Self::Scalar,
+        to: &rpcql_core::ScalarType,
+    ) -> Result<Self::Scalar, String> {
+        match (val, to.as_str()) {
+            (SqliteScalar::Bool(b), "bool") => Ok(SqliteScalar::Bool(*b)),
+            (SqliteScalar::Int(i), "int") => Ok(SqliteScalar::Int(*i)),
+            (SqliteScalar::Real(r), "real") => Ok(SqliteScalar::Real(*r)),
+            (SqliteScalar::Text(t), "text") => Ok(SqliteScalar::Text(t.clone())),
+            (SqliteScalar::Blob(b), "blob") => Ok(SqliteScalar::Blob(b.clone())),
+            (SqliteScalar::Bool(b), "int") => Ok(SqliteScalar::Int(i64::from(*b))),
+            (SqliteScalar::Real(r), "int") => Ok(SqliteScalar::Int(*r as i64)),
+            (SqliteScalar::Text(t), "int") => t
+                .trim()
+                .parse::<i64>()
+                .map(SqliteScalar::Int)
+                .map_err(|e| format!("cannot cast `{t}` to `int`: {e}")),
+            (SqliteScalar::Bool(b), "real") => Ok(SqliteScalar::Real(if *b { 1.0 } else { 0.0 })),
+            (SqliteScalar::Int(i), "real") => Ok(SqliteScalar::Real(*i as f64)),
+            (SqliteScalar::Text(t), "real") => t
+                .trim()
+                .parse::<f64>()
+                .map(SqliteScalar::Real)
+                .map_err(|e| format!("cannot cast `{t}` to `real`: {e}")),
+            (SqliteScalar::Int(i), "bool") => Ok(SqliteScalar::Bool(*i != 0)),
+            (SqliteScalar::Text(t), "bool") => match t.trim() {
+                "true" | "1" => Ok(SqliteScalar::Bool(true)),
+                "false" | "0" => Ok(SqliteScalar::Bool(false)),
+                _ => Err(format!("cannot cast `{t}` to `bool`")),
+            },
+            (SqliteScalar::Bool(b), "text") => {
+                Ok(SqliteScalar::Text(if *b { "1" } else { "0" }.to_string()))
+            }
+            (SqliteScalar::Int(i), "text") => Ok(SqliteScalar::Text(i.to_string())),
+            (SqliteScalar::Real(r), "text") => Ok(SqliteScalar::Text(r.to_string())),
+            (SqliteScalar::Blob(b), "text") => String::from_utf8(b.clone())
+                .map(SqliteScalar::Text)
+                .map_err(|e| format!("cannot cast blob to `text`: {e}")),
+            (SqliteScalar::Text(t), "blob") => Ok(SqliteScalar::Blob(t.as_bytes().to_vec())),
+            _ => Err(format!("cannot cast {val:?} to `{to}`")),
+        }
+    }
 }
 
 #[derive(Debug)]

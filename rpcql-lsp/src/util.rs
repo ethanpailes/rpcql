@@ -179,6 +179,7 @@ pub const MOD_OPS: &[(&str, &str, &str)] = &[
 ];
 
 pub const BUILTINS: &[(&str, &str, &str)] = &[
+    ("cast", "cast(value: S, target_type: T) -> T", "Explicitly convert a scalar value (or `Maybe<S>`) to another dialect scalar type (e.g. `cast(\"...\", uuid)`)."),
     ("is_unknown", "is_unknown(value: Maybe<T>) -> bool", "Returns `true` when `value` is `unknown`."),
     ("is_empty", "is_empty(list: List<T>) -> bool", "Returns `true` when `list` has length 0."),
     ("len", "len(list: List<T>) -> int", "Returns the number of elements in `list`."),
