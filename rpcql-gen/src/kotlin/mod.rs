@@ -1,3 +1,4 @@
+mod mysql;
 mod postgres;
 mod sqlite;
 
@@ -20,8 +21,9 @@ impl LanguageBackend for KotlinBackend {
         match dialect {
             "postgres" => Ok("jdbc"),
             "sqlite" => Ok("rpcql-sqlite"),
+            "mysql" => Ok("jdbc"),
             other => Err(format!(
-                "unsupported dialect `{other}` for Kotlin backend (expected `postgres` or `sqlite`)"
+                "unsupported dialect `{other}` for Kotlin backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
         }
     }
@@ -74,6 +76,13 @@ impl LanguageBackend for KotlinBackend {
                 &mut needs_json_writer,
             )?,
             "sqlite" => sqlite::emit_client(
+                &mut body,
+                &mut companion,
+                ctx,
+                &mut imports,
+                &mut needs_json_writer,
+            )?,
+            "mysql" => mysql::emit_client(
                 &mut body,
                 &mut companion,
                 ctx,
@@ -528,6 +537,7 @@ fn has_byte_array_field<'a>(
             InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.kotlin_pg_scalar(name) == "ByteArray",
                 "sqlite" => ctx.config.kotlin_sqlite_scalar(name)? == "ByteArray",
+                "mysql" => ctx.config.kotlin_mysql_scalar(name) == "ByteArray",
                 _ => false,
             },
             _ => false,
@@ -566,6 +576,7 @@ pub(super) fn format_kt_type(ty: &InterfaceType, ctx: &GenContext<'_>) -> Result
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.kotlin_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.kotlin_sqlite_scalar(name)?.to_string()),
+            "mysql" => Ok(ctx.config.kotlin_mysql_scalar(name).to_string()),
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Maybe { inner } => Ok(format!("{}?", format_kt_type(inner, ctx)?)),

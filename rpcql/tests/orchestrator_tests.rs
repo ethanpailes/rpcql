@@ -690,3 +690,49 @@ fn gen_typescript_writes_modules_and_index_and_cleans_stale_files() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("collides with generated `index.ts`"));
 }
+
+#[test]
+fn init_and_gen_mysql_projects() {
+    ensure_sibling_tools();
+    let schema = "CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL);\n";
+    let query = "import schema::users;\nquery all_users() { users.map(\\(u) -> { id: u.id, name: u.name }) }\n";
+
+    let cases = [
+        ("rust", "# driver = \"rpcql-mysql\"", "src/rpcql/users.rs"),
+        ("go", "# driver = \"database-sql\"", "internal/rpcql/users/users.go"),
+        ("python", "# driver = \"dbapi\"", "src/rpcql/users.py"),
+        ("java", "# driver = \"jdbc\"", "src/main/java/rpcql/UsersClient.java"),
+        ("kotlin", "# driver = \"jdbc\"", "src/main/kotlin/rpcql/UsersClient.kt"),
+        ("typescript", "# driver = \"mysql2\"", "src/rpcql/users.ts"),
+    ];
+
+    for (lang, driver_comment, expected_file) in cases {
+        let dir = TempDir::new(&format!("mysql_{lang}"));
+        let init_out = run_rpcql(dir.path(), &["init", "--dialect", "mysql", "--lang", lang]);
+        assert!(
+            init_out.status.success(),
+            "{lang} init stderr: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+        let cfg = fs::read_to_string(dir.path().join("rpcql.toml")).unwrap();
+        assert!(cfg.contains("dialect = \"mysql\""));
+        assert!(cfg.contains(driver_comment), "{lang} cfg:\n{cfg}");
+
+        write_file(&dir.path().join("schema.sql"), schema);
+        write_file(&dir.path().join("rpcql/queries/users.rpcql"), query);
+
+        let gen_out = run_rpcql(dir.path(), &["gen"]);
+        assert!(
+            gen_out.status.success(),
+            "{lang} gen stderr: {}",
+            String::from_utf8_lossy(&gen_out.stderr)
+        );
+        assert!(dir.path().join(expected_file).is_file(), "{lang} missing {expected_file}");
+        let check_out = run_rpcql(dir.path(), &["gen", "--check"]);
+        assert!(
+            check_out.status.success(),
+            "{lang} check stderr: {}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+    }
+}

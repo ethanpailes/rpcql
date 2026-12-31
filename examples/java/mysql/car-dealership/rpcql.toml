@@ -1,0 +1,8 @@
+dialect = "mysql"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "java"
+# driver = "jdbc"              # default for java + mysql
+# out = "src/main/java/rpcql"  # default for java

@@ -1,3 +1,4 @@
+mod mysql;
 mod postgres;
 mod sqlite;
 
@@ -20,8 +21,9 @@ impl LanguageBackend for GoBackend {
         match dialect {
             "postgres" => Ok("pgx"),
             "sqlite" => Ok("rpcql-sqlite"),
+            "mysql" => Ok("database-sql"),
             other => Err(format!(
-                "unsupported dialect `{other}` for Go backend (expected `postgres` or `sqlite`)"
+                "unsupported dialect `{other}` for Go backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
         }
     }
@@ -67,6 +69,7 @@ impl LanguageBackend for GoBackend {
         match ctx.interface.dialect.as_str() {
             "postgres" => postgres::emit_client(&mut body, &client_name, ctx, &mut imports)?,
             "sqlite" => sqlite::emit_client(&mut body, &client_name, ctx, &mut imports)?,
+            "mysql" => mysql::emit_client(&mut body, &client_name, ctx, &mut imports)?,
             other => return Err(format!("unsupported dialect `{other}` for Go backend")),
         }
 
@@ -294,6 +297,7 @@ pub(super) fn format_go_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.go_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.go_sqlite_scalar(name)?.to_string(),
+                "mysql" => ctx.config.go_mysql_scalar(name).to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             split_import_type(&raw, imports)

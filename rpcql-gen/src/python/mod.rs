@@ -1,3 +1,4 @@
+mod mysql;
 mod postgres;
 mod sqlite;
 
@@ -69,8 +70,9 @@ impl LanguageBackend for PythonBackend {
         match dialect {
             "postgres" => Ok("psycopg"),
             "sqlite" => Ok("rpcql-sqlite"),
+            "mysql" => Ok("dbapi"),
             other => Err(format!(
-                "unsupported dialect `{other}` for Python backend (expected `postgres` or `sqlite`)"
+                "unsupported dialect `{other}` for Python backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
         }
     }
@@ -126,6 +128,13 @@ impl LanguageBackend for PythonBackend {
                 &mut needs_json_helper,
             )?,
             "sqlite" => sqlite::emit_client(
+                &mut body,
+                &client_name,
+                ctx,
+                &mut imports,
+                &mut needs_json_helper,
+            )?,
+            "mysql" => mysql::emit_client(
                 &mut body,
                 &client_name,
                 ctx,
@@ -524,6 +533,7 @@ pub(super) fn format_py_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.python_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.python_sqlite_scalar(name)?.to_string(),
+                "mysql" => ctx.config.python_mysql_scalar(name).to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             Ok(split_import_type(&raw, imports))

@@ -1,0 +1,8 @@
+dialect = "mysql"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "go"
+# driver = "database-sql" # default for go + mysql
+# out = "internal/rpcql"  # default for go (one subpackage per module)

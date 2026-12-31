@@ -1,0 +1,183 @@
+import schema::locations;
+import schema::vehicles;
+import schema::models;
+import schema::makes;
+import schema::customers;
+import schema::salespeople;
+import schema::test_drives;
+
+/// Lists all dealership locations alongside the count of available vehicles on each lot.
+query list_locations() {
+    let available = vehicles.filter(\vehicle -> vehicle.status == "available");
+    let joined = locations.left_join(
+        available,
+        \(loc, veh) -> loc.id == veh.location_id,
+        \(loc, veh) -> {
+            id: loc.id,
+            name: loc.name,
+            city: loc.city,
+            state: loc.state,
+            phone: loc.phone,
+            vehicle_id: veh.id,
+        },
+    );
+
+    joined
+        .group_by(:id, :name, :city, :state, :phone, \row -> {
+            id: row.id,
+            name: row.name,
+            city: row.city,
+            state: row.state,
+            phone: row.phone,
+            available_vehicles: count(row.vehicle_id),
+        })
+        .sort(:name asc)
+}
+
+/// Lists test drives, optionally filtered by dealership location and appointment status.
+query list_test_drives(location_id: Maybe<int>, status: Maybe<text>) {
+    var filtered_drives = test_drives;
+    if let target_status = status {
+        filtered_drives = filtered_drives.filter(\row -> row.status == target_status);
+    }
+
+    var filtered_vehicles = vehicles;
+    if let loc_id = location_id {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.location_id == loc_id);
+    }
+
+    let with_vehicle = filtered_drives.inner_join(
+        filtered_vehicles,
+        \(drive, veh) -> drive.vehicle_id == veh.id,
+        \(drive, veh) -> {
+            id: drive.id,
+            scheduled_for: drive.scheduled_for,
+            status: drive.status,
+            customer_id: drive.customer_id,
+            salesperson_id: drive.salesperson_id,
+            vehicle_id: veh.id,
+            vehicle_year: veh.year,
+            model_id: veh.model_id,
+            location_id: veh.location_id,
+        },
+    );
+
+    let with_model = with_vehicle
+        .inner_join(
+            models,
+            \(row, model) -> row.model_id == model.id,
+            \(row, model) -> {
+                id: row.id,
+                scheduled_for: row.scheduled_for,
+                status: row.status,
+                customer_id: row.customer_id,
+                salesperson_id: row.salesperson_id,
+                vehicle_id: row.vehicle_id,
+                vehicle_year: row.vehicle_year,
+                location_id: row.location_id,
+                make_id: model.make_id,
+                model_name: model.name,
+            },
+        )
+        .inner_join(
+            makes,
+            \(row, make) -> row.make_id == make.id,
+            \(row, make) -> {
+                id: row.id,
+                scheduled_for: row.scheduled_for,
+                status: row.status,
+                customer_id: row.customer_id,
+                salesperson_id: row.salesperson_id,
+                vehicle_id: row.vehicle_id,
+                vehicle_year: row.vehicle_year,
+                location_id: row.location_id,
+                make_name: make.name,
+                model_name: row.model_name,
+            },
+        );
+
+    let with_customer = with_model
+        .inner_join(
+            customers,
+            \(row, cust) -> row.customer_id == cust.id,
+            \(row, cust) -> {
+                id: row.id,
+                scheduled_for: row.scheduled_for,
+                status: row.status,
+                salesperson_id: row.salesperson_id,
+                vehicle_id: row.vehicle_id,
+                vehicle_year: row.vehicle_year,
+                location_id: row.location_id,
+                make_name: row.make_name,
+                model_name: row.model_name,
+                customer_name: cust.full_name,
+                customer_email: cust.email,
+            },
+        )
+        .inner_join(
+            locations,
+            \(row, loc) -> row.location_id == loc.id,
+            \(row, loc) -> {
+                id: row.id,
+                scheduled_for: row.scheduled_for,
+                status: row.status,
+                salesperson_id: row.salesperson_id,
+                vehicle_id: row.vehicle_id,
+                vehicle_year: row.vehicle_year,
+                make_name: row.make_name,
+                model_name: row.model_name,
+                customer_name: row.customer_name,
+                customer_email: row.customer_email,
+                location_name: loc.name,
+            },
+        );
+
+    with_customer
+        .left_join(
+            salespeople,
+            \(row, sp) -> row.salesperson_id == sp.id,
+            \(row, sp) -> {
+                id: row.id,
+                scheduled_for: row.scheduled_for,
+                status: row.status,
+                vehicle_id: row.vehicle_id,
+                vehicle_year: row.vehicle_year,
+                make: row.make_name,
+                model: row.model_name,
+                customer_name: row.customer_name,
+                customer_email: row.customer_email,
+                location_name: row.location_name,
+                salesperson_name: sp.full_name,
+            },
+        )
+        .sort(:scheduled_for asc)
+}
+
+/// Inserts a new customer record.
+modify create_customer(id: text, full_name: text, email: text, phone: Maybe<text>) {
+    customers.insert({ id: id, full_name: full_name, email: email, phone: phone })
+}
+
+/// Inserts a new scheduled test drive (`status` uses the table default `'scheduled'`).
+modify insert_test_drive(
+    id: text,
+    vehicle_id: text,
+    customer_id: text,
+    salesperson_id: Maybe<int>,
+    scheduled_for: text,
+) {
+    test_drives.insert({
+        id: id,
+        vehicle_id: vehicle_id,
+        customer_id: customer_id,
+        salesperson_id: salesperson_id,
+        scheduled_for: scheduled_for,
+    })
+}
+
+/// Cancels all scheduled test drives for a vehicle (e.g. after it is sold).
+modify cancel_scheduled_test_drives(vehicle_id: text) {
+    test_drives
+        .filter(\drive -> drive.vehicle_id == vehicle_id && drive.status == "scheduled")
+        .update(\drive -> drive { status: "cancelled" })
+}

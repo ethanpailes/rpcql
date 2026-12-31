@@ -20,6 +20,7 @@ pub struct TypeScriptConfig {
     pub client_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -29,6 +30,7 @@ pub struct KotlinConfig {
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -38,6 +40,7 @@ pub struct JavaConfig {
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -46,6 +49,7 @@ pub struct PythonConfig {
     pub client_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -55,6 +59,7 @@ pub struct GoConfig {
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -70,6 +75,7 @@ pub struct RustConfig {
     pub client_name: Option<String>,
     pub postgres: RustDialectConfig,
     pub sqlite: RustDialectConfig,
+    pub mysql: RustDialectConfig,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -333,6 +339,99 @@ impl Config {
             "text" => Ok("string"),
             "blob" => Ok("Uint8Array"),
             other => Err(format!("unsupported SQLite scalar type `{other}`")),
+        }
+    }
+
+    /// Resolves a MySQL `rpcql` scalar type to its configured TypeScript type name.
+    pub fn ts_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.typescript.mysql.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "boolean",
+            "int" | "float8" => "number",
+            "blob" => "Uint8Array",
+            "json" => "unknown",
+            "numeric" | "text" | "datetime" | "timestamp" | "date" | "time" | _ => "string",
+        }
+    }
+
+    /// Resolves a MySQL `rpcql` scalar type to its configured Rust type path.
+    pub fn rust_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.rust.mysql.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "bool",
+            "int" => "i64",
+            "float8" => "f64",
+            "blob" => "Vec<u8>",
+            "numeric" | "text" | "datetime" | "timestamp" | "date" | "time" | "json" | _ => {
+                "String"
+            }
+        }
+    }
+
+    /// Resolves a MySQL `rpcql` scalar type to its configured Go type path.
+    pub fn go_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.go.mysql.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "bool",
+            "int" => "int64",
+            "float8" => "float64",
+            "blob" => "[]byte",
+            "numeric" | "text" | "datetime" | "timestamp" | "date" | "time" | "json" | _ => {
+                "string"
+            }
+        }
+    }
+
+    /// Resolves a MySQL `rpcql` scalar type to its configured Python type path.
+    pub fn python_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.python.mysql.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "bool",
+            "int" => "int",
+            "float8" => "float",
+            "blob" => "bytes",
+            "json" => "typing.Any",
+            "numeric" | "text" | "datetime" | "timestamp" | "date" | "time" | _ => "str",
+        }
+    }
+
+    /// Resolves a MySQL `rpcql` scalar type to its configured Java type name.
+    pub fn java_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.java.mysql.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "boolean",
+            "int" => "long",
+            "float8" => "double",
+            "blob" => "byte[]",
+            "numeric" | "text" | "datetime" | "timestamp" | "date" | "time" | "json" | _ => {
+                "String"
+            }
+        }
+    }
+
+    /// Resolves a MySQL `rpcql` scalar type to its configured Kotlin type name.
+    pub fn kotlin_mysql_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.kotlin.mysql.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "Boolean",
+            "int" => "Long",
+            "float8" => "Double",
+            "blob" => "ByteArray",
+            "numeric" | "text" | "datetime" | "timestamp" | "date" | "time" | "json" | _ => {
+                "String"
+            }
         }
     }
 }

@@ -1,0 +1,8 @@
+dialect = "mysql"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "rust"
+# driver = "rpcql-mysql" # default for rust + mysql
+# out = "src/rpcql"      # default for rust

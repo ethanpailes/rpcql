@@ -146,6 +146,7 @@ pub struct RustCodegenConfig {
     pub client_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -157,6 +158,7 @@ pub struct GoCodegenConfig {
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -166,6 +168,7 @@ pub struct PythonCodegenConfig {
     pub client_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -177,6 +180,7 @@ pub struct JavaCodegenConfig {
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -188,6 +192,7 @@ pub struct KotlinCodegenConfig {
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -197,6 +202,7 @@ pub struct TypeScriptCodegenConfig {
     pub client_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
+    pub mysql: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -328,7 +334,12 @@ pub fn render_init_template(
             (Lang::Kotlin, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
             (Lang::TypeScript, Dialect::Postgres) => "# driver = \"pg\"".to_string(),
             (Lang::TypeScript, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
-            (_, Dialect::Mysql) => "# driver = \"rpcql-mysql\" # plan-only client runtime".to_string(),
+            (Lang::Rust, Dialect::Mysql) => "# driver = \"rpcql-mysql\"".to_string(),
+            (Lang::Go, Dialect::Mysql) => "# driver = \"database-sql\"".to_string(),
+            (Lang::Python, Dialect::Mysql) => "# driver = \"dbapi\"".to_string(),
+            (Lang::Java, Dialect::Mysql) => "# driver = \"jdbc\"".to_string(),
+            (Lang::Kotlin, Dialect::Mysql) => "# driver = \"jdbc\"".to_string(),
+            (Lang::TypeScript, Dialect::Mysql) => "# driver = \"mysql2\"".to_string(),
         },
     };
     let postgres_section = match dialect {

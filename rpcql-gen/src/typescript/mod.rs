@@ -1,3 +1,4 @@
+mod mysql;
 mod postgres;
 mod sqlite;
 
@@ -20,8 +21,9 @@ impl LanguageBackend for TypeScriptBackend {
         match dialect {
             "postgres" => Ok("pg"),
             "sqlite" => Ok("rpcql-sqlite"),
+            "mysql" => Ok("mysql2"),
             other => Err(format!(
-                "unsupported dialect `{other}` for TypeScript backend (expected `postgres` or `sqlite`)"
+                "unsupported dialect `{other}` for TypeScript backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
         }
     }
@@ -61,6 +63,7 @@ impl LanguageBackend for TypeScriptBackend {
         match ctx.interface.dialect.as_str() {
             "postgres" => postgres::emit_client(&mut body, &client_name, ctx, &mut needs_json_helper)?,
             "sqlite" => sqlite::emit_client(&mut body, &client_name, ctx, &mut needs_json_helper)?,
+            "mysql" => mysql::emit_client(&mut body, &client_name, ctx, &mut needs_json_helper)?,
             other => return Err(format!("unsupported dialect `{other}` for TypeScript backend")),
         }
 
@@ -247,6 +250,7 @@ pub(super) fn format_ts_type(ty: &InterfaceType, ctx: &GenContext<'_>) -> Result
         InterfaceType::Scalar { name } => match ctx.interface.dialect.as_str() {
             "postgres" => Ok(ctx.config.ts_pg_scalar(name).to_string()),
             "sqlite" => Ok(ctx.config.ts_sqlite_scalar(name)?.to_string()),
+            "mysql" => Ok(ctx.config.ts_mysql_scalar(name).to_string()),
             other => Err(format!("unsupported dialect `{other}`")),
         },
         InterfaceType::Maybe { inner } => Ok(format!("{} | null", format_ts_type(inner, ctx)?)),

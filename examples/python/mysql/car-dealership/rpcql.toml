@@ -1,0 +1,8 @@
+dialect = "mysql"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "python"
+# driver = "dbapi"  # default for python + mysql
+# out = "src/rpcql" # default for python

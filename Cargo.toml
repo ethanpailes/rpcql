@@ -23,6 +23,7 @@ default-members = [
     "rpcql-gen",
 ]
 exclude = [
+    "examples/rust/mysql/car-dealership",
     "examples/rust/postgres/car-dealership",
     "examples/rust/sqlite/car-dealership",
     "fuzz",

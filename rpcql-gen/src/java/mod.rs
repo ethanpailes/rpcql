@@ -1,3 +1,4 @@
+mod mysql;
 mod postgres;
 mod sqlite;
 
@@ -20,8 +21,9 @@ impl LanguageBackend for JavaBackend {
         match dialect {
             "postgres" => Ok("jdbc"),
             "sqlite" => Ok("rpcql-sqlite"),
+            "mysql" => Ok("jdbc"),
             other => Err(format!(
-                "unsupported dialect `{other}` for Java backend (expected `postgres` or `sqlite`)"
+                "unsupported dialect `{other}` for Java backend (expected `postgres`, `sqlite`, or `mysql`)"
             )),
         }
     }
@@ -75,6 +77,13 @@ impl LanguageBackend for JavaBackend {
                 &mut needs_json_writer,
             )?,
             "sqlite" => sqlite::emit_client(
+                &mut body,
+                &client_name,
+                ctx,
+                &mut imports,
+                &mut needs_json_writer,
+            )?,
+            "mysql" => mysql::emit_client(
                 &mut body,
                 &client_name,
                 ctx,
@@ -497,6 +506,7 @@ pub(super) fn format_java_type(
             let raw = match ctx.interface.dialect.as_str() {
                 "postgres" => ctx.config.java_pg_scalar(name).to_string(),
                 "sqlite" => ctx.config.java_sqlite_scalar(name)?.to_string(),
+                "mysql" => ctx.config.java_mysql_scalar(name).to_string(),
                 other => return Err(format!("unsupported dialect `{other}`")),
             };
             Ok(if boxed { box_primitive(&raw) } else { raw })

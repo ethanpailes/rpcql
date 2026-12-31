@@ -848,3 +848,151 @@ modify add_item(id: uuid, name: text) {
     assert!(sqlite.contains("this.#executor.modCountJson"));
     assert!(sqlite.contains("_rpcqlDecodeBase64("));
 }
+
+#[test]
+fn generates_mysql_clients_for_all_six_languages_and_rejects_returning() {
+    let dir = TempDir::new("mysql_all");
+    let ddl = dir.0.join("schema.sql");
+    let src = dir.0.join("items.rpcql");
+    let ret_src = dir.0.join("ret_items.rpcql");
+
+    fs::write(
+        &ddl,
+        "\
+CREATE TABLE items (
+    id VARCHAR(36) PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    count BIGINT NOT NULL,
+    note TEXT
+);
+",
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        "\
+import schema::items;
+
+enum Patch<T> { Keep, Set(T) }
+
+struct ItemPatch {
+    name: Patch<text>,
+    note: Patch<Maybe<text>>,
+}
+
+query list_items(active_only: bool) {
+    var rows = items;
+    if active_only {
+        rows = rows.filter(\\r -> r.active);
+    }
+    rows.map(\\r -> { id: r.id, name: r.name, active: r.active, count: r.count, note: r.note })
+}
+
+modify add_item(id: text, name: text, count: int) {
+    items.insert({ id: id, name: name, count: count })
+}
+
+modify patch_item(id: text, patch: ItemPatch) {
+    let (set_name, next_name) = match patch.name {
+        Patch::Keep => (false, \"\"),
+        Patch::Set(v) => (true, v),
+    };
+    items
+        .filter(\\r -> r.id == id)
+        .update(\\r -> r {
+            name: if set_name { next_name } else { r.name },
+        })
+}
+",
+    )
+    .unwrap();
+    fs::write(
+        &ret_src,
+        "\
+import schema::items;
+
+modify add_returning(id: text, name: text, count: int) {
+    items
+        .insert({ id: id, name: name, count: count })
+        .returning(\\r -> { id: r.id })
+}
+",
+    )
+    .unwrap();
+
+    let run = |lang: &str, file: &Path| {
+        Command::new(rpcql_gen_bin())
+            .arg(file)
+            .args([
+                "--lang",
+                lang,
+                "--dialect",
+                "mysql",
+                "--rpcqlc",
+                rpcqlc_bin().to_str().unwrap(),
+                "--ddl",
+                ddl.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let rust_out = run("rust", &src);
+    assert!(rust_out.status.success(), "rust: {}", String::from_utf8_lossy(&rust_out.stderr));
+    let rust = String::from_utf8(rust_out.stdout).unwrap();
+    assert!(rust.contains("pub trait MysqlExecutor"));
+    assert!(rust.contains("rpcql_mysql::MysqlPlanner"));
+    assert!(rust.contains("pub fn verify_schema"));
+    assert!(rust.contains("const __RPCQL_MODULE_JSON: &str = r#\""));
+
+    let go_out = run("go", &src);
+    assert!(go_out.status.success(), "go: {}", String::from_utf8_lossy(&go_out.stderr));
+    let go = String::from_utf8(go_out.stdout).unwrap();
+    assert!(go.contains("\"github.com/rpcql/rpcql/go/rpcqlmysql\""));
+    assert!(go.contains("type DBTX interface"));
+    assert!(go.contains("func (c *Client) VerifySchema(ctx context.Context) error"));
+    assert!(go.contains("rpcqlmysql.DefaultPlanner().PlanMod"));
+
+    let py_out = run("python", &src);
+    assert!(py_out.status.success(), "python: {}", String::from_utf8_lossy(&py_out.stderr));
+    let py = String::from_utf8(py_out.stdout).unwrap();
+    assert!(py.contains("import rpcqlmysql as _rpcqlmysql"));
+    assert!(py.contains("_rpcqlmysql.qmark_to_pyformat"));
+    assert!(py.contains("def verify_schema(self) -> None:"));
+    assert!(py.contains("bool(_rpcql_row[0])"));
+
+    let java_out = run("java", &src);
+    assert!(java_out.status.success(), "java: {}", String::from_utf8_lossy(&java_out.stderr));
+    let java = String::from_utf8(java_out.stdout).unwrap();
+    assert!(java.contains("import rpcqlmysql.Planner;"));
+    assert!(java.contains("private static String buildModuleJson()"));
+    assert!(java.contains("public void verifySchema() throws SQLException"));
+    assert!(java.contains("if (_rpcqlPlan == null)"));
+
+    let kt_out = run("kotlin", &src);
+    assert!(kt_out.status.success(), "kotlin: {}", String::from_utf8_lossy(&kt_out.stderr));
+    let kt = String::from_utf8(kt_out.stdout).unwrap();
+    assert!(kt.contains("import rpcqlmysql.Planner"));
+    assert!(kt.contains("val MODULE_JSON: String = buildString"));
+    assert!(kt.contains("fun verifySchema()"));
+    assert!(kt.contains("?: return 0L"));
+
+    let ts_out = run("typescript", &src);
+    assert!(ts_out.status.success(), "ts: {}", String::from_utf8_lossy(&ts_out.stderr));
+    let ts = String::from_utf8(ts_out.stdout).unwrap();
+    assert!(ts.contains("export interface Queryable"));
+    assert!(ts.contains("export interface Planner"));
+    assert!(ts.contains("async verifySchema(): Promise<void>"));
+    assert!(ts.contains("Boolean(_rpcqlRow[\"active\"])"));
+
+    for lang in ["rust", "go", "python", "java", "kotlin", "typescript"] {
+        let bad = run(lang, &ret_src);
+        assert!(!bad.status.success(), "{lang} unexpectedly accepted .returning(...)");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("RETURNING") || stderr.contains("returning"),
+            "{lang} unexpected stderr: {stderr}"
+        );
+    }
+}

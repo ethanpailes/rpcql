@@ -1,0 +1,173 @@
+use super::{
+    PyImports, emit_docstring, format_params_sig, py_ident, py_param_ident, row_class_name,
+};
+use crate::backend::GenContext;
+use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
+use std::fmt::Write;
+
+pub(super) fn emit_client(
+    out: &mut String,
+    client_name: &str,
+    ctx: &GenContext<'_>,
+    imports: &mut PyImports,
+    needs_json_helper: &mut bool,
+) -> Result<(), String> {
+    if ctx.driver != "dbapi" {
+        return Err(format!(
+            "unsupported Python MySQL driver `{}` (expected `dbapi`)",
+            ctx.driver
+        ));
+    }
+    let module_json = ctx.module_json.ok_or_else(|| {
+        "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+            .to_string()
+    })?;
+    for m in &ctx.interface.modifications {
+        if matches!(m.returns, InterfaceModReturn::Rows { .. }) {
+            return Err(format!(
+                "modify `{}` uses `.returning(...)`, but MySQL does not support INSERT/UPDATE ... RETURNING",
+                m.name
+            ));
+        }
+    }
+
+    imports.add_from("collections.abc", "Sequence");
+    imports.add_from("typing", "Any");
+    imports.add_from("typing", "Protocol");
+    imports.add_alias("rpcqlmysql", "_rpcqlmysql");
+    if !ctx.interface.queries.is_empty() || !ctx.interface.modifications.is_empty() {
+        imports.add_alias("json", "_json");
+    }
+
+    let lit = serde_json::to_string(module_json).expect("string serialization is infallible");
+    let _ = writeln!(out, "_RPCQL_MODULE_JSON: str = {lit}\n\n");
+
+    out.push_str(concat!(
+        "class _Cursor(Protocol):\n",
+        "    rowcount: int\n",
+        "\n",
+        "    def execute(self, query: str, params: Any = None, /) -> Any: ...\n",
+        "    def fetchall(self) -> Sequence[Sequence[Any]]: ...\n",
+        "    def __enter__(self) -> _Cursor: ...\n",
+        "    def __exit__(self, exc_type: Any, exc: Any, tb: Any, /) -> Any: ...\n",
+        "\n",
+        "\n",
+        "class Connection(Protocol):\n",
+        "    \"\"\"DB-API 2.0 connection using ``%s`` placeholders (e.g. ``pymysql``, ``mysqlclient``).\"\"\"\n",
+        "\n",
+        "    def cursor(self) -> _Cursor: ...\n",
+        "\n",
+        "\n",
+    ));
+
+    let _ = writeln!(out, "class {client_name}:");
+    out.push_str(concat!(
+        "    def __init__(self, conn: Connection) -> None:\n",
+        "        self._conn = conn\n",
+        "\n",
+        "    def verify_schema(self) -> None:\n",
+        "        \"\"\"Verify the module's referenced schema against the live MySQL database.\"\"\"\n",
+        "        with self._conn.cursor() as _rpcql_cur:\n",
+        "            _rpcql_cur.execute(_rpcqlmysql.introspect_sql())\n",
+        "            _rpcql_cols = [\n",
+        "                {\n",
+        "                    \"table\": str(_rpcql_row[0]),\n",
+        "                    \"column\": str(_rpcql_row[1]),\n",
+        "                    \"data_type\": str(_rpcql_row[2]),\n",
+        "                    \"column_type\": str(_rpcql_row[3]),\n",
+        "                    \"not_null\": bool(_rpcql_row[4]),\n",
+        "                }\n",
+        "                for _rpcql_row in _rpcql_cur.fetchall()\n",
+        "            ]\n",
+        "        _rpcqlmysql.verify_schema(_RPCQL_MODULE_JSON, _rpcql_cols)\n",
+    ));
+
+    for q in &ctx.interface.queries {
+        out.push('\n');
+        let sig = format_params_sig(&q.params, ctx, imports)?;
+        let method = py_ident(&q.name);
+        let row_name = row_class_name(&q.name);
+        let _ = writeln!(out, "    def {method}({sig}) -> list[{row_name}]:");
+        emit_docstring(out, q.doc.as_deref(), "        ");
+        let args_expr = format_args_json(&q.params, needs_json_helper);
+        let _ = writeln!(out, "        _rpcql_args = {args_expr}");
+        let _ = writeln!(
+            out,
+            "        _rpcql_sql, _rpcql_params = _rpcqlmysql.plan_query(_RPCQL_MODULE_JSON, {:?}, _rpcql_args)",
+            q.name
+        );
+        out.push_str(concat!(
+            "        with self._conn.cursor() as _rpcql_cur:\n",
+            "            _rpcql_cur.execute(_rpcqlmysql.qmark_to_pyformat(_rpcql_sql), _rpcql_params)\n",
+            "            _rpcql_rows = _rpcql_cur.fetchall()\n",
+        ));
+        if q.returns.fields.is_empty() {
+            let _ = writeln!(out, "        return [{row_name}() for _ in _rpcql_rows]");
+        } else {
+            out.push_str("        return [\n");
+            let _ = writeln!(out, "            {row_name}(");
+            for (idx, (cname, cty)) in q.returns.fields.iter().enumerate() {
+                let fname = py_ident(cname);
+                let expr = decode_row_field(idx, cty, ctx);
+                let _ = writeln!(out, "                {fname}={expr},");
+            }
+            out.push_str("            )\n");
+            out.push_str("            for _rpcql_row in _rpcql_rows\n");
+            out.push_str("        ]\n");
+        }
+    }
+
+    for m in &ctx.interface.modifications {
+        out.push('\n');
+        let sig = format_params_sig(&m.params, ctx, imports)?;
+        let method = py_ident(&m.name);
+        let _ = writeln!(out, "    def {method}({sig}) -> int:");
+        emit_docstring(out, m.doc.as_deref(), "        ");
+        let args_expr = format_args_json(&m.params, needs_json_helper);
+        let _ = writeln!(out, "        _rpcql_args = {args_expr}");
+        let _ = writeln!(
+            out,
+            "        _rpcql_plan = _rpcqlmysql.plan_mod(_RPCQL_MODULE_JSON, {:?}, _rpcql_args)",
+            m.name
+        );
+        out.push_str(concat!(
+            "        if _rpcql_plan is None:\n",
+            "            return 0\n",
+            "        _rpcql_sql, _rpcql_params = _rpcql_plan\n",
+            "        with self._conn.cursor() as _rpcql_cur:\n",
+            "            _rpcql_cur.execute(_rpcqlmysql.qmark_to_pyformat(_rpcql_sql), _rpcql_params)\n",
+            "            return int(_rpcql_cur.rowcount)\n",
+        ));
+    }
+
+    out.push_str("\n\n");
+    Ok(())
+}
+
+fn format_args_json(params: &[InterfaceField], needs_json_helper: &mut bool) -> String {
+    if params.is_empty() {
+        return "\"[]\"".to_string();
+    }
+    *needs_json_helper = true;
+    let items: Vec<String> = params
+        .iter()
+        .map(|p| format!("_to_rpcql_json({})", py_param_ident(&p.name)))
+        .collect();
+    format!("_json.dumps([{}])", items.join(", "))
+}
+
+fn decode_row_field(idx: usize, ty: &InterfaceType, ctx: &GenContext<'_>) -> String {
+    let access = format!("_rpcql_row[{idx}]");
+    let nullable = ty.is_maybe();
+    let InterfaceType::Scalar { name } = ty.unwrap_maybe() else {
+        return access;
+    };
+    let mapped = ctx.config.python_mysql_scalar(name);
+    match (name.as_str(), mapped, nullable) {
+        ("bool", "bool", false) => format!("bool({access})"),
+        ("bool", "bool", true) => format!("bool({access}) if {access} is not None else None"),
+        ("blob", "bytes", false) => format!("bytes({access})"),
+        ("blob", "bytes", true) => format!("bytes({access}) if {access} is not None else None"),
+        _ => access,
+    }
+}

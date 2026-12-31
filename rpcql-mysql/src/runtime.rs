@@ -450,13 +450,26 @@ pub fn decode_value_json(
                         .to_string(),
                 ),
                 "blob" => {
-                    let raw = jv.as_str().ok_or_else(|| {
-                        format!("expected base64 or \\x hex string for blob, got {jv}")
-                    })?;
-                    if let Some(hex) = raw.strip_prefix("\\x").or_else(|| raw.strip_prefix("\\X")) {
-                        MysqlScalar::Blob(decode_hex(hex)?)
+                    if let Some(arr) = jv.as_array() {
+                        let bytes = arr
+                            .iter()
+                            .map(|b| {
+                                b.as_u64()
+                                    .and_then(|n| u8::try_from(n).ok())
+                                    .ok_or_else(|| "invalid byte in blob array".to_string())
+                            })
+                            .collect::<Result<Vec<u8>, _>>()?;
+                        MysqlScalar::Blob(bytes)
+                    } else if let Some(raw) = jv.as_str() {
+                        if let Some(hex) = raw.strip_prefix("\\x").or_else(|| raw.strip_prefix("\\X")) {
+                            MysqlScalar::Blob(decode_hex(hex)?)
+                        } else {
+                            MysqlScalar::Blob(decode_base64(raw)?)
+                        }
                     } else {
-                        MysqlScalar::Blob(decode_base64(raw)?)
+                        return Err(format!(
+                            "expected base64, \\x hex string, or byte array for blob, got {jv}"
+                        ));
                     }
                 }
                 "datetime" => MysqlScalar::Datetime(

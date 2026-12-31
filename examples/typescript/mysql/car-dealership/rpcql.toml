@@ -1,0 +1,8 @@
+dialect = "mysql"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "typescript"
+# driver = "mysql2" # default for typescript + mysql
+# out = "src/rpcql" # default for typescript

@@ -1,0 +1,8 @@
+dialect = "mysql"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "kotlin"
+# driver = "jdbc"                # default for kotlin + mysql
+# out = "src/main/kotlin/rpcql"  # default for kotlin

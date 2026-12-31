@@ -1,0 +1,364 @@
+import schema::vehicles;
+import schema::models;
+import schema::makes;
+import schema::locations;
+
+/// Ordering options for the public inventory search page.
+enum InventorySort {
+    /// Featured vehicles first, then newest model year, then lowest price.
+    FeaturedFirst,
+    /// Lowest price first.
+    PriceAsc,
+    /// Highest price first.
+    PriceDesc,
+    /// Newest model year first, then lowest mileage.
+    YearDesc,
+    /// Lowest mileage first.
+    MileageAsc,
+}
+
+/// Filter and pagination parameters for `search_inventory`.
+/// Empty lists and `unknown` fields leave the corresponding filter disabled.
+struct InventoryFilter {
+    /// Restrict to matching make names (e.g. `["Toyota", "Honda"]`).
+    makes: List<text>,
+    /// Restrict to matching body styles (e.g. `["suv", "sedan"]`).
+    body_styles: List<text>,
+    /// Restrict to matching conditions (`"new"`, `"used"`, `"certified"`).
+    conditions: List<text>,
+    /// Restrict to matching fuel types (`"gasoline"`, `"hybrid"`, `"electric"`, `"diesel"`).
+    fuel_types: List<text>,
+    /// Restrict to a single dealership location.
+    location_id: Maybe<int>,
+    /// Minimum model year (inclusive).
+    min_year: Maybe<int>,
+    /// Maximum model year (inclusive).
+    max_year: Maybe<int>,
+    /// Minimum asking price in cents (inclusive).
+    min_price_cents: Maybe<int>,
+    /// Maximum asking price in cents (inclusive).
+    max_price_cents: Maybe<int>,
+    /// Maximum odometer reading (inclusive).
+    max_mileage: Maybe<int>,
+    /// When false (the public website default), only `"available"` vehicles are returned.
+    include_unavailable: bool,
+    /// Sort order for matching vehicles.
+    sort: InventorySort,
+    /// Optional page size.
+    limit: Maybe<int>,
+    /// Number of rows to skip.
+    offset: int,
+}
+
+fn paginate<R>(relation: rel R, limit: Maybe<int>, offset: int) -> rel R {
+    var out = relation.offset(offset);
+    if let n = limit {
+        out = out.limit(n);
+    }
+    out
+}
+
+/// Searches the dealership catalog with optional filters, sorting, and pagination.
+query search_inventory(filter: InventoryFilter) {
+    var filtered_vehicles = vehicles;
+    if !filter.include_unavailable {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.status == "available");
+    }
+    if !is_empty(filter.conditions) {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.condition in filter.conditions);
+    }
+    if !is_empty(filter.fuel_types) {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.fuel in filter.fuel_types);
+    }
+    if let loc_id = filter.location_id {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.location_id == loc_id);
+    }
+    if let min_year = filter.min_year {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.year >= min_year);
+    }
+    if let max_year = filter.max_year {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.year <= max_year);
+    }
+    if let min_price = filter.min_price_cents {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.price_cents >= min_price);
+    }
+    if let max_price = filter.max_price_cents {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.price_cents <= max_price);
+    }
+    if let max_mileage = filter.max_mileage {
+        filtered_vehicles = filtered_vehicles.filter(\row -> row.mileage <= max_mileage);
+    }
+
+    var filtered_models = models;
+    if !is_empty(filter.body_styles) {
+        filtered_models = filtered_models.filter(\row -> row.body_style in filter.body_styles);
+    }
+
+    var filtered_makes = makes;
+    if !is_empty(filter.makes) {
+        filtered_makes = filtered_makes.filter(\row -> row.name in filter.makes);
+    }
+
+    let with_model = filtered_vehicles.inner_join(
+        filtered_models,
+        \(veh, model) -> veh.model_id == model.id,
+        \(veh, model) -> {
+            id: veh.id,
+            vin: veh.vin,
+            year: veh.year,
+            color: veh.color,
+            mileage: veh.mileage,
+            price_cents: veh.price_cents,
+            condition: veh.condition,
+            fuel: veh.fuel,
+            status: veh.status,
+            featured: veh.featured,
+            location_id: veh.location_id,
+            make_id: model.make_id,
+            model_name: model.name,
+            body_style: model.body_style,
+        },
+    );
+
+    let with_make = with_model.inner_join(
+        filtered_makes,
+        \(row, make) -> row.make_id == make.id,
+        \(row, make) -> {
+            id: row.id,
+            vin: row.vin,
+            year: row.year,
+            color: row.color,
+            mileage: row.mileage,
+            price_cents: row.price_cents,
+            condition: row.condition,
+            fuel: row.fuel,
+            status: row.status,
+            featured: row.featured,
+            location_id: row.location_id,
+            make_name: make.name,
+            model_name: row.model_name,
+            body_style: row.body_style,
+        },
+    );
+
+    let catalog = with_make.inner_join(
+        locations,
+        \(row, loc) -> row.location_id == loc.id,
+        \(row, loc) -> {
+            id: row.id,
+            vin: row.vin,
+            year: row.year,
+            make: row.make_name,
+            model: row.model_name,
+            body_style: row.body_style,
+            color: row.color,
+            mileage: row.mileage,
+            price_cents: row.price_cents,
+            condition: row.condition,
+            fuel: row.fuel,
+            status: row.status,
+            featured: row.featured,
+            location_name: loc.name,
+            location_city: loc.city,
+        },
+    );
+
+    let sorted = match filter.sort {
+        InventorySort::FeaturedFirst => catalog.sort(:featured desc, :year desc, :price_cents asc),
+        InventorySort::PriceAsc => catalog.sort(:price_cents asc, :year desc),
+        InventorySort::PriceDesc => catalog.sort(:price_cents desc, :year desc),
+        InventorySort::YearDesc => catalog.sort(:year desc, :mileage asc),
+        InventorySort::MileageAsc => catalog.sort(:mileage asc, :price_cents asc),
+    };
+
+    paginate(sorted, filter.limit, filter.offset).map(\row -> {
+        id: row.id,
+        vin: row.vin,
+        year: row.year,
+        make: row.make,
+        model: row.model,
+        body_style: row.body_style,
+        color: row.color,
+        mileage: row.mileage,
+        price_cents: row.price_cents,
+        condition: row.condition,
+        fuel: row.fuel,
+        status: row.status,
+        featured: row.featured,
+        location_name: row.location_name,
+        location_city: row.location_city,
+    })
+}
+
+/// Loads full details for a single vehicle detail page (returns 0 or 1 rows).
+query get_vehicle(vehicle_id: text) {
+    let matching_vehicles = vehicles.filter(\row -> row.id == vehicle_id);
+    let with_model = matching_vehicles.inner_join(
+        models,
+        \(veh, model) -> veh.model_id == model.id,
+        \(veh, model) -> {
+            id: veh.id,
+            vin: veh.vin,
+            year: veh.year,
+            color: veh.color,
+            mileage: veh.mileage,
+            price_cents: veh.price_cents,
+            condition: veh.condition,
+            fuel: veh.fuel,
+            status: veh.status,
+            featured: veh.featured,
+            notes: veh.notes,
+            listed_at: veh.listed_at,
+            location_id: veh.location_id,
+            make_id: model.make_id,
+            model_name: model.name,
+            body_style: model.body_style,
+        },
+    );
+    let with_make = with_model.inner_join(
+        makes,
+        \(row, make) -> row.make_id == make.id,
+        \(row, make) -> {
+            id: row.id,
+            vin: row.vin,
+            year: row.year,
+            color: row.color,
+            mileage: row.mileage,
+            price_cents: row.price_cents,
+            condition: row.condition,
+            fuel: row.fuel,
+            status: row.status,
+            featured: row.featured,
+            notes: row.notes,
+            listed_at: row.listed_at,
+            location_id: row.location_id,
+            make_name: make.name,
+            model_name: row.model_name,
+            body_style: row.body_style,
+        },
+    );
+    with_make.inner_join(
+        locations,
+        \(row, loc) -> row.location_id == loc.id,
+        \(row, loc) -> {
+            id: row.id,
+            vin: row.vin,
+            year: row.year,
+            make: row.make_name,
+            model: row.model_name,
+            body_style: row.body_style,
+            color: row.color,
+            mileage: row.mileage,
+            price_cents: row.price_cents,
+            condition: row.condition,
+            fuel: row.fuel,
+            status: row.status,
+            featured: row.featured,
+            notes: row.notes,
+            listed_at: row.listed_at,
+            location_name: loc.name,
+            location_city: loc.city,
+            location_state: loc.state,
+            location_phone: loc.phone,
+        },
+    )
+}
+
+/// Returns available vehicle counts and price ranges grouped by make for filter sidebars.
+query counts_by_make(location_id: Maybe<int>) {
+    var available_vehicles = vehicles.filter(\row -> row.status == "available");
+    if let loc_id = location_id {
+        available_vehicles = available_vehicles.filter(\row -> row.location_id == loc_id);
+    }
+
+    let joined = available_vehicles
+        .inner_join(
+            models,
+            \(veh, model) -> veh.model_id == model.id,
+            \(veh, model) -> { make_id: model.make_id, price_cents: veh.price_cents },
+        )
+        .inner_join(
+            makes,
+            \(row, make) -> row.make_id == make.id,
+            \(row, make) -> { make: make.name, price_cents: row.price_cents },
+        );
+
+    joined
+        .group_by(:make, \row -> {
+            make: row.make,
+            vehicle_count: count(),
+            min_price_cents: min(row.price_cents),
+            max_price_cents: max(row.price_cents),
+        })
+        .sort(:make asc)
+}
+
+/// Returns available vehicle counts grouped by body style for homepage category tiles.
+query counts_by_body_style() {
+    let available = vehicles.filter(\row -> row.status == "available");
+    let joined = available.inner_join(
+        models,
+        \(veh, model) -> veh.model_id == model.id,
+        \(_veh, model) -> { body_style: model.body_style },
+    );
+
+    joined
+        .group_by(:body_style, \row -> {
+            body_style: row.body_style,
+            vehicle_count: count(),
+        })
+        .sort(:vehicle_count desc, :body_style asc)
+}
+
+/// Optional patch field distinguishing "leave unchanged" from "set to value" (including `unknown`).
+enum Patch<T> {
+    Keep,
+    Set(T),
+}
+
+/// Partial update payload for `update_vehicle`.
+struct VehiclePatch {
+    price_cents: Patch<int>,
+    mileage: Patch<int>,
+    featured: Patch<bool>,
+    notes: Patch<Maybe<text>>,
+}
+
+/// Partially updates a vehicle's editable fields, returning the number of updated rows (0 or 1).
+modify update_vehicle(vehicle_id: text, patch: VehiclePatch) {
+    let (set_price, next_price) = match patch.price_cents {
+        Patch::Keep => (false, 0),
+        Patch::Set(val) => (true, val),
+    };
+    let (set_mileage, next_mileage) = match patch.mileage {
+        Patch::Keep => (false, 0),
+        Patch::Set(val) => (true, val),
+    };
+    let (set_featured, next_featured) = match patch.featured {
+        Patch::Keep => (false, false),
+        Patch::Set(val) => (true, val),
+    };
+    let (set_notes, next_notes) = match patch.notes {
+        Patch::Keep => (false, (unknown : Maybe<text>)),
+        Patch::Set(val) => (true, val),
+    };
+
+    vehicles
+        .filter(\vehicle -> vehicle.id == vehicle_id)
+        .update(\vehicle -> vehicle {
+            price_cents: if set_price { next_price } else { vehicle.price_cents },
+            mileage: if set_mileage { next_mileage } else { vehicle.mileage },
+            featured: if set_featured { next_featured } else { vehicle.featured },
+            notes: if set_notes { next_notes } else { vehicle.notes },
+        })
+}
+
+/// Marks an available or reserved vehicle as sold, returning the number of updated rows (0 or 1).
+modify mark_vehicle_sold(vehicle_id: text) {
+    vehicles
+        .filter(\vehicle ->
+            vehicle.id == vehicle_id
+            && (vehicle.status == "available" || vehicle.status == "reserved")
+        )
+        .update(\vehicle -> vehicle { status: "sold", featured: false })
+}
