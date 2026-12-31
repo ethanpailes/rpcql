@@ -5,7 +5,7 @@ Standalone offline compiler and query test-runner CLI for `rpcql`.
 ## Responsibilities
 
 - **`rpcqlc compile` (`src/main.rs`)**:
-  - Loads a schema from `--ddl` SQL file(s) or `--schema-json` using the chosen `--dialect` (`sqlite`, `postgres`, or `mysql`).
+  - Loads a schema from `--ddl` SQL file(s) or `--schema-json` using the chosen `--dialect` (built-in `sqlite`, `postgres`, `mysql`, or any custom dialect name paired with `--backend <path>` via `src/registry.rs` / `BackendRegistry`).
   - Compiles the entry `.rpcql` file and its transitive module graph offline via `rpcql-compiler::compile_with_loader`.
   - Emits `interface.json` (`--interface-out`, defaulting to stdout), the serialized `CompiledModule` artifact (`--module-out`), and — for PostgreSQL — `CREATE FUNCTION` wrapper SQL (`--pg-sql-out`, optionally content-hash versioned via `--pg-versioned` or placed in a custom `--pg-schema`).
 - **`rpcqlc test` (`src/main.rs`, `src/pg_test.rs`, `src/mysql_test.rs`)**:

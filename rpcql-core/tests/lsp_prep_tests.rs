@@ -54,10 +54,10 @@ fn load_catalog_from_json_validates_format_version() {
 #[test]
 fn mock_dialect_introspection_matches_lookups() {
     let d = MockDialect;
-    for &ty in d.scalar_types() {
+    for ty in d.scalar_types() {
         assert!(d.is_scalar(ty), "missing scalar {ty}");
     }
-    for &fn_name in d.scalar_fn_names() {
+    for fn_name in d.scalar_fn_names() {
         assert!(d.scalar_fn_sig(fn_name).is_some(), "missing fn {fn_name}");
     }
     assert_eq!(d.scalar_fns().len(), d.scalar_fn_names().len());

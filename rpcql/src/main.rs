@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use rpcql::config::{
-    CONFIG_FILE_NAME, Dialect, Lang, LoadedProject, load_project, render_init_template,
+    CONFIG_FILE_NAME, Lang, LoadedProject, load_project, render_init_template,
 };
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -37,6 +37,10 @@ struct Cli {
     /// Path to the `rpcql-gen` code generator binary (defaults to sibling of `rpcql`, then `PATH`).
     #[arg(long = "rpcql-gen", global = true)]
     rpcql_gen: Option<PathBuf>,
+
+    /// Path to an external backend executable speaking the rpcql JSONL protocol (overrides `backend` in `rpcql.toml`).
+    #[arg(long, global = true)]
+    backend: Option<PathBuf>,
 
     #[command(subcommand)]
     command: SubcommandKind,
@@ -95,9 +99,13 @@ struct InitArgs {
     #[arg(default_value = ".")]
     dir: PathBuf,
 
-    /// Target database dialect.
-    #[arg(long, value_enum, default_value_t = Dialect::Postgres)]
-    dialect: Dialect,
+    /// Target database dialect (built-in: `postgres`, `sqlite`, `mysql`, or any custom name with `--backend`).
+    #[arg(long, default_value = "postgres")]
+    dialect: String,
+
+    /// Optional path to an external backend executable written to `rpcql.toml`.
+    #[arg(long)]
+    backend: Option<String>,
 
     /// Target programming language for code generation.
     #[arg(long, value_enum, default_value_t = Lang::Rust)]
@@ -128,12 +136,20 @@ fn main() -> ExitCode {
             cli.config.as_deref(),
             cli.rpcqlc.as_deref(),
             cli.rpcql_gen.as_deref(),
+            cli.backend.as_deref(),
         ),
-        SubcommandKind::Check => run_check(cli.config.as_deref(), cli.rpcqlc.as_deref()),
-        SubcommandKind::Test(args) => run_test(args, cli.config.as_deref(), cli.rpcqlc.as_deref()),
-        SubcommandKind::Explain(args) => {
-            run_explain(args, cli.config.as_deref(), cli.rpcqlc.as_deref())
+        SubcommandKind::Check => {
+            run_check(cli.config.as_deref(), cli.rpcqlc.as_deref(), cli.backend.as_deref())
         }
+        SubcommandKind::Test(args) => {
+            run_test(args, cli.config.as_deref(), cli.rpcqlc.as_deref(), cli.backend.as_deref())
+        }
+        SubcommandKind::Explain(args) => run_explain(
+            args,
+            cli.config.as_deref(),
+            cli.rpcqlc.as_deref(),
+            cli.backend.as_deref(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -164,7 +180,8 @@ fn run_init(args: InitArgs) -> Result<(), String> {
     }
 
     let template = render_init_template(
-        args.dialect,
+        &args.dialect,
+        args.backend.as_deref(),
         args.lang,
         &args.schema,
         args.driver.as_deref(),
@@ -189,7 +206,19 @@ fn run_init(args: InitArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn run_check(explicit_config: Option<&Path>, rpcqlc_override: Option<&Path>) -> Result<(), String> {
+fn push_backend_flag(cmd: &mut Command, project: &LoadedProject, override_bin: Option<&Path>) {
+    if let Some(bin) = override_bin {
+        cmd.arg("--backend").arg(bin);
+    } else if let Some(bin) = project.resolve_backend() {
+        cmd.arg("--backend").arg(bin);
+    }
+}
+
+fn run_check(
+    explicit_config: Option<&Path>,
+    rpcqlc_override: Option<&Path>,
+    backend_override: Option<&Path>,
+) -> Result<(), String> {
     let project = load_project(explicit_config)?;
     let schema_path = resolve_schema(&project)?;
     let entry_path = resolve_entry_file(&project)?;
@@ -205,6 +234,7 @@ fn run_check(explicit_config: Option<&Path>, rpcqlc_override: Option<&Path>) -> 
         .arg("--interface-out")
         .arg(&iface_out);
     push_schema_flag(&mut cmd, &schema_path);
+    push_backend_flag(&mut cmd, &project, backend_override);
 
     let output = cmd.output().map_err(|e| {
         format!(
@@ -225,6 +255,7 @@ fn run_test(
     args: TestArgs,
     explicit_config: Option<&Path>,
     rpcqlc_override: Option<&Path>,
+    backend_override: Option<&Path>,
 ) -> Result<(), String> {
     let project = load_project(explicit_config)?;
     let schema_path = resolve_schema(&project)?;
@@ -237,6 +268,7 @@ fn run_test(
         .args(["--dialect", project.config.dialect.as_str()])
         .arg("--ddl")
         .arg(&schema_path);
+    push_backend_flag(&mut cmd, &project, backend_override);
     if let Some(filter) = &args.filter {
         cmd.arg("--filter").arg(filter);
     }
@@ -259,6 +291,7 @@ fn run_explain(
     args: ExplainArgs,
     explicit_config: Option<&Path>,
     rpcqlc_override: Option<&Path>,
+    backend_override: Option<&Path>,
 ) -> Result<(), String> {
     let project = load_project(explicit_config)?;
     let schema_path = resolve_schema(&project)?;
@@ -271,6 +304,7 @@ fn run_explain(
         .arg(&args.entry)
         .args(["--dialect", project.config.dialect.as_str()]);
     push_schema_flag(&mut cmd, &schema_path);
+    push_backend_flag(&mut cmd, &project, backend_override);
     if let Some(inline_args) = &args.args {
         cmd.arg("--args").arg(inline_args);
     }
@@ -300,6 +334,7 @@ fn run_gen(
     explicit_config: Option<&Path>,
     rpcqlc_override: Option<&Path>,
     rpcql_gen_override: Option<&Path>,
+    backend_override: Option<&Path>,
 ) -> Result<(), String> {
     let project = load_project(explicit_config)?;
     let schema_path = resolve_schema(&project)?;
@@ -313,7 +348,7 @@ fn run_gen(
     let lang = project.config.codegen.lang;
     let ext = lang.file_extension();
     let code_out = project.resolve(&project.config.codegen.out_dir());
-    let sql_out = (project.config.dialect == Dialect::Postgres)
+    let sql_out = (project.config.dialect == "postgres")
         .then(|| project.resolve(&project.config.postgres.sql_out));
 
     let tmp = TempDir::new()?;
@@ -372,6 +407,7 @@ fn run_gen(
         }
     }
     push_schema_flag(&mut cmd, &schema_path);
+    push_backend_flag(&mut cmd, &project, backend_override);
 
     if let Some(driver) = &project.config.codegen.driver {
         cmd.arg("--driver").arg(driver);

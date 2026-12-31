@@ -1,9 +1,12 @@
 use crate::util::{path_to_uri, span_to_range, uri_to_path};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Uri};
-use rpcql::config::{Dialect as ConfigDialect, discover_config_from, load_project_file};
+use rpcql::config::{discover_config_from, load_project_file};
 use rpcql_compiler::semantics::Symbol;
 use rpcql_compiler::{AnalysisOutput, FsModuleLoader, ModuleLoader};
-use rpcql_core::{Catalog, Dialect, LineIndex, MockDialect, load_catalog_from_ddl_files};
+use rpcql_core::{
+    Backend, Catalog, Dialect, LineIndex, MockDialect, SubprocessBackend,
+    load_catalog_from_ddl_files,
+};
 use rpcql_mysql::MysqlDialect;
 use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
@@ -11,18 +14,41 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum DialectKind {
     Sqlite,
     Postgres,
     Mysql,
     Mock,
+    External(Arc<SubprocessBackend>),
+}
+
+impl std::fmt::Debug for DialectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_dialect().name())
+    }
 }
 
 impl DialectKind {
-    pub fn as_dialect(self) -> &'static dyn Dialect {
+    pub fn resolve(name: &str, backend_bin: Option<&Path>) -> Result<Self, String> {
+        if let Some(bin) = backend_bin {
+            return Ok(Self::External(Arc::new(SubprocessBackend::spawn(name, bin)?)));
+        }
+        match name {
+            "sqlite" => Ok(Self::Sqlite),
+            "postgres" => Ok(Self::Postgres),
+            "mysql" => Ok(Self::Mysql),
+            "mock" => Ok(Self::Mock),
+            other => Err(format!(
+                "unknown dialect `{other}` (built-in dialects: sqlite, postgres, mysql; set `backend = \"<path>\"` in `rpcql.toml` for an external backend)"
+            )),
+        }
+    }
+
+    pub fn as_dialect(&self) -> &dyn Dialect {
         static SQLITE: SqliteDialect = SqliteDialect;
         static PG: PgDialect = PgDialect;
         static MYSQL: MysqlDialect = MysqlDialect;
@@ -32,30 +58,18 @@ impl DialectKind {
             Self::Postgres => &PG,
             Self::Mysql => &MYSQL,
             Self::Mock => &MOCK,
+            Self::External(backend) => backend.dialect(),
         }
     }
 
     pub fn analyze_with_loader(
-        self,
+        &self,
         root_path: Vec<String>,
         source: &str,
         loader: &dyn ModuleLoader,
         catalog: &Catalog,
     ) -> AnalysisOutput {
-        match self {
-            Self::Sqlite => {
-                rpcql_compiler::analyze_with_loader(root_path, source, loader, catalog, &SqliteDialect)
-            }
-            Self::Postgres => {
-                rpcql_compiler::analyze_with_loader(root_path, source, loader, catalog, &PgDialect)
-            }
-            Self::Mysql => {
-                rpcql_compiler::analyze_with_loader(root_path, source, loader, catalog, &MysqlDialect)
-            }
-            Self::Mock => {
-                rpcql_compiler::analyze_with_loader(root_path, source, loader, catalog, &MockDialect)
-            }
-        }
+        rpcql_compiler::analyze_with_loader(root_path, source, loader, catalog, self.as_dialect())
     }
 }
 
@@ -82,16 +96,6 @@ impl ModuleLoader for OverlayModuleLoader {
             return false;
         };
         self.open_by_path.contains_key(&file) || fs_loader.module_exists(path)
-    }
-}
-
-impl From<ConfigDialect> for DialectKind {
-    fn from(value: ConfigDialect) -> Self {
-        match value {
-            ConfigDialect::Sqlite => Self::Sqlite,
-            ConfigDialect::Postgres => Self::Postgres,
-            ConfigDialect::Mysql => Self::Mysql,
-        }
     }
 }
 
@@ -231,7 +235,7 @@ impl WorldState {
                 text,
                 line_index,
                 analysis,
-                dialect: anchor.dialect,
+                dialect: anchor.dialect.clone(),
                 catalog: anchor.catalog.clone(),
                 schema_path: anchor.schema_path.clone(),
                 schema_text: anchor.schema_text.clone(),
@@ -449,7 +453,7 @@ impl WorldState {
 
         let entry = &self.projects[&config_path];
         (
-            entry.dialect,
+            entry.dialect.clone(),
             entry.catalog.clone(),
             entry.entry_path.clone(),
             entry.schema_path.clone(),
@@ -494,17 +498,37 @@ fn load_project_entry(config_path: &Path, prev: Option<&ProjectEntry>) -> Projec
             entry_path: prev.and_then(|p| p.entry_path.clone()),
             schema_path: prev.and_then(|p| p.schema_path.clone()),
             schema_mtime: prev.and_then(|p| p.schema_mtime),
-            dialect: prev.map(|p| p.dialect).unwrap_or(DialectKind::Mock),
+            dialect: prev.map(|p| p.dialect.clone()).unwrap_or(DialectKind::Mock),
             catalog: prev.map(|p| p.catalog.clone()).unwrap_or_default(),
             schema_text: prev.and_then(|p| p.schema_text.clone()),
             load_error: Some(err),
         },
         Ok(loaded) => {
-            let dialect = DialectKind::from(loaded.config.dialect);
             let entry_path = Some(loaded.resolve(&loaded.config.entry));
             let schema_path = loaded.resolve(&loaded.config.schema);
             let schema_mtime = file_mtime(&schema_path);
             let schema_text = fs::read_to_string(&schema_path).ok();
+            let backend_bin = loaded.resolve_backend();
+            let dialect = match DialectKind::resolve(
+                &loaded.config.dialect,
+                backend_bin.as_deref(),
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    return ProjectEntry {
+                        config_path: config_path.to_path_buf(),
+                        config_mtime,
+                        entry_path,
+                        schema_path: Some(schema_path),
+                        schema_mtime,
+                        dialect: prev.map(|p| p.dialect.clone()).unwrap_or(DialectKind::Mock),
+                        catalog: prev.map(|p| p.catalog.clone()).unwrap_or_default(),
+                        schema_text: schema_text
+                            .or_else(|| prev.and_then(|p| p.schema_text.clone())),
+                        load_error: Some(err),
+                    };
+                }
+            };
             match load_catalog_from_ddl_files(std::slice::from_ref(&schema_path), dialect.as_dialect())
             {
                 Ok(catalog) => ProjectEntry {

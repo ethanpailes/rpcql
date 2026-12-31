@@ -1,8 +1,9 @@
-use crate::{DialectArg, format_diagnostics, load_catalog_from_paths, mysql_test, pg_test};
+use crate::{format_diagnostics, load_catalog_from_paths, mysql_test, pg_test, registry};
 use clap::Args;
 use mysql::prelude::*;
 use rpcql_core::{
-    CompiledModule, Dialect, ParamBinding, ParamShape, ParamValue, RowCardinality, SqlQuery, Type,
+    CompiledModule, Dialect, ExplainRequest, ParamBinding, ParamShape, ParamValue, RowCardinality,
+    SqlQuery, Type,
 };
 use rpcql_interp::{Interpreter, Value};
 use rpcql_mysql::{MysqlDialect, MysqlRuntime, MysqlScalar};
@@ -20,9 +21,13 @@ pub(crate) struct ExplainArgs {
     /// Qualified `query` or `modify` entry point name (e.g. `inventory::get_vehicle`).
     pub entry: String,
 
-    /// Target database dialect.
-    #[arg(long, value_enum, default_value_t = DialectArg::Sqlite)]
-    pub dialect: DialectArg,
+    /// Target database dialect (built-in: `sqlite`, `postgres`, `mysql`, or any custom name with `--backend`).
+    #[arg(long, default_value = "sqlite")]
+    pub dialect: String,
+
+    /// Path to an external backend executable speaking the rpcql JSONL protocol.
+    #[arg(long)]
+    pub backend: Option<PathBuf>,
 
     /// Path to one or more SQL DDL setup files (e.g. `CREATE TABLE ...`).
     #[arg(long = "ddl", conflicts_with = "schema_json")]
@@ -68,6 +73,7 @@ enum ExplainPlan<S> {
 }
 
 pub(crate) fn run_explain(args: ExplainArgs) -> Result<(), String> {
+    let backend = registry::builtin_registry().resolve(&args.dialect, args.backend.as_deref())?;
     let source = fs::read_to_string(&args.source)
         .map_err(|e| format!("failed to read `{}`: {e}", args.source.display()))?;
     let root_dir = args
@@ -77,135 +83,140 @@ pub(crate) fn run_explain(args: ExplainArgs) -> Result<(), String> {
         .unwrap_or_else(|| std::path::Path::new("."));
     let loader = rpcql_compiler::FsModuleLoader::new(root_dir);
 
+    let catalog = load_catalog_from_paths(&args.ddl, args.schema_json.as_deref(), backend.dialect())?;
+    let output = rpcql_compiler::compile_with_loader(&source, &loader, &catalog, backend.dialect())
+        .map_err(|errs| format_diagnostics(&errs, &loader, &source))?;
+
     let raw_args_json = read_args_json(&args)?;
     let db_url = args
         .db_url
         .or_else(|| std::env::var("RPCQL_DB_URL").ok())
         .or_else(|| std::env::var("DATABASE_URL").ok());
+    let ddl_sql = if !args.ddl.is_empty() {
+        Some(read_ddl_files(&args.ddl)?)
+    } else {
+        None
+    };
 
-    match args.dialect {
-        DialectArg::Sqlite => {
-            let catalog = load_catalog_from_paths(&args.ddl, args.schema_json.as_deref(), &SqliteDialect)?;
-            let output = rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &SqliteDialect)
-                .map_err(|errs| format_diagnostics(&errs, &loader, &source))?;
-            let plan = lower_entry(
-                &output.module,
-                &args.entry,
-                "sqlite",
-                &raw_args_json,
-                &SqliteDialect,
-                &SqliteRuntime,
-                |module, kind, name, named_params, json| {
-                    rpcql_sqlite::decode_args_json(module, kind, name, named_params, json)
-                },
-                format_sqlite_scalar,
-            )?;
-            let explain_lines = if args.sql_only {
-                None
-            } else if let ExplainPlan::Statements(ref stmts) = plan {
-                let ddl_sql = if db_url.is_none() || db_url.as_deref() == Some(":memory:") {
-                    if args.ddl.is_empty() {
-                        return Err(
-                            "running `EXPLAIN` on an in-memory SQLite database requires `--ddl <file>` (or pass `--db-url <path>` or `--sql-only`)"
-                                .to_string(),
-                        );
-                    }
-                    Some(read_ddl_files(&args.ddl)?)
-                } else {
-                    None
-                };
-                let pairs: Vec<(&SqlQuery, &[ParamValue<SqliteScalar>])> = stmts
-                    .iter()
-                    .map(|stmt| (&stmt.sql_query, stmt.params.as_slice()))
-                    .collect();
-                let plans = rpcql_sqlite::explain_query_plans(
-                    db_url.as_deref(),
-                    ddl_sql.as_deref(),
-                    &pairs,
-                )
-                .map_err(|e| format!("SQLite EXPLAIN failed: {e}"))?;
-                Some(plans)
-            } else {
-                None
-            };
-            print_plan(&plan, '?', explain_lines.as_deref());
-        }
-        DialectArg::Postgres => {
-            let catalog = load_catalog_from_paths(&args.ddl, args.schema_json.as_deref(), &PgDialect)?;
-            let output = rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &PgDialect)
-                .map_err(|errs| format_diagnostics(&errs, &loader, &source))?;
-            let plan = lower_entry(
-                &output.module,
-                &args.entry,
-                "postgres",
-                &raw_args_json,
-                &PgDialect,
-                &PgRuntime,
-                |module, kind, name, _named_params, json| match kind {
-                    "query" => {
-                        let query = module
-                            .queries
-                            .iter()
-                            .find(|q| q.name == name)
-                            .ok_or_else(|| format!("unknown query `{name}`"))?;
-                        rpcql_pg::decode_query_args_json(module, query, json)
-                    }
-                    _ => {
-                        let modify = module
-                            .modifications
-                            .iter()
-                            .find(|m| m.name == name)
-                            .ok_or_else(|| format!("unknown modify `{name}`"))?;
-                        rpcql_pg::decode_mod_args_json(module, modify, json)
-                    }
-                },
-                format_pg_scalar,
-            )?;
-            let explain_lines = if args.sql_only {
-                None
-            } else if let ExplainPlan::Statements(ref stmts) = plan {
-                let url = db_url.as_deref().ok_or_else(|| {
-                    "`--db-url <url>` (or `RPCQL_DB_URL` / `DATABASE_URL`) is required to run `EXPLAIN` against PostgreSQL (or pass `--sql-only`)"
-                        .to_string()
-                })?;
-                Some(run_pg_explain(url, stmts)?)
-            } else {
-                None
-            };
-            print_plan(&plan, '$', explain_lines.as_deref());
-        }
-        DialectArg::Mysql => {
-            let catalog = load_catalog_from_paths(&args.ddl, args.schema_json.as_deref(), &MysqlDialect)?;
-            let output = rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &MysqlDialect)
-                .map_err(|errs| format_diagnostics(&errs, &loader, &source))?;
-            let plan = lower_entry(
-                &output.module,
-                &args.entry,
-                "mysql",
-                &raw_args_json,
-                &MysqlDialect,
-                &MysqlRuntime,
-                |module, kind, name, named_params, json| {
-                    rpcql_mysql::runtime::decode_args_json(module, kind, name, named_params, json)
-                },
-                format_mysql_scalar,
-            )?;
-            let explain_lines = if args.sql_only {
-                None
-            } else if let ExplainPlan::Statements(ref stmts) = plan {
-                let url = db_url.as_deref().ok_or_else(|| {
-                    "`--db-url <url>` (or `RPCQL_DB_URL` / `DATABASE_URL`) is required to run `EXPLAIN` against MySQL/MariaDB (or pass `--sql-only`)"
-                        .to_string()
-                })?;
-                Some(run_mysql_explain(url, stmts)?)
-            } else {
-                None
-            };
-            print_plan(&plan, '?', explain_lines.as_deref());
-        }
+    let rendered = backend.explain(ExplainRequest {
+        module: &output.module,
+        entry: &args.entry,
+        args: &raw_args_json,
+        sql_only: args.sql_only,
+        db_url: db_url.as_deref(),
+        ddl_sql: ddl_sql.as_deref(),
+    })?;
+    print!("{rendered}");
+    if !rendered.ends_with('\n') {
+        println!();
     }
-
     Ok(())
+}
+
+pub(crate) fn explain_sqlite(req: ExplainRequest<'_>) -> Result<String, String> {
+    let plan = lower_entry(
+        req.module,
+        req.entry,
+        "sqlite",
+        req.args,
+        &SqliteDialect,
+        &SqliteRuntime,
+        |module, kind, name, named_params, json| {
+            rpcql_sqlite::decode_args_json(module, kind, name, named_params, json)
+        },
+        format_sqlite_scalar,
+    )?;
+    let explain_lines = if req.sql_only {
+        None
+    } else if let ExplainPlan::Statements(ref stmts) = plan {
+        let ddl_sql = if req.db_url.is_none() || req.db_url == Some(":memory:") {
+            Some(req.ddl_sql.ok_or_else(|| {
+                "running `EXPLAIN` on an in-memory SQLite database requires `--ddl <file>` (or pass `--db-url <path>` or `--sql-only`)"
+                    .to_string()
+            })?)
+        } else {
+            None
+        };
+        let pairs: Vec<(&SqlQuery, &[ParamValue<SqliteScalar>])> = stmts
+            .iter()
+            .map(|stmt| (&stmt.sql_query, stmt.params.as_slice()))
+            .collect();
+        let plans = rpcql_sqlite::explain_query_plans(req.db_url, ddl_sql, &pairs)
+            .map_err(|e| format!("SQLite EXPLAIN failed: {e}"))?;
+        Some(plans)
+    } else {
+        None
+    };
+    Ok(format_plan(&plan, '?', explain_lines.as_deref()))
+}
+
+pub(crate) fn explain_pg(req: ExplainRequest<'_>) -> Result<String, String> {
+    let plan = lower_entry(
+        req.module,
+        req.entry,
+        "postgres",
+        req.args,
+        &PgDialect,
+        &PgRuntime,
+        |module, kind, name, _named_params, json| match kind {
+            "query" => {
+                let query = module
+                    .queries
+                    .iter()
+                    .find(|q| q.name == name)
+                    .ok_or_else(|| format!("unknown query `{name}`"))?;
+                rpcql_pg::decode_query_args_json(module, query, json)
+            }
+            _ => {
+                let modify = module
+                    .modifications
+                    .iter()
+                    .find(|m| m.name == name)
+                    .ok_or_else(|| format!("unknown modify `{name}`"))?;
+                rpcql_pg::decode_mod_args_json(module, modify, json)
+            }
+        },
+        format_pg_scalar,
+    )?;
+    let explain_lines = if req.sql_only {
+        None
+    } else if let ExplainPlan::Statements(ref stmts) = plan {
+        let url = req.db_url.ok_or_else(|| {
+            "`--db-url <url>` (or `RPCQL_DB_URL` / `DATABASE_URL`) is required to run `EXPLAIN` against PostgreSQL (or pass `--sql-only`)"
+                .to_string()
+        })?;
+        Some(run_pg_explain(url, stmts)?)
+    } else {
+        None
+    };
+    Ok(format_plan(&plan, '$', explain_lines.as_deref()))
+}
+
+pub(crate) fn explain_mysql(req: ExplainRequest<'_>) -> Result<String, String> {
+    let plan = lower_entry(
+        req.module,
+        req.entry,
+        "mysql",
+        req.args,
+        &MysqlDialect,
+        &MysqlRuntime,
+        |module, kind, name, named_params, json| {
+            rpcql_mysql::runtime::decode_args_json(module, kind, name, named_params, json)
+        },
+        format_mysql_scalar,
+    )?;
+    let explain_lines = if req.sql_only {
+        None
+    } else if let ExplainPlan::Statements(ref stmts) = plan {
+        let url = req.db_url.ok_or_else(|| {
+            "`--db-url <url>` (or `RPCQL_DB_URL` / `DATABASE_URL`) is required to run `EXPLAIN` against MySQL/MariaDB (or pass `--sql-only`)"
+                .to_string()
+        })?;
+        Some(run_mysql_explain(url, stmts)?)
+    } else {
+        None
+    };
+    Ok(format_plan(&plan, '?', explain_lines.as_deref()))
 }
 
 fn read_args_json(args: &ExplainArgs) -> Result<serde_json::Value, String> {
@@ -542,35 +553,42 @@ fn format_table(headers: &[String], rows: &[Vec<String>]) -> Vec<String> {
     lines
 }
 
-fn print_plan<S>(plan: &ExplainPlan<S>, placeholder: char, explain_lines: Option<&[Vec<String>]>) {
+fn format_plan<S>(
+    plan: &ExplainPlan<S>,
+    placeholder: char,
+    explain_lines: Option<&[Vec<String>]>,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
     match plan {
         ExplainPlan::NoSql { header, reason } => {
-            println!("{header}: {reason}");
+            let _ = writeln!(out, "{header}: {reason}");
         }
         ExplainPlan::Statements(stmts) => {
             for (i, stmt) in stmts.iter().enumerate() {
                 if i > 0 {
-                    println!();
+                    out.push('\n');
                 }
-                println!("{}", stmt.label);
-                println!("{}", stmt.sql_query.sql);
+                let _ = writeln!(out, "{}", stmt.label);
+                let _ = writeln!(out, "{}", stmt.sql_query.sql);
                 if stmt.formatted_params.is_empty() {
-                    println!("-- params: (none)");
+                    out.push_str("-- params: (none)\n");
                 } else {
-                    println!("-- params:");
+                    out.push_str("-- params:\n");
                     for (param_idx, val) in stmt.formatted_params.iter().enumerate() {
-                        println!("--   {placeholder}{} = {val}", param_idx + 1);
+                        let _ = writeln!(out, "--   {placeholder}{} = {val}", param_idx + 1);
                     }
                 }
                 if let Some(all_plans) = explain_lines {
-                    println!("-- explain:");
+                    out.push_str("-- explain:\n");
                     for line in &all_plans[i] {
-                        println!("{line}");
+                        let _ = writeln!(out, "{line}");
                     }
                 }
             }
         }
     }
+    out
 }
 
 fn format_bytes(bytes: &[u8]) -> String {

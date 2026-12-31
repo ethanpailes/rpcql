@@ -18,5 +18,5 @@ Language Server Protocol (LSP) server for `.rpcql` files (exposed as both the `r
   - [`rpcql`](../rpcql) (`default-features = false`) — reuses `rpcql.toml` discovery and config parsing.
   - [`rpcql-core`](../rpcql-core) — spans, `LineIndex`, `Catalog`, and `find_ddl_symbol_span`.
   - [`rpcql-compiler`](../rpcql-compiler) — calls `analyze_with_loader` (batch, lossy analysis) with an overlay `ModuleLoader` and reads `SemanticIndex`, tokens, comments, and `ast::Program`.
-  - [`rpcql-sqlite`](../rpcql-sqlite), [`rpcql-pg`](../rpcql-pg), and [`rpcql-mysql`](../rpcql-mysql) — selects the matching `Dialect` to load schemas offline and provide dialect-specific function/type metadata.
+  - [`rpcql-sqlite`](../rpcql-sqlite), [`rpcql-pg`](../rpcql-pg), and [`rpcql-mysql`](../rpcql-mysql) — built-in `Dialect`s for offline schema loading and dialect metadata (when `rpcql.toml` sets `backend = "<path>"`, `rpcql-lsp` instead spawns and caches a `rpcql_core::SubprocessBackend` per workspace).
 - **Used by**: Editors (e.g. Neovim) communicating with the `rpcql-lsp` binary over stdio.

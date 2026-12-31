@@ -743,7 +743,7 @@ fn config_library_discovers_project_from_nested_file_or_dir() {
 
     let loaded = rpcql::config::load_project_from(&nested_file).unwrap();
     assert_eq!(loaded.root, dir.path());
-    assert_eq!(loaded.config.dialect, rpcql::config::Dialect::Postgres);
+    assert_eq!(loaded.config.dialect, "postgres");
     assert_eq!(loaded.resolve(&loaded.config.schema), dir.path().join("db/schema.sql"));
 }
 
@@ -910,4 +910,136 @@ modify rename_item(item_id: int, next_name: Maybe<text>) {
     assert!(!bad_out.status.success());
     let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
     assert!(bad_stderr.contains("inventory::get_item (query)"), "{bad_stderr}");
+}
+
+#[test]
+fn external_jsonl_backend_plugin_works_for_check_capabilities_test_and_explain() {
+    use std::os::unix::fs::PermissionsExt;
+
+    ensure_sibling_tools();
+    let dir = TempDir::new("ext_backend");
+    let driver_path = dir.path().join("mock-backend.py");
+    write_file(
+        &driver_path,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    req_id = req["id"]
+    method = req["method"]
+    params = req.get("params") or {}
+    if method == "info":
+        result = {
+            "protocol_version": 1,
+            "name": "duckmock",
+            "scalar_types": [
+                {"name": "bool", "numeric": False, "orderable": True, "equatable": True},
+                {"name": "int", "numeric": True, "orderable": True, "equatable": True},
+                {"name": "text", "numeric": False, "orderable": True, "equatable": True},
+            ],
+            "int_literal_type": "int",
+            "float_literal_type": "int",
+            "string_literal_type": "text",
+            "scalar_fns": [
+                {"name": "shout", "sig": {"params": [{"Scalar": "text"}], "ret": {"Scalar": "text"}}},
+            ],
+            "capabilities": {
+                "returning": False,
+                "full_outer_join": True,
+                "targeted_on_conflict": True,
+                "framed_ranking_windows": False,
+            },
+        }
+    elif method == "load_ddl":
+        result = {
+            "format_version": 0,
+            "tables": {
+                "items": {
+                    "name": "items",
+                    "columns": {
+                        "id": {"Scalar": "int"},
+                        "name": {"Scalar": "text"},
+                    },
+                }
+            },
+        }
+    elif method == "run_tests":
+        result = {
+            "passed": 1,
+            "failed": 0,
+            "outcomes": [{"full_name": "items_test::s::ok", "error": None}],
+        }
+    elif method == "explain":
+        entry = params["entry"]
+        sql_only = params["sql_only"]
+        result = {
+            "output": f"-- {entry} (duckmock, sql_only={sql_only})\nSELECT id, shout(name) FROM items\n",
+        }
+    elif method == "shutdown":
+        print(json.dumps({"id": req_id, "ok": True, "result": {}}), flush=True)
+        break
+    else:
+        print(json.dumps({"id": req_id, "ok": False, "error": f"unknown method {method}"}), flush=True)
+        continue
+    print(json.dumps({"id": req_id, "ok": True, "result": result}), flush=True)
+"#,
+    );
+    fs::set_permissions(&driver_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    write_file(
+        &dir.path().join("rpcql.toml"),
+        "dialect = \"duckmock\"\nbackend = \"mock-backend.py\"\nschema = \"schema.sql\"\nentry = \"rpcql/queries.rpcql\"\n",
+    );
+    write_file(&dir.path().join("schema.sql"), "-- parsed by duckmock backend\n");
+    write_file(
+        &dir.path().join("rpcql/queries.rpcql"),
+        "query list_items() { schema::items.map(\\row -> { id: row.id, name: shout(row.name) }) }\n",
+    );
+
+    let check_out = run_rpcql(dir.path(), &["check"]);
+    assert!(
+        check_out.status.success(),
+        "check stderr:\n{}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    let test_out = run_rpcql(dir.path(), &["test"]);
+    let test_stdout = String::from_utf8_lossy(&test_out.stdout);
+    assert!(
+        test_out.status.success(),
+        "test stderr:\n{}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    assert!(test_stdout.contains("1 passed; 0 failed"), "{test_stdout}");
+
+    let explain_out = run_rpcql(dir.path(), &["explain", "list_items", "--sql-only"]);
+    let explain_stdout = String::from_utf8_lossy(&explain_out.stdout);
+    assert!(
+        explain_out.status.success(),
+        "explain stderr:\n{}",
+        String::from_utf8_lossy(&explain_out.stderr)
+    );
+    assert!(explain_stdout.contains("duckmock, sql_only=True"), "{explain_stdout}");
+
+    // Capabilities declared false (`returning`, `framed_ranking_windows`) fail at check time.
+    write_file(
+        &dir.path().join("rpcql/queries.rpcql"),
+        concat!(
+            "modify add_item(id: int, name: text) {\n",
+            "    schema::items.insert({ id: id, name: name }).returning(\\r -> { id: r.id })\n",
+            "}\n",
+            "query ranked() {\n",
+            "    schema::items.window(sort(:id asc), rows(..=@), \\r -> { n: row_number() })\n",
+            "}\n",
+        ),
+    );
+    let bad_check = run_rpcql(dir.path(), &["check"]);
+    assert!(!bad_check.status.success(), "expected capability check failure");
+    let bad_stderr = String::from_utf8_lossy(&bad_check.stderr);
+    assert!(bad_stderr.contains("returning"), "{bad_stderr}");
+    assert!(bad_stderr.contains("window frame"), "{bad_stderr}");
 }

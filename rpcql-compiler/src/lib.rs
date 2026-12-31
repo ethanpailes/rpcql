@@ -38,7 +38,7 @@ pub struct AnalysisOutput {
 }
 
 /// Lexes, parses, typechecks, and lowers an rpcql source module against `catalog` and `dialect`.
-pub fn compile<D: Dialect>(
+pub fn compile<D: Dialect + ?Sized>(
     source: &str,
     catalog: &Catalog,
     dialect: &D,
@@ -47,7 +47,7 @@ pub fn compile<D: Dialect>(
 }
 
 /// Compiles `entry_source` and all transitively referenced `.rpcql` modules using `loader`.
-pub fn compile_with_loader<D: Dialect>(
+pub fn compile_with_loader<D: Dialect + ?Sized>(
     entry_source: &str,
     loader: &dyn ModuleLoader,
     catalog: &Catalog,
@@ -65,7 +65,7 @@ pub fn compile_with_loader<D: Dialect>(
 /// Compiles `entry_source`, optional additional test files (`extras`), and all transitive
 /// dependencies into a standalone [`rpcql_core::CompiledTestPlan`] (leaving production
 /// [`CompiledModule`] and `content_hash` unaffected).
-pub fn compile_for_tests<D: Dialect>(
+pub fn compile_for_tests<D: Dialect + ?Sized>(
     entry_source: &str,
     extras: Vec<(ModulePath, String)>,
     loader: &dyn ModuleLoader,
@@ -81,13 +81,13 @@ pub fn compile_for_tests<D: Dialect>(
 
 /// Lossy analysis entrypoint for editor / LSP tooling. Runs lexing, parsing, and typechecking
 /// end-to-end while retaining partial results and an opt-in [`SemanticIndex`].
-pub fn analyze<D: Dialect>(source: &str, catalog: &Catalog, dialect: &D) -> AnalysisOutput {
+pub fn analyze<D: Dialect + ?Sized>(source: &str, catalog: &Catalog, dialect: &D) -> AnalysisOutput {
     analyze_with_loader(Vec::new(), source, &NoopModuleLoader, catalog, dialect)
 }
 
 /// Lossy multi-file analysis entrypoint for editor / LSP tooling.
 /// `root_path` is the module path of `source` (empty `vec![]` for the entry file).
-pub fn analyze_with_loader<D: Dialect>(
+pub fn analyze_with_loader<D: Dialect + ?Sized>(
     root_path: ModulePath,
     source: &str,
     loader: &dyn ModuleLoader,

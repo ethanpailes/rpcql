@@ -36,7 +36,7 @@ pub fn check_and_lower<D: Dialect>(
 }
 
 /// Typechecks and lowers a pre-loaded multi-file [`ModuleGraph`] into one linked [`CompiledModule`].
-pub fn check_graph_and_lower<D: Dialect>(
+pub fn check_graph_and_lower<D: Dialect + ?Sized>(
     graph: &ModuleGraph,
     catalog: &Catalog,
     dialect: &D,
@@ -56,7 +56,7 @@ pub fn check_graph_and_lower<D: Dialect>(
 
 /// Typechecks and lowers a pre-loaded multi-file [`ModuleGraph`] plus all `suite` blocks into a
 /// standalone [`rpcql_core::CompiledTestPlan`].
-pub fn check_graph_for_tests<D: Dialect>(
+pub fn check_graph_for_tests<D: Dialect + ?Sized>(
     graph: &ModuleGraph,
     catalog: &Catalog,
     dialect: &D,
@@ -125,7 +125,7 @@ pub fn check_and_analyze<D: Dialect>(
 }
 
 /// Typechecks a [`ModuleGraph`] while collecting a [`SemanticIndex`] for `graph.root`.
-pub fn check_graph_and_analyze<D: Dialect>(
+pub fn check_graph_and_analyze<D: Dialect + ?Sized>(
     graph: &ModuleGraph,
     catalog: &Catalog,
     dialect: &D,
@@ -279,7 +279,7 @@ enum AggCtx {
     /// Inside `group_by` / `aggregate` projection, outside any aggregate call.
     GroupLevel { keys: BTreeSet<String> },
     /// Inside `window` projection, outside any aggregate or window call.
-    WindowLevel { has_sort: bool },
+    WindowLevel { has_sort: bool, has_frame: bool },
     /// Inside an aggregate or window call argument (nesting forbidden).
     RowLevel,
 }
@@ -290,7 +290,7 @@ struct QueryCtx {
     agg_ctx: Option<AggCtx>,
 }
 
-struct Checker<'a, D: Dialect> {
+struct Checker<'a, D: Dialect + ?Sized> {
     catalog: &'a Catalog,
     dialect: &'a D,
     tctx: TypeCtx,
@@ -358,7 +358,7 @@ struct Checker<'a, D: Dialect> {
     type_param_spans: HashMap<String, Span>,
 }
 
-impl<'a, D: Dialect> Checker<'a, D> {
+impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
     fn new(catalog: &'a Catalog, dialect: &'a D, collect_semantics_for: Option<ModulePath>) -> Self {
         Self {
             catalog,
@@ -5231,12 +5231,13 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     }
                 }
                 let has_sort = !order_by.is_empty();
+                let has_frame = frame.is_some();
                 let row_ty = InfType::Record(row_fields);
                 let (cb_ir, cb_ty) = self.check_query_callback(
                     proj,
                     Some(row_ty),
                     None,
-                    Some(AggCtx::WindowLevel { has_sort }),
+                    Some(AggCtx::WindowLevel { has_sort, has_frame }),
                 );
                 let out_row = self.extract_callback_record_ret(&cb_ty, proj.span, "window");
                 self.make_expr(
@@ -5459,6 +5460,15 @@ impl<'a, D: Dialect> Checker<'a, D> {
             ast::RelOpCall::OnConflict {
                 target, updater, ..
             } => {
+                if !target.is_empty() && !self.dialect.capabilities().targeted_on_conflict {
+                    self.error(
+                        span,
+                        format!(
+                            "dialect `{}` does not support targeted `on_conflict(:col, ...)` columns",
+                            self.dialect.name()
+                        ),
+                    );
+                }
                 let resolved_b = self.tctx.deep_resolve(&bty);
                 match &resolved_b {
                     InfType::Mod(inner)
@@ -5651,7 +5661,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 "inner_join" => self.check_join(JoinKind::Inner, bir, &bty, base.span, args, span),
                 "left_join" => self.check_join(JoinKind::Left, bir, &bty, base.span, args, span),
                 "right_join" => self.check_join(JoinKind::Right, bir, &bty, base.span, args, span),
-                "outer_join" => self.check_join(JoinKind::Outer, bir, &bty, base.span, args, span),
+                "outer_join" => {
+                    if !self.dialect.capabilities().full_outer_join {
+                        self.error(
+                            span,
+                            format!(
+                                "dialect `{}` does not support `outer_join` (FULL OUTER JOIN)",
+                                self.dialect.name()
+                            ),
+                        );
+                    }
+                    self.check_join(JoinKind::Outer, bir, &bty, base.span, args, span)
+                }
                 "cross_join" => self.check_join(JoinKind::Cross, bir, &bty, base.span, args, span),
                 "limit" | "offset" => {
                     if self.expect_rel_any(&bty, base.span, &name.node).is_none() {
@@ -5841,6 +5862,15 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     )
                 }
                 "returning" => {
+                    if !self.dialect.capabilities().returning {
+                        self.error(
+                            span,
+                            format!(
+                                "dialect `{}` does not support `returning` (RETURNING clause)",
+                                self.dialect.name()
+                            ),
+                        );
+                    }
                     if args.len() != 1 {
                         self.error(span, format!("`returning` expects 1 argument, found {}", args.len()));
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
@@ -7075,11 +7105,34 @@ impl<'a, D: Dialect> Checker<'a, D> {
             _ => None,
         } {
             match &qctx.agg_ctx {
-                Some(AggCtx::WindowLevel { has_sort }) => {
+                Some(AggCtx::WindowLevel { has_sort, has_frame }) => {
                     if !has_sort {
                         self.error(
                             name.span,
                             format!("window function `{fname}` requires a `sort(...)` clause in `window`"),
+                        );
+                    }
+                    let is_ranking_or_nav = matches!(
+                        wkind,
+                        rpcql_core::WindowFnKind::RowNumber
+                            | rpcql_core::WindowFnKind::Rank
+                            | rpcql_core::WindowFnKind::DenseRank
+                            | rpcql_core::WindowFnKind::Ntile
+                            | rpcql_core::WindowFnKind::PercentRank
+                            | rpcql_core::WindowFnKind::CumeDist
+                            | rpcql_core::WindowFnKind::Lag
+                            | rpcql_core::WindowFnKind::Lead
+                    );
+                    if *has_frame
+                        && is_ranking_or_nav
+                        && !self.dialect.capabilities().framed_ranking_windows
+                    {
+                        self.error(
+                            name.span,
+                            format!(
+                                "dialect `{}` does not allow an explicit window frame with `{fname}` (chain a separate `.window(...)` without `rows(...)`/`range(...)`)",
+                                self.dialect.name()
+                            ),
                         );
                     }
                 }

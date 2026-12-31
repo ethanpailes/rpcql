@@ -30,23 +30,6 @@ enum LangArg {
     TypeScript,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum DialectArg {
-    Sqlite,
-    Postgres,
-    Mysql,
-}
-
-impl DialectArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Sqlite => "sqlite",
-            Self::Postgres => "postgres",
-            Self::Mysql => "mysql",
-        }
-    }
-}
-
 #[derive(Parser)]
 #[command(
     name = "rpcql-gen",
@@ -70,8 +53,12 @@ struct Cli {
     lang: LangArg,
 
     /// Target database dialect (passed to `rpcqlc` and selects the generated client flavor).
-    #[arg(long, value_enum)]
-    dialect: Option<DialectArg>,
+    #[arg(long)]
+    dialect: Option<String>,
+
+    /// Path to an external backend executable (passed through to `rpcqlc --backend`).
+    #[arg(long)]
+    backend: Option<PathBuf>,
 
     /// Target database driver (e.g. `rusqlite`/`rpcql-sqlite`; `tokio-postgres`/`postgres`/`sqlx`; `pgx`/`database-sql`; `psycopg`/`psycopg-async`; `jdbc`; `pg`).
     #[arg(long)]
@@ -170,6 +157,7 @@ fn run(cli: Cli) -> Result<(), String> {
             .ok_or_else(|| "expected `.rpcql` source path or `--interface-json`".to_string())?;
         let dialect = cli
             .dialect
+            .as_deref()
             .ok_or_else(|| "`--dialect` is required when compiling from `.rpcql` source".to_string())?;
         let (iface_raw, mod_raw) = invoke_rpcqlc(&cli, source, dialect)?;
         let stem = source
@@ -188,12 +176,11 @@ fn run(cli: Cli) -> Result<(), String> {
             interface.format_version
         ));
     }
-    if let Some(flag_dialect) = cli.dialect
-        && flag_dialect.as_str() != interface.dialect
+    if let Some(flag_dialect) = cli.dialect.as_deref()
+        && flag_dialect != interface.dialect
     {
         return Err(format!(
-            "`--dialect {}` does not match interface.json dialect `{}`",
-            flag_dialect.as_str(),
+            "`--dialect {flag_dialect}` does not match interface.json dialect `{}`",
             interface.dialect
         ));
     }
@@ -341,20 +328,24 @@ impl Drop for TempDir {
 fn invoke_rpcqlc(
     cli: &Cli,
     source: &Path,
-    dialect: DialectArg,
+    dialect: &str,
 ) -> Result<(String, Option<String>), String> {
     let tmp = TempDir::new()?;
     let iface_path = tmp.0.join("interface.json");
     let mod_path = tmp.0.join("module.rpcqlc");
+    let needs_module = matches!(dialect, "sqlite" | "mysql");
 
     let mut cmd = Command::new(&cli.rpcqlc);
     cmd.arg("compile")
         .arg(source)
-        .args(["--dialect", dialect.as_str()])
+        .args(["--dialect", dialect])
         .arg("--interface-out")
         .arg(&iface_path);
 
-    if matches!(dialect, DialectArg::Sqlite | DialectArg::Mysql) {
+    if let Some(backend) = &cli.backend {
+        cmd.arg("--backend").arg(backend);
+    }
+    if needs_module {
         cmd.arg("--module-out").arg(&mod_path);
     }
     for ddl in &cli.ddl {
@@ -396,7 +387,7 @@ fn invoke_rpcqlc(
 
     let iface_raw = fs::read_to_string(&iface_path)
         .map_err(|e| format!("failed to read `rpcqlc` output `{}`: {e}", iface_path.display()))?;
-    let mod_raw = if matches!(dialect, DialectArg::Sqlite | DialectArg::Mysql) {
+    let mod_raw = if needs_module {
         Some(fs::read_to_string(&mod_path).map_err(|e| {
             format!("failed to read `rpcqlc` module `{}`: {e}", mod_path.display())
         })?)

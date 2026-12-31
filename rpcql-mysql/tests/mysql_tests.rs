@@ -121,20 +121,12 @@ modify insert_item(name: text, data: Maybe<blob>) {
     items.insert({ name: name, data: data })
 }
 
-modify insert_returning(name: text) {
-    items.insert({ name: name }).returning(\r -> { id: r.id })
-}
-
 modify patch_item(id: int, new_name: Maybe<text>) {
     var updater: \ItemRow -> ItemRow = \r -> r;
     if let n = new_name {
         updater = \r -> r { name: n };
     }
     items.filter(\r -> r.id == id).update(updater)
-}
-
-query full_join() {
-    items.outer_join(items, \(a, b) -> a.id == b.id, \(a, b) -> { id: a.id })
 }
 "#;
     let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -174,15 +166,13 @@ query full_join() {
         .unwrap();
     assert_eq!(upd.sql, "UPDATE `items` SET `name` = ? WHERE ((`items`.`id` = ?))");
 
-    let ret_err = planner
-        .plan_mod_json(&compiled.module, "insert_returning", &json!(["x"]))
-        .unwrap_err();
-    assert!(ret_err.to_string().contains("RETURNING"));
+    let ret_src = "import schema::items;\nmodify insert_returning(name: text) { items.insert({ name: name }).returning(\\r -> { id: r.id }) }\n";
+    let ret_errs = rpcql_compiler::compile(ret_src, &catalog, &MysqlDialect).unwrap_err();
+    assert!(ret_errs.iter().any(|d| d.message.contains("RETURNING")), "{ret_errs:?}");
 
-    let join_err = planner
-        .plan_query_json(&compiled.module, "full_join", &json!([]))
-        .unwrap_err();
-    assert!(join_err.to_string().contains("FULL OUTER JOIN"));
+    let join_src = "import schema::items;\nquery full_join() { items.outer_join(items, \\(a, b) -> a.id == b.id, \\(a, b) -> { id: a.id }) }\n";
+    let join_errs = rpcql_compiler::compile(join_src, &catalog, &MysqlDialect).unwrap_err();
+    assert!(join_errs.iter().any(|d| d.message.contains("FULL OUTER JOIN")), "{join_errs:?}");
 }
 
 #[test]
@@ -243,14 +233,6 @@ fn plans_delete_and_on_conflict_and_rejects_targeted_conflict() {
                 .insert({ id: id, sku: sku, name: name, qty: qty })
                 .on_conflict(\(e, x) -> e { name: x.name, qty: e.qty + x.qty })
         }
-        modify targeted(id: int, sku: text, name: text, qty: int) {
-            items
-                .insert({ id: id, sku: sku, name: name, qty: qty })
-                .on_conflict(:sku, \(e, x) -> e { name: x.name })
-        }
-        modify del_ret(id: int) {
-            items.filter(\r -> r.id == id).delete().returning(\r -> { id: r.id })
-        }
     "#;
     let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
     let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
@@ -276,15 +258,13 @@ fn plans_delete_and_on_conflict_and_rejects_targeted_conflict() {
     assert!(up.sql.contains("VALUES(`name`)"), "{}", up.sql);
     assert!(up.sql.contains("VALUES(`qty`)"), "{}", up.sql);
 
-    let err = planner
-        .plan_mod_json(&compiled.module, "targeted", &json!([1, "A", "Item", 2]))
-        .unwrap_err();
-    assert!(err.to_string().contains("column-targeted"), "{err}");
+    let targeted_src = "import schema::items;\nmodify targeted(id: int, sku: text, name: text, qty: int) { items.insert({ id: id, sku: sku, name: name, qty: qty }).on_conflict(:sku, \\(e, x) -> e { name: x.name }) }\n";
+    let errs = rpcql_compiler::compile(targeted_src, &catalog, &MysqlDialect).unwrap_err();
+    assert!(errs.iter().any(|d| d.message.contains("targeted")), "{errs:?}");
 
-    let err_ret = planner
-        .plan_mod_json(&compiled.module, "del_ret", &json!([1]))
-        .unwrap_err();
-    assert!(err_ret.to_string().to_lowercase().contains("returning"), "{err_ret}");
+    let del_ret_src = "import schema::items;\nmodify del_ret(id: int) { items.filter(\\r -> r.id == id).delete().returning(\\r -> { id: r.id }) }\n";
+    let errs_ret = rpcql_compiler::compile(del_ret_src, &catalog, &MysqlDialect).unwrap_err();
+    assert!(errs_ret.iter().any(|d| d.message.to_lowercase().contains("returning")), "{errs_ret:?}");
 }
 
 #[test]
@@ -422,8 +402,10 @@ fn lowers_window_functions_and_range_offset_order_by_for_mysql() {
     let src = r#"
 query q() {
     schema::sales
-        .window(partition(:grp), sort(:day desc unknowns_last), rows(..=@-1), \s -> s {
+        .window(partition(:grp), sort(:day desc unknowns_last), \s -> s {
             rn: row_number(),
+        })
+        .window(partition(:grp), sort(:day desc unknowns_last), rows(..=@-1), \s -> s {
             prior: sum(s.amount),
         })
         .window(sort(:day asc), range(@-7..=@), \s -> {

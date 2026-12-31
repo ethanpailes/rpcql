@@ -17,8 +17,17 @@ impl Dialect for MysqlDialect {
         self.scalar_types().contains(&name)
     }
 
-    fn scalar_types(&self) -> &[&str] {
-        &[
+    fn capabilities(&self) -> rpcql_core::Capabilities {
+        rpcql_core::Capabilities {
+            returning: false,
+            full_outer_join: false,
+            targeted_on_conflict: false,
+            framed_ranking_windows: false,
+        }
+    }
+
+    fn scalar_types(&self) -> Vec<&str> {
+        vec![
             "bool",
             "int",
             "float8",
@@ -121,8 +130,8 @@ impl Dialect for MysqlDialect {
         }
     }
 
-    fn scalar_fn_names(&self) -> &[&str] {
-        &[
+    fn scalar_fn_names(&self) -> Vec<&str> {
+        vec![
             "lower",
             "upper",
             "trim",

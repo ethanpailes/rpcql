@@ -15,51 +15,66 @@ pub struct Config {
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TypeScriptConfig {
     pub client_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    #[allow(dead_code)]
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct KotlinConfig {
     pub client_name: Option<String>,
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    #[allow(dead_code)]
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct JavaConfig {
     pub client_name: Option<String>,
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    #[allow(dead_code)]
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PythonConfig {
     pub client_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    #[allow(dead_code)]
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct GoConfig {
     pub client_name: Option<String>,
     pub package_name: Option<String>,
     pub postgres: DialectTypesConfig,
     pub sqlite: DialectTypesConfig,
     pub mysql: DialectTypesConfig,
+    #[allow(dead_code)]
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -70,12 +85,15 @@ pub struct DialectTypesConfig {
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RustConfig {
     pub client_name: Option<String>,
     pub postgres: RustDialectConfig,
     pub sqlite: RustDialectConfig,
     pub mysql: RustDialectConfig,
+    #[allow(dead_code)]
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, RustDialectConfig>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

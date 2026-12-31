@@ -4,7 +4,7 @@ Top-level project orchestrator CLI (and small configuration library) for working
 
 ## Responsibilities
 
-- **Project configuration (`src/config.rs`, library target)**: Discovers and parses `rpcql.toml` (`dialect`, `schema`, `entry`, `[codegen]`, PostgreSQL wrapper options) from a directory or nested file path.
+- **Project configuration (`src/config.rs`, library target)**: Discovers and parses `rpcql.toml` (`dialect` string, optional `backend` executable path for external JSONL drivers, `schema`, `entry`, `[codegen]`, PostgreSQL wrapper options) from a directory or nested file path.
 - **Project CLI (`src/main.rs`, gated behind the default `cli` feature)**:
   - `rpcql init` — scaffolds `rpcql.toml` and `rpcql/queries.rpcql`.
   - `rpcql gen` (and `--check`) — compiles the entry module graph and generates typed client code into a staged output tree (plus PostgreSQL `CREATE FUNCTION` wrapper SQL when configured), removing stale generated files while refusing to overwrite handwritten files.

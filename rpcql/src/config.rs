@@ -8,25 +8,6 @@ pub const CONFIG_FILE_NAME: &str = "rpcql.toml";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "lowercase")]
-pub enum Dialect {
-    Postgres,
-    Sqlite,
-    Mysql,
-}
-
-impl Dialect {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Postgres => "postgres",
-            Self::Sqlite => "sqlite",
-            Self::Mysql => "mysql",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
-#[serde(rename_all = "lowercase")]
 pub enum Lang {
     Rust,
     Go,
@@ -75,7 +56,10 @@ impl Lang {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
-    pub dialect: Dialect,
+    pub dialect: String,
+    /// Optional path to an external backend executable speaking the rpcql JSONL protocol.
+    #[serde(default)]
+    pub backend: Option<PathBuf>,
     #[serde(default = "default_schema")]
     pub schema: PathBuf,
     #[serde(default = "default_entry")]
@@ -141,69 +125,63 @@ impl CodegenConfig {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RustCodegenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
-    pub postgres: DialectTypesConfig,
-    pub sqlite: DialectTypesConfig,
-    pub mysql: DialectTypesConfig,
+    #[serde(flatten)]
+    pub dialects: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct GoCodegenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
-    pub postgres: DialectTypesConfig,
-    pub sqlite: DialectTypesConfig,
-    pub mysql: DialectTypesConfig,
+    #[serde(flatten)]
+    pub dialects: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PythonCodegenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
-    pub postgres: DialectTypesConfig,
-    pub sqlite: DialectTypesConfig,
-    pub mysql: DialectTypesConfig,
+    #[serde(flatten)]
+    pub dialects: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct JavaCodegenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
-    pub postgres: DialectTypesConfig,
-    pub sqlite: DialectTypesConfig,
-    pub mysql: DialectTypesConfig,
+    #[serde(flatten)]
+    pub dialects: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct KotlinCodegenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
-    pub postgres: DialectTypesConfig,
-    pub sqlite: DialectTypesConfig,
-    pub mysql: DialectTypesConfig,
+    #[serde(flatten)]
+    pub dialects: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TypeScriptCodegenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
-    pub postgres: DialectTypesConfig,
-    pub sqlite: DialectTypesConfig,
-    pub mysql: DialectTypesConfig,
+    #[serde(flatten)]
+    pub dialects: BTreeMap<String, DialectTypesConfig>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -252,6 +230,10 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
+    pub fn resolve_backend(&self) -> Option<PathBuf> {
+        self.config.backend.as_deref().map(|p| self.resolve(p))
+    }
+
     pub fn resolve(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_path_buf()
@@ -328,76 +310,85 @@ fn discover_config() -> Result<PathBuf, String> {
 }
 
 pub fn render_init_template(
-    dialect: Dialect,
+    dialect: &str,
+    backend: Option<&str>,
     lang: Lang,
     schema: &str,
     driver: Option<&str>,
 ) -> String {
     let schema_lit = toml::Value::String(schema.to_string()).to_string();
+    let dialect_lit = toml::Value::String(dialect.to_string()).to_string();
+    let backend_line = match backend {
+        Some(path) => format!("backend = {}\n", toml::Value::String(path.to_string())),
+        None => String::new(),
+    };
     let driver_line = match driver {
         Some(d) => format!("driver = {}", toml::Value::String(d.to_string())),
         None => match (lang, dialect) {
-            (Lang::Rust, Dialect::Postgres) => {
+            (Lang::Rust, "postgres") => {
                 "# driver = \"tokio-postgres\" # options: tokio-postgres, postgres, sqlx".to_string()
             }
-            (Lang::Rust, Dialect::Sqlite) => "# driver = \"rusqlite\"".to_string(),
-            (Lang::Go, Dialect::Postgres) => {
+            (Lang::Rust, "sqlite") => "# driver = \"rusqlite\"".to_string(),
+            (Lang::Go, "postgres") => {
                 "# driver = \"pgx\" # options: pgx, database-sql".to_string()
             }
-            (Lang::Go, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
-            (Lang::Python, Dialect::Postgres) => {
+            (Lang::Go, "sqlite") => "# driver = \"rpcql-sqlite\"".to_string(),
+            (Lang::Python, "postgres") => {
                 "# driver = \"psycopg\" # options: psycopg, psycopg-async".to_string()
             }
-            (Lang::Python, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
-            (Lang::Java, Dialect::Postgres) => "# driver = \"jdbc\"".to_string(),
-            (Lang::Java, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
-            (Lang::Kotlin, Dialect::Postgres) => "# driver = \"jdbc\"".to_string(),
-            (Lang::Kotlin, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
-            (Lang::TypeScript, Dialect::Postgres) => "# driver = \"pg\"".to_string(),
-            (Lang::TypeScript, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
-            (Lang::Rust, Dialect::Mysql) => "# driver = \"rpcql-mysql\"".to_string(),
-            (Lang::Go, Dialect::Mysql) => "# driver = \"database-sql\"".to_string(),
-            (Lang::Python, Dialect::Mysql) => "# driver = \"dbapi\"".to_string(),
-            (Lang::Java, Dialect::Mysql) => "# driver = \"jdbc\"".to_string(),
-            (Lang::Kotlin, Dialect::Mysql) => "# driver = \"jdbc\"".to_string(),
-            (Lang::TypeScript, Dialect::Mysql) => "# driver = \"mysql2\"".to_string(),
+            (Lang::Python, "sqlite") => "# driver = \"rpcql-sqlite\"".to_string(),
+            (Lang::Java, "postgres") => "# driver = \"jdbc\"".to_string(),
+            (Lang::Java, "sqlite") => "# driver = \"rpcql-sqlite\"".to_string(),
+            (Lang::Kotlin, "postgres") => "# driver = \"jdbc\"".to_string(),
+            (Lang::Kotlin, "sqlite") => "# driver = \"rpcql-sqlite\"".to_string(),
+            (Lang::TypeScript, "postgres") => "# driver = \"pg\"".to_string(),
+            (Lang::TypeScript, "sqlite") => "# driver = \"rpcql-sqlite\"".to_string(),
+            (Lang::Rust, "mysql") => "# driver = \"rpcql-mysql\"".to_string(),
+            (Lang::Go, "mysql") => "# driver = \"database-sql\"".to_string(),
+            (Lang::Python, "mysql") => "# driver = \"dbapi\"".to_string(),
+            (Lang::Java, "mysql") => "# driver = \"jdbc\"".to_string(),
+            (Lang::Kotlin, "mysql") => "# driver = \"jdbc\"".to_string(),
+            (Lang::TypeScript, "mysql") => "# driver = \"mysql2\"".to_string(),
+            _ => "# driver = \"...\"".to_string(),
         },
     };
-    let postgres_section = match dialect {
-        Dialect::Postgres => "\
+    let postgres_section = if dialect == "postgres" {
+        "\
 [postgres]
 sql_out = \"rpcql/sql\"
 versioned = true
 
-",
-        Dialect::Sqlite | Dialect::Mysql => "",
+"
+    } else {
+        ""
     };
 
     let example_type = match (lang, dialect) {
-        (Lang::Rust, Dialect::Postgres) => "uuid = \"uuid::Uuid\"",
-        (Lang::Rust, Dialect::Sqlite) => "blob = \"bytes::Bytes\"",
-        (Lang::Go, Dialect::Postgres) => "uuid = \"github.com/google/uuid.UUID\"",
-        (Lang::Go, Dialect::Sqlite) => "text = \"string\"",
-        (Lang::Python, Dialect::Postgres) => "uuid = \"uuid.UUID\"",
-        (Lang::Python, Dialect::Sqlite) => "text = \"str\"",
-        (Lang::Java, Dialect::Postgres) => "uuid = \"java.util.UUID\"",
-        (Lang::Java, Dialect::Sqlite) => "text = \"String\"",
-        (Lang::Kotlin, Dialect::Postgres) => "uuid = \"java.util.UUID\"",
-        (Lang::Kotlin, Dialect::Sqlite) => "text = \"String\"",
-        (Lang::TypeScript, Dialect::Postgres) => "int = \"bigint\"",
-        (Lang::TypeScript, Dialect::Sqlite) => "int = \"bigint\"",
-        (Lang::Rust, Dialect::Mysql) => "blob = \"Vec<u8>\"",
-        (Lang::Go, Dialect::Mysql) => "text = \"string\"",
-        (Lang::Python, Dialect::Mysql) => "text = \"str\"",
-        (Lang::Java, Dialect::Mysql) => "text = \"String\"",
-        (Lang::Kotlin, Dialect::Mysql) => "text = \"String\"",
-        (Lang::TypeScript, Dialect::Mysql) => "int = \"bigint\"",
+        (Lang::Rust, "postgres") => "uuid = \"uuid::Uuid\"",
+        (Lang::Rust, "sqlite") => "blob = \"bytes::Bytes\"",
+        (Lang::Go, "postgres") => "uuid = \"github.com/google/uuid.UUID\"",
+        (Lang::Go, "sqlite") => "text = \"string\"",
+        (Lang::Python, "postgres") => "uuid = \"uuid.UUID\"",
+        (Lang::Python, "sqlite") => "text = \"str\"",
+        (Lang::Java, "postgres") => "uuid = \"java.util.UUID\"",
+        (Lang::Java, "sqlite") => "text = \"String\"",
+        (Lang::Kotlin, "postgres") => "uuid = \"java.util.UUID\"",
+        (Lang::Kotlin, "sqlite") => "text = \"String\"",
+        (Lang::TypeScript, "postgres") => "int = \"bigint\"",
+        (Lang::TypeScript, "sqlite") => "int = \"bigint\"",
+        (Lang::Rust, "mysql") => "blob = \"Vec<u8>\"",
+        (Lang::Go, "mysql") => "text = \"string\"",
+        (Lang::Python, "mysql") => "text = \"str\"",
+        (Lang::Java, "mysql") => "text = \"String\"",
+        (Lang::Kotlin, "mysql") => "text = \"String\"",
+        (Lang::TypeScript, "mysql") => "int = \"bigint\"",
+        _ => "text = \"...\"",
     };
 
     format!(
         "\
-dialect = \"{dialect}\"
-schema = {schema_lit}
+dialect = {dialect_lit}
+{backend_line}schema = {schema_lit}
 entry = \"rpcql/queries.rpcql\"
 
 {postgres_section}[codegen]
@@ -411,7 +402,6 @@ lang = \"{lang}\"
 # [codegen.{lang}.{dialect}.types]
 # {example_type}
 ",
-        dialect = dialect.as_str(),
         lang = lang.as_str(),
         default_out = lang.default_out_dir(),
     )

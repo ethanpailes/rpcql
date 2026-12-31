@@ -2,10 +2,39 @@ use crate::catalog::Catalog;
 use crate::ir::{ModPlan, ParamValue, RelGraph};
 use crate::ops::{BinOp, Literal, UnOp};
 use crate::types::{ScalarType, Type};
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Compile-time SQL/relational feature flags declared by a [`Dialect`].
+///
+/// Defaults to `true` for all flags so existing dialects keep their behavior unless they
+/// explicitly opt out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    /// Supports `.returning(...)` on `insert` / `update` / `delete`.
+    pub returning: bool,
+    /// Supports `.outer_join(...)` (`FULL OUTER JOIN`).
+    pub full_outer_join: bool,
+    /// Supports explicit conflict target columns in `.on_conflict(:col, ...)`.
+    pub targeted_on_conflict: bool,
+    /// Supports explicit `rows(...)` / `range(...)` frames alongside ranking/navigation window functions.
+    pub framed_ranking_windows: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            returning: true,
+            full_outer_join: true,
+            targeted_on_conflict: true,
+            framed_ranking_windows: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FnSig {
     pub params: Vec<Type>,
     pub ret: Type,
@@ -24,7 +53,7 @@ impl std::error::Error for DialectError {}
 
 /// Runtime shape of a bound parameter passed into `Dialect::lower_to_sql`
 /// (allows dialects without native array params, such as SQLite, to expand `in` lists).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParamShape {
     Scalar,
     List(usize),
@@ -40,13 +69,13 @@ impl ParamShape {
 }
 
 /// Maps a positional SQL placeholder in `SqlQuery` back to `Vec<ParamValue<S>>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParamBinding {
     Whole(usize),
     ListElem { param: usize, index: usize },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlQuery {
     pub sql: String,
     pub param_bindings: Vec<ParamBinding>,
@@ -59,9 +88,14 @@ pub trait Dialect {
     /// Returns true if `name` is a recognized scalar type for this engine.
     fn is_scalar(&self, name: &str) -> bool;
 
+    /// Compile-time feature capabilities supported by this engine.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
     /// Returns all recognized scalar type names for this engine (for completions/introspection).
-    fn scalar_types(&self) -> &[&str] {
-        &[]
+    fn scalar_types(&self) -> Vec<&str> {
+        Vec::new()
     }
 
     fn is_numeric(&self, ty: &ScalarType) -> bool;
@@ -104,15 +138,15 @@ pub trait Dialect {
     fn scalar_fn_sig(&self, name: &str) -> Option<FnSig>;
 
     /// Returns all host-engine scalar function names callable inside `qexpr`.
-    fn scalar_fn_names(&self) -> &[&str] {
-        &[]
+    fn scalar_fn_names(&self) -> Vec<&str> {
+        Vec::new()
     }
 
     /// Returns all host-engine scalar functions and their signatures.
     fn scalar_fns(&self) -> Vec<(&str, FnSig)> {
         self.scalar_fn_names()
-            .iter()
-            .filter_map(|&name| self.scalar_fn_sig(name).map(|sig| (name, sig)))
+            .into_iter()
+            .filter_map(|name| self.scalar_fn_sig(name).map(|sig| (name, sig)))
             .collect()
     }
 
@@ -175,8 +209,8 @@ impl Dialect for MockDialect {
         self.scalar_types().contains(&name)
     }
 
-    fn scalar_types(&self) -> &[&str] {
-        &[
+    fn scalar_types(&self) -> Vec<&str> {
+        vec![
             "bool",
             "int",
             "int64",
@@ -233,8 +267,8 @@ impl Dialect for MockDialect {
         }
     }
 
-    fn scalar_fn_names(&self) -> &[&str] {
-        &["lower", "upper", "trim", "like", "abs", "now"]
+    fn scalar_fn_names(&self) -> Vec<&str> {
+        vec!["lower", "upper", "trim", "like", "abs", "now"]
     }
 
     fn load_schema_ddl(&self, _ddl: &str) -> Result<Catalog, DialectError> {

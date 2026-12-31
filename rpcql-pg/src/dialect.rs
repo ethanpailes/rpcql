@@ -17,8 +17,8 @@ impl Dialect for PgDialect {
         self.scalar_types().contains(&name)
     }
 
-    fn scalar_types(&self) -> &[&str] {
-        &[
+    fn scalar_types(&self) -> Vec<&str> {
+        vec![
             "bool",
             "int",
             "float8",
@@ -126,8 +126,8 @@ impl Dialect for PgDialect {
         }
     }
 
-    fn scalar_fn_names(&self) -> &[&str] {
-        &[
+    fn scalar_fn_names(&self) -> Vec<&str> {
+        vec![
             "lower",
             "upper",
             "trim",

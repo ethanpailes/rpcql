@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod catalog;
 pub mod dialect;
 pub mod hash;
@@ -8,6 +9,10 @@ pub mod prune;
 pub mod span;
 pub mod types;
 
+pub use backend::{
+    BACKEND_PROTOCOL_VERSION, Backend, BackendRegistry, DialectInfo, EmittedArtifact,
+    ExplainRequest, NamedFnSig, ScalarTypeInfo, SubprocessBackend, TestCaseOutcome, TestSummary,
+};
 pub use catalog::{
     find_ddl_symbol_span, load_catalog_from_ddl_files, load_catalog_from_json,
     load_catalog_from_json_file, Catalog, SchemaMismatch, SchemaMismatchError, TableSchema,
@@ -15,7 +20,8 @@ pub use catalog::{
 };
 pub use hash::sha256_hex;
 pub use dialect::{
-    Dialect, DialectError, FnSig, HostRuntime, MockDialect, ParamBinding, ParamShape, SqlQuery,
+    Capabilities, Dialect, DialectError, FnSig, HostRuntime, MockDialect, ParamBinding, ParamShape,
+    SqlQuery,
 };
 pub use interface::{
     qualify_name, InterfaceEnum, InterfaceField, InterfaceMod, InterfaceModReturn, InterfaceQuery,

@@ -1418,7 +1418,7 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
             });
         }
     }
-    for &scalar in doc.dialect.as_dialect().scalar_types() {
+    for scalar in doc.dialect.as_dialect().scalar_types() {
         if seen.insert(scalar.to_string()) {
             items.push(CompletionItem {
                 label: scalar.to_string(),

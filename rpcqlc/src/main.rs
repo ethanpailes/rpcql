@@ -1,14 +1,12 @@
 mod explain;
 mod mysql_test;
 mod pg_test;
+mod registry;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use rpcql_core::{
     Catalog, Dialect, load_catalog_from_ddl_files, load_catalog_from_json_file,
 };
-use rpcql_mysql::MysqlDialect;
-use rpcql_pg::PgDialect;
-use rpcql_sqlite::SqliteDialect;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,9 +33,13 @@ struct TestArgs {
     /// Path to the entry `.rpcql` source file (all sibling/nested `.rpcql` files are also discovered).
     source: PathBuf,
 
-    /// Target database dialect.
-    #[arg(long, value_enum, default_value_t = DialectArg::Sqlite)]
-    dialect: DialectArg,
+    /// Target database dialect (built-in: `sqlite`, `postgres`, `mysql`, or any custom name with `--backend`).
+    #[arg(long, default_value = "sqlite")]
+    dialect: String,
+
+    /// Path to an external backend executable speaking the rpcql JSONL protocol.
+    #[arg(long)]
+    backend: Option<PathBuf>,
 
     /// Path to one or more SQL DDL setup files (e.g. `CREATE TABLE ...`).
     #[arg(long = "ddl", required = true)]
@@ -52,21 +54,18 @@ struct TestArgs {
     db_url: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum DialectArg {
-    Sqlite,
-    Postgres,
-    Mysql,
-}
-
 #[derive(Args)]
 struct CompileArgs {
     /// Path to the input `.rpcql` source file.
     source: PathBuf,
 
-    /// Target database dialect.
-    #[arg(long, value_enum, default_value_t = DialectArg::Sqlite)]
-    dialect: DialectArg,
+    /// Target database dialect (built-in: `sqlite`, `postgres`, `mysql`, or any custom name with `--backend`).
+    #[arg(long, default_value = "sqlite")]
+    dialect: String,
+
+    /// Path to an external backend executable speaking the rpcql JSONL protocol.
+    #[arg(long)]
+    backend: Option<PathBuf>,
 
     /// Path to one or more SQL DDL setup files (e.g. `CREATE TABLE ...`).
     #[arg(long = "ddl", conflicts_with = "schema_json")]
@@ -170,10 +169,11 @@ pub(crate) fn format_diagnostics(
 }
 
 fn run_compile(args: CompileArgs) -> Result<(), String> {
-    if args.pg_sql_out.is_some() && args.dialect != DialectArg::Postgres {
+    if args.pg_sql_out.is_some() && args.dialect != "postgres" {
         return Err("`--pg-sql-out` can only be used with `--dialect postgres`".to_string());
     }
 
+    let backend = registry::builtin_registry().resolve(&args.dialect, args.backend.as_deref())?;
     let source = fs::read_to_string(&args.source)
         .map_err(|e| format!("failed to read `{}`: {e}", args.source.display()))?;
     let root_dir = args
@@ -183,35 +183,9 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
         .unwrap_or_else(|| std::path::Path::new("."));
     let loader = rpcql_compiler::FsModuleLoader::new(root_dir);
 
-    let output = match args.dialect {
-        DialectArg::Sqlite => {
-            let catalog = load_catalog(&args, &SqliteDialect)?;
-            rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &SqliteDialect)
-        }
-        DialectArg::Postgres => {
-            let catalog = load_catalog(&args, &PgDialect)?;
-            rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &PgDialect)
-        }
-        DialectArg::Mysql => {
-            let catalog = load_catalog(&args, &MysqlDialect)?;
-            rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &MysqlDialect)
-        }
-    }
-    .map_err(|errs| {
-        errs.iter()
-            .map(|d| {
-                if let Some(m) = &d.module
-                    && let Some(path) = loader.resolve_path(m)
-                    && let Ok(mod_src) = fs::read_to_string(&path)
-                {
-                    d.format_in_file(&path.display().to_string(), &mod_src)
-                } else {
-                    d.format(&source)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
+    let catalog = load_catalog(&args, backend.dialect())?;
+    let output = rpcql_compiler::compile_with_loader(&source, &loader, &catalog, backend.dialect())
+        .map_err(|errs| format_diagnostics(&errs, &loader, &source))?;
 
     let iface_json = serde_json::to_string_pretty(&output.interface)
         .map_err(|e| format!("failed to serialize interface.json: {e}"))?;
@@ -241,12 +215,16 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
                     .map(String::from)
             })
             .unwrap_or_else(|| "default".to_string());
-        let sql = if args.pg_versioned {
-            rpcql_pg::emit_sql_wrappers_versioned(&mod_name, &output.module)
-        } else {
-            rpcql_pg::emit_sql_wrappers(&mod_name, &output.module)
-        }
-        .map_err(|e| format!("failed to emit PostgreSQL wrapper SQL: {e}"))?;
+        let artifacts = backend.emit_artifacts(
+            &mod_name,
+            &output.module,
+            &serde_json::json!({ "versioned": args.pg_versioned }),
+        )?;
+        let sql = artifacts
+            .into_iter()
+            .next()
+            .map(|a| a.content)
+            .ok_or_else(|| "backend emitted no SQL wrapper artifact".to_string())?;
         fs::write(sql_path, sql)
             .map_err(|e| format!("failed to write `{}`: {e}", sql_path.display()))?;
     }
@@ -295,15 +273,10 @@ fn collect_project_rpcql_files(
 }
 
 fn run_test(args: TestArgs) -> Result<bool, String> {
+    let backend = registry::builtin_registry().resolve(&args.dialect, args.backend.as_deref())?;
     let db_url = args
         .db_url
         .or_else(|| std::env::var("RPCQL_TEST_DB_URL").ok());
-    if matches!(args.dialect, DialectArg::Postgres | DialectArg::Mysql) && db_url.is_none() {
-        return Err(
-            "`--db-url <url>` (or `RPCQL_TEST_DB_URL`) is required to run `rpcql test` against PostgreSQL or MySQL/MariaDB"
-                .to_string(),
-        );
-    }
     let mut ddl_sql = String::new();
     for ddl_path in &args.ddl {
         let chunk = fs::read_to_string(ddl_path)
@@ -330,34 +303,11 @@ fn run_test(args: TestArgs) -> Result<bool, String> {
             .join("\n")
     };
 
-    let summary = match args.dialect {
-        DialectArg::Sqlite => {
-            let catalog = load_catalog_from_ddl_files(&args.ddl, &SqliteDialect)?;
-            let plan =
-                rpcql_compiler::compile_for_tests(&source, extras, &loader, &catalog, &SqliteDialect)
-                    .map_err(format_diags)?;
-            rpcql_sqlite::run_test_plan(&plan, &ddl_sql, args.filter.as_deref())?
-        }
-        DialectArg::Postgres => {
-            let catalog = load_catalog_from_ddl_files(&args.ddl, &PgDialect)?;
-            let plan =
-                rpcql_compiler::compile_for_tests(&source, extras, &loader, &catalog, &PgDialect)
-                    .map_err(format_diags)?;
-            pg_test::run_test_plan(&plan, &ddl_sql, db_url.as_deref().unwrap(), args.filter.as_deref())?
-        }
-        DialectArg::Mysql => {
-            let catalog = load_catalog_from_ddl_files(&args.ddl, &MysqlDialect)?;
-            let plan =
-                rpcql_compiler::compile_for_tests(&source, extras, &loader, &catalog, &MysqlDialect)
-                    .map_err(format_diags)?;
-            mysql_test::run_test_plan(
-                &plan,
-                &ddl_sql,
-                db_url.as_deref().unwrap(),
-                args.filter.as_deref(),
-            )?
-        }
-    };
+    let catalog = load_catalog_from_ddl_files(&args.ddl, backend.dialect())?;
+    let plan =
+        rpcql_compiler::compile_for_tests(&source, extras, &loader, &catalog, backend.dialect())
+            .map_err(format_diags)?;
+    let summary = backend.run_tests(&plan, &ddl_sql, db_url.as_deref(), args.filter.as_deref())?;
     for outcome in &summary.outcomes {
         match &outcome.error {
             None => println!("test {} ... ok", outcome.full_name),

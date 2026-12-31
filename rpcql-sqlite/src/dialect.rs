@@ -18,8 +18,8 @@ impl Dialect for SqliteDialect {
         self.scalar_types().contains(&name)
     }
 
-    fn scalar_types(&self) -> &[&str] {
-        &["bool", "int", "real", "text", "blob"]
+    fn scalar_types(&self) -> Vec<&str> {
+        vec!["bool", "int", "real", "text", "blob"]
     }
 
     fn is_numeric(&self, ty: &ScalarType) -> bool {
@@ -92,8 +92,8 @@ impl Dialect for SqliteDialect {
         }
     }
 
-    fn scalar_fn_names(&self) -> &[&str] {
-        &[
+    fn scalar_fn_names(&self) -> Vec<&str> {
+        vec![
             "lower", "upper", "trim", "ltrim", "rtrim", "hex", "length", "unicode", "instr",
             "like", "glob", "replace", "substr", "abs", "round",
         ]

@@ -786,20 +786,7 @@ fn render_sqlite_value_template(
     }
 }
 
-/// Result of executing one test (or one labeled parameterized case).
-#[derive(Debug, Clone)]
-pub struct TestCaseOutcome {
-    pub full_name: String,
-    pub error: Option<String>,
-}
-
-/// Summary returned by [`run_test_plan`].
-#[derive(Debug, Clone, Default)]
-pub struct TestSummary {
-    pub passed: usize,
-    pub failed: usize,
-    pub outcomes: Vec<TestCaseOutcome>,
-}
+pub use rpcql_core::{TestCaseOutcome, TestSummary};
 
 struct SqliteTestHost<'a> {
     runner: SqliteRunner<'a>,
