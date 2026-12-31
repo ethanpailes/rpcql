@@ -1,0 +1,20 @@
+[package]
+name = "rpcql-lsp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rpcql-lsp"
+path = "src/main.rs"
+
+[dependencies]
+lsp-server = "0.7"
+lsp-types = "0.97"
+rpcql = { path = "../rpcql", default-features = false }
+rpcql-compiler = { path = "../rpcql-compiler" }
+rpcql-core = { path = "../rpcql-core" }
+rpcql-mysql = { path = "../rpcql-mysql" }
+rpcql-pg = { path = "../rpcql-pg" }
+rpcql-sqlite = { path = "../rpcql-sqlite" }
+serde.workspace = true
+serde_json.workspace = true

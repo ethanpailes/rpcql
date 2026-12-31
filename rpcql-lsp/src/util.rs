@@ -1,0 +1,186 @@
+use lsp_types::{Position, Range, Uri};
+use rpcql_compiler::token::TokenKind;
+use rpcql_core::{LineIndex, Span};
+use std::path::{Path, PathBuf};
+
+pub fn span_to_range(index: &LineIndex, source: &str, span: Span) -> Range {
+    let (sl, sc) = index.line_col_utf16(source, span.start);
+    let (el, ec) = index.line_col_utf16(source, span.end);
+    Range::new(Position::new(sl, sc), Position::new(el, ec))
+}
+
+pub fn pos_to_offset(index: &LineIndex, source: &str, pos: Position) -> usize {
+    index.offset_from_utf16(source, pos.line, pos.character)
+}
+
+pub fn ranges_overlap(a: Range, b: Range) -> bool {
+    a.start <= b.end && b.start <= a.end
+}
+
+pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
+    let raw = uri.as_str().strip_prefix("file://")?;
+    let path_str = raw.strip_prefix("localhost").unwrap_or(raw);
+    if !path_str.starts_with('/') {
+        return None;
+    }
+    Some(PathBuf::from(percent_decode(path_str)))
+}
+
+pub fn path_to_uri(path: &Path) -> Option<Uri> {
+    let text = path.to_str()?;
+    let mut encoded = String::with_capacity(text.len() + 7);
+    encoded.push_str("file://");
+    for &byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(hex_upper(byte >> 4));
+            encoded.push(hex_upper(byte & 0x0f));
+        }
+    }
+    encoded.parse::<Uri>().ok()
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        _ => (b'A' + (nibble - 10)) as char,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn is_valid_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    TokenKind::keyword(name).is_none()
+}
+
+pub const KEYWORDS: &[&str] = &[
+    "break", "continue", "else", "enum", "false", "fn", "for", "if", "import", "in", "let",
+    "match", "mod", "modify", "query", "rel", "return", "schema", "struct", "true", "type",
+    "typeof", "unknown", "var", "while", "Maybe", "List",
+];
+
+pub const REL_OPS: &[(&str, &str, &str)] = &[
+    ("filter", "filter(pred: \\row -> bool) -> rel R", "Keep rows matching `pred`."),
+    ("map", "map(proj: \\row -> S) -> rel S", "Project each row to a new record `S`."),
+    (
+        "inner_join",
+        "inner_join(rhs: rel S, pred: \\(l, r) -> bool, [proj: \\(l, r) -> T]) -> rel T",
+        "Inner join with `rhs`. `proj` may be omitted when joining on a same-named field.",
+    ),
+    (
+        "left_join",
+        "left_join(rhs: rel S, pred: \\(l, r) -> bool, [proj: \\(l, r) -> T]) -> rel T",
+        "Left outer join with `rhs` (unmatched right fields become `Maybe`).",
+    ),
+    (
+        "right_join",
+        "right_join(rhs: rel S, pred: \\(l, r) -> bool, [proj: \\(l, r) -> T]) -> rel T",
+        "Right outer join with `rhs` (unmatched left fields become `Maybe`).",
+    ),
+    (
+        "outer_join",
+        "outer_join(rhs: rel S, pred: \\(l, r) -> bool, [proj: \\(l, r) -> T]) -> rel T",
+        "Full outer join with `rhs`.",
+    ),
+    (
+        "group_by",
+        "group_by(:key1, ..., proj: \\row -> S) -> rel S",
+        "Group rows by field specifiers and project using aggregates.",
+    ),
+    (
+        "aggregate",
+        "aggregate(proj: \\row -> S) -> rel S",
+        "Aggregate the entire relation into a single row.",
+    ),
+    (
+        "sort",
+        "sort(:field [asc|desc] [unknowns_first|unknowns_last], ...) -> rel R",
+        "Order rows by one or more sort keys.",
+    ),
+    ("limit", "limit(n: int) -> rel R", "Return at most `n` rows."),
+    ("offset", "offset(n: int) -> rel R", "Skip the first `n` rows."),
+    ("distinct", "distinct() -> rel R", "Deduplicate identical rows."),
+    ("union", "union(rhs: rel R) -> rel R", "Set union (deduplicated) with `rhs`."),
+    ("union_all", "union_all(rhs: rel R) -> rel R", "Multiset union (keeping duplicates) with `rhs`."),
+    ("intersect", "intersect(rhs: rel R) -> rel R", "Set intersection with `rhs`."),
+    ("except", "except(rhs: rel R) -> rel R", "Set difference (`self` minus `rhs`)."),
+    (
+        "insert",
+        "insert(values: { ... } | source: rel R) -> mod int",
+        "Insert a row literal or relation into the target base table.",
+    ),
+    (
+        "update",
+        "update(updater: \\row -> row { ... }) -> mod int",
+        "Update matching rows of the target base table.",
+    ),
+];
+
+pub const MOD_OPS: &[(&str, &str, &str)] = &[(
+    "returning",
+    "returning(proj: \\row -> S) -> mod rel S",
+    "Project inserted or updated rows (supported by PostgreSQL and SQLite).",
+)];
+
+pub const BUILTINS: &[(&str, &str, &str)] = &[
+    ("is_unknown", "is_unknown(value: Maybe<T>) -> bool", "Returns `true` when `value` is `unknown`."),
+    ("is_empty", "is_empty(list: List<T>) -> bool", "Returns `true` when `list` has length 0."),
+    ("len", "len(list: List<T>) -> int", "Returns the number of elements in `list`."),
+    ("count", "count([expr]) -> int", "Aggregate count of rows (or non-`unknown` values)."),
+    ("sum", "sum(expr: T) -> Maybe<T>", "Aggregate sum of numeric values."),
+    ("avg", "avg(expr: T) -> Maybe<U>", "Aggregate average of numeric values."),
+    ("min", "min(expr: T) -> Maybe<T>", "Aggregate minimum value."),
+    ("max", "max(expr: T) -> Maybe<T>", "Aggregate maximum value."),
+];
+
+pub fn rel_op_info(name: &str) -> Option<(&'static str, &'static str)> {
+    REL_OPS
+        .iter()
+        .chain(MOD_OPS.iter())
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, sig, doc)| (*sig, *doc))
+}
+
+pub fn builtin_info(name: &str) -> Option<(&'static str, &'static str)> {
+    BUILTINS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, sig, doc)| (*sig, *doc))
+}

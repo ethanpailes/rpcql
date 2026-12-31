@@ -22,6 +22,7 @@ pub enum SymbolKind {
     TypeAlias,
     TypeParam,
     Builtin,
+    RelOp,
     ScalarType,
     DialectFn,
 }
@@ -59,6 +60,10 @@ pub struct SemanticIndex {
     pub definitions: Vec<(Span, Symbol)>,
     /// Incomplete member-access receivers (`foo.`) collected for dot-completion.
     pub dot_completions: Vec<DotCompletion>,
+    /// Formatted signatures for `fn`, `query`, and `modify` declarations keyed by their name span.
+    pub signatures: HashMap<Span, String>,
+    /// Resolved return types for `fn`, `query`, and `modify` declarations keyed by their name span.
+    pub return_types: HashMap<Span, InfType>,
 }
 
 impl SemanticIndex {
@@ -93,6 +98,9 @@ impl SemanticIndex {
         }
         for dc in &mut self.dot_completions {
             dc.receiver_type = tctx.deep_resolve(&dc.receiver_type);
+        }
+        for rt in self.return_types.values_mut() {
+            *rt = tctx.deep_resolve(rt);
         }
     }
 

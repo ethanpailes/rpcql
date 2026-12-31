@@ -199,6 +199,7 @@ struct Checker<'a, D: Dialect> {
     row_spans: HashMap<RowId, Span>,
     struct_field_spans: HashMap<(StructId, String), Span>,
     enum_variant_spans: HashMap<(EnumId, String), Span>,
+    type_param_spans: HashMap<String, Span>,
 }
 
 impl<'a, D: Dialect> Checker<'a, D> {
@@ -240,6 +241,42 @@ impl<'a, D: Dialect> Checker<'a, D> {
             row_spans: HashMap::new(),
             struct_field_spans: HashMap::new(),
             enum_variant_spans: HashMap::new(),
+            type_param_spans: HashMap::new(),
+        }
+    }
+
+    fn record_enum_variant_ref(
+        &mut self,
+        eid: EnumId,
+        def: &EnumDef,
+        var: &EnumVariantDef,
+        base_span: Span,
+        member_span: Span,
+    ) {
+        if let Some(sem) = &mut self.semantics {
+            sem.record_resolution(
+                base_span,
+                Symbol {
+                    name: def.name.clone(),
+                    kind: SymbolKind::Enum,
+                    def_span: self.enum_spans.get(&eid).copied(),
+                    owner: None,
+                    doc: def.doc.clone(),
+                },
+            );
+            sem.record_resolution(
+                member_span,
+                Symbol {
+                    name: var.name.clone(),
+                    kind: SymbolKind::EnumVariant,
+                    def_span: self
+                        .enum_variant_spans
+                        .get(&(eid, var.name.clone()))
+                        .copied(),
+                    owner: Some(def.name.clone()),
+                    doc: var.doc.clone(),
+                },
+            );
         }
     }
 
@@ -777,6 +814,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if tp.insert(p.node.clone(), i as u32).is_some() {
                     self.error(p.span, format!("duplicate type parameter `{}`", p.node));
                 }
+                if let Some(sem) = &mut self.semantics {
+                    self.type_param_spans.insert(p.node.clone(), p.span);
+                    sem.record_definition(
+                        p.span,
+                        Symbol {
+                            name: p.node.clone(),
+                            kind: SymbolKind::TypeParam,
+                            def_span: Some(p.span),
+                            owner: None,
+                            doc: None,
+                        },
+                    );
+                }
                 tp_names.push(p.node.clone());
             }
             self.current_type_params = tp;
@@ -809,7 +859,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     doc: f.doc.clone(),
                 });
             }
-            self.current_type_params.clear();
+            self.current_type_params.clear(); self.type_param_spans.clear();
             self.structs.insert(
                 *id,
                 StructDef {
@@ -828,6 +878,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
             for (i, p) in ed.type_params.iter().enumerate() {
                 if tp.insert(p.node.clone(), i as u32).is_some() {
                     self.error(p.span, format!("duplicate type parameter `{}`", p.node));
+                }
+                if let Some(sem) = &mut self.semantics {
+                    self.type_param_spans.insert(p.node.clone(), p.span);
+                    sem.record_definition(
+                        p.span,
+                        Symbol {
+                            name: p.node.clone(),
+                            kind: SymbolKind::TypeParam,
+                            def_span: Some(p.span),
+                            owner: None,
+                            doc: None,
+                        },
+                    );
                 }
                 tp_names.push(p.node.clone());
             }
@@ -887,7 +950,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     doc: v.doc.clone(),
                 });
             }
-            self.current_type_params.clear();
+            self.current_type_params.clear(); self.type_param_spans.clear();
             self.enums.insert(
                 *id,
                 EnumDef {
@@ -911,7 +974,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             self.resolving_aliases.insert(ta.name.node.clone());
             let _ = self.resolve_type_expr(&ta.ty);
             self.resolving_aliases.remove(&ta.name.node);
-            self.current_type_params.clear();
+            self.current_type_params.clear(); self.type_param_spans.clear();
         }
 
         // Pass 2b: resolve fn & query signatures.
@@ -924,6 +987,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if tp.insert(p.node.clone(), i as u32).is_some() {
                     self.error(p.span, format!("duplicate type parameter `{}`", p.node));
                 }
+                if let Some(sem) = &mut self.semantics {
+                    self.type_param_spans.insert(p.node.clone(), p.span);
+                    sem.record_definition(
+                        p.span,
+                        Symbol {
+                            name: p.node.clone(),
+                            kind: SymbolKind::TypeParam,
+                            def_span: Some(p.span),
+                            owner: None,
+                            doc: None,
+                        },
+                    );
+                }
                 tp_names.push(p.node.clone());
             }
             self.current_type_params = tp;
@@ -933,7 +1009,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 Some(rt) => self.resolve_type_expr(rt),
                 None => self.tctx.fresh_var(),
             };
-            self.current_type_params.clear();
+            self.current_type_params.clear(); self.type_param_spans.clear();
             self.fns.insert(
                 fd.name.node.clone(),
                 FnSigInfo {
@@ -953,6 +1029,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
             for (i, p) in qd.type_params.iter().enumerate() {
                 if tp.insert(p.node.clone(), i as u32).is_some() {
                     self.error(p.span, format!("duplicate type parameter `{}`", p.node));
+                }
+                if let Some(sem) = &mut self.semantics {
+                    self.type_param_spans.insert(p.node.clone(), p.span);
+                    sem.record_definition(
+                        p.span,
+                        Symbol {
+                            name: p.node.clone(),
+                            kind: SymbolKind::TypeParam,
+                            def_span: Some(p.span),
+                            owner: None,
+                            doc: None,
+                        },
+                    );
                 }
                 tp_names.push(p.node.clone());
             }
@@ -974,7 +1063,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 Some(rt) => self.resolve_type_expr(rt),
                 None => self.tctx.fresh_var(),
             };
-            self.current_type_params.clear();
+            self.current_type_params.clear(); self.type_param_spans.clear();
             self.queries.insert(
                 qd.name.node.clone(),
                 QuerySigInfo {
@@ -996,6 +1085,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if tp.insert(p.node.clone(), i as u32).is_some() {
                     self.error(p.span, format!("duplicate type parameter `{}`", p.node));
                 }
+                if let Some(sem) = &mut self.semantics {
+                    self.type_param_spans.insert(p.node.clone(), p.span);
+                    sem.record_definition(
+                        p.span,
+                        Symbol {
+                            name: p.node.clone(),
+                            kind: SymbolKind::TypeParam,
+                            def_span: Some(p.span),
+                            owner: None,
+                            doc: None,
+                        },
+                    );
+                }
                 tp_names.push(p.node.clone());
             }
             self.current_type_params = tp;
@@ -1016,7 +1118,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 Some(rt) => self.resolve_type_expr(rt),
                 None => self.tctx.fresh_var(),
             };
-            self.current_type_params.clear();
+            self.current_type_params.clear(); self.type_param_spans.clear();
             self.modifications.insert(
                 md.name.node.clone(),
                 ModSigInfo {
@@ -1194,6 +1296,60 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
 
         if let Some(mut sem) = self.semantics.take() {
+            for fd in &self.fn_decls {
+                if let Some(sig) = self.fns.get(&fd.name.node) {
+                    let tp = if sig.type_params.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", sig.type_params.join(", "))
+                    };
+                    let params = format_decl_params(&fd.params, &sig.param_ty, &self.tctx);
+                    let ret = self.tctx.fmt(&sig.ret_ty);
+                    sem.signatures
+                        .insert(fd.name.span, format!("fn {}{tp}({params}) -> {ret}", fd.name.node));
+                    sem.return_types.insert(fd.name.span, sig.ret_ty.clone());
+                }
+            }
+            for qd in &self.query_decls {
+                if let Some(sig) = self.queries.get(&qd.name.node) {
+                    let tp = if sig.type_params.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", sig.type_params.join(", "))
+                    };
+                    let params: Vec<String> = sig
+                        .named_params
+                        .iter()
+                        .map(|(n, t)| format!("{n}: {}", self.tctx.fmt(t)))
+                        .collect();
+                    let ret = self.tctx.fmt(&sig.ret_ty);
+                    sem.signatures.insert(
+                        qd.name.span,
+                        format!("query {}{tp}({}) -> {ret}", qd.name.node, params.join(", ")),
+                    );
+                    sem.return_types.insert(qd.name.span, sig.ret_ty.clone());
+                }
+            }
+            for md in &self.modify_decls {
+                if let Some(sig) = self.modifications.get(&md.name.node) {
+                    let tp = if sig.type_params.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", sig.type_params.join(", "))
+                    };
+                    let params: Vec<String> = sig
+                        .named_params
+                        .iter()
+                        .map(|(n, t)| format!("{n}: {}", self.tctx.fmt(t)))
+                        .collect();
+                    let ret = self.tctx.fmt(&sig.ret_ty);
+                    sem.signatures.insert(
+                        md.name.span,
+                        format!("modify {}{tp}({}) -> {ret}", md.name.node, params.join(", ")),
+                    );
+                    sem.return_types.insert(md.name.span, sig.ret_ty.clone());
+                }
+            }
             sem.resolve_all(&mut self.tctx);
             self.semantics = Some(sem);
         }
@@ -1424,6 +1580,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if let Some(&idx) = self.current_type_params.get(&name.node) {
                     if !args.is_empty() {
                         self.error(name.span, format!("type parameter `{}` cannot take type arguments", name.node));
+                    }
+                    if let Some(sem) = &mut self.semantics {
+                        sem.record_resolution(
+                            name.span,
+                            Symbol {
+                                name: name.node.clone(),
+                                kind: SymbolKind::TypeParam,
+                                def_span: self.type_param_spans.get(&name.node).copied(),
+                                owner: None,
+                                doc: None,
+                            },
+                        );
                     }
                     return InfType::TypeParam {
                         index: idx,
@@ -1684,7 +1852,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
     // ---- Fn & Query checking ----
 
     fn check_fn(&mut self, fd: &ast::FnDecl, sig: &FnSigInfo) -> (ScriptFn, InfType) {
-        self.current_type_params.clear();
+        self.current_type_params.clear(); self.type_param_spans.clear();
         for (i, name) in sig.type_params.iter().enumerate() {
             self.current_type_params.insert(name.clone(), i as u32);
         }
@@ -1703,7 +1871,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
 
         self.pop_scope();
-        self.current_type_params.clear();
+        self.current_type_params.clear(); self.type_param_spans.clear();
         self.current_ret_ty = None;
 
         let locals = std::mem::take(&mut self.current_locals);
@@ -1726,7 +1894,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
     }
 
     fn check_query(&mut self, qd: &ast::QueryDecl, sig: &QuerySigInfo) -> (ScriptQuery, InfType) {
-        self.current_type_params.clear();
+        self.current_type_params.clear(); self.type_param_spans.clear();
         for (i, name) in sig.type_params.iter().enumerate() {
             self.current_type_params.insert(name.clone(), i as u32);
         }
@@ -1745,7 +1913,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
 
         self.pop_scope();
-        self.current_type_params.clear();
+        self.current_type_params.clear(); self.type_param_spans.clear();
         self.current_ret_ty = None;
 
         let locals = std::mem::take(&mut self.current_locals);
@@ -1774,7 +1942,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
     }
 
     fn check_modify(&mut self, md: &ast::ModifyDecl, sig: &ModSigInfo) -> (ScriptMod, InfType) {
-        self.current_type_params.clear();
+        self.current_type_params.clear(); self.type_param_spans.clear();
         for (i, name) in sig.type_params.iter().enumerate() {
             self.current_type_params.insert(name.clone(), i as u32);
         }
@@ -1793,7 +1961,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
 
         self.pop_scope();
-        self.current_type_params.clear();
+        self.current_type_params.clear(); self.type_param_spans.clear();
         self.current_ret_ty = None;
 
         let locals = std::mem::take(&mut self.current_locals);
@@ -2089,6 +2257,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
             PatternKind::Wildcard => PatternIr::Wildcard,
             PatternKind::Binding(ident) => {
                 let id = if let Some(prev) = reuse_ids.and_then(|m| m.get(&ident.node)) {
+                    if let Some(sem) = &mut self.semantics {
+                        let def_span = self.local_spans.get(&prev.0).copied();
+                        sem.record_resolution(
+                            ident.span,
+                            Symbol {
+                                name: ident.node.clone(),
+                                kind: SymbolKind::Local,
+                                def_span,
+                                owner: None,
+                                doc: None,
+                            },
+                        );
+                    }
                     prev.0
                 } else {
                     self.alloc_local(ident.node.clone(), resolved.clone(), mutable, ident.span)
@@ -2221,6 +2402,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if !matches!(var.kind, EnumVariantKind::Unit) {
                     self.error(pat.span, format!("variant `{}::{}` is not a unit variant", def.name, member.node));
                 }
+                self.record_enum_variant_ref(eid, &def, var, path.base.span, member.span);
                 PatternIr::EnumVariant {
                     enum_id: eid,
                     variant: member.node.clone(),
@@ -2239,10 +2421,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
                     return PatternIr::Wildcard;
                 };
-                let EnumVariantKind::Tuple(vtys) = var.kind else {
+                let EnumVariantKind::Tuple(vtys) = var.kind.clone() else {
                     self.error(pat.span, format!("variant `{}::{}` is not a tuple variant", def.name, member.node));
                     return PatternIr::Wildcard;
                 };
+                self.record_enum_variant_ref(eid, &def, &var, path.base.span, member.span);
                 if vtys.len() != elems.len() {
                     self.error(
                         pat.span,
@@ -2275,10 +2458,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
                         return PatternIr::Wildcard;
                     };
-                    let EnumVariantKind::Struct(vfields) = var.kind else {
+                    let EnumVariantKind::Struct(vfields) = var.kind.clone() else {
                         self.error(pat.span, format!("variant `{}::{}` is not a struct variant", def.name, member.node));
                         return PatternIr::Wildcard;
                     };
+                    self.record_enum_variant_ref(eid, &def, &var, path.base.span, member.span);
                     let firs = self.check_struct_pattern_fields(
                         &format!("{}::{}", def.name, member.node),
                         &vfields,
@@ -2830,10 +3014,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     };
-                    let EnumVariantKind::Struct(vfields) = var.kind else {
+                    let EnumVariantKind::Struct(vfields) = var.kind.clone() else {
                         self.error(span, format!("variant `{}::{}` is not a struct variant", def.name, member.node));
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     };
+                    self.record_enum_variant_ref(eid, &def, &var, path.base.span, member.span);
                     let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
                     let inits = self.check_struct_lit_fields(
                         &format!("{}::{}", def.name, member.node),
@@ -3774,6 +3959,25 @@ impl<'a, D: Dialect> Checker<'a, D> {
     }
 
     fn check_rel_op(&mut self, base: &ast::Expr, op: &ast::RelOpCall, span: Span) -> (ExprIr, InfType) {
+        if let Some(sem) = &mut self.semantics {
+            let (op_name, op_span) = match op {
+                ast::RelOpCall::GroupBy { span, .. } => ("group_by", Span::new(span.start, span.start + 8)),
+                ast::RelOpCall::Aggregate { span, .. } => ("aggregate", Span::new(span.start, span.start + 9)),
+                ast::RelOpCall::Sort { span, .. } => ("sort", Span::new(span.start, span.start + 4)),
+                ast::RelOpCall::Insert { span, .. } => ("insert", Span::new(span.start, span.start + 6)),
+                ast::RelOpCall::Named { name, .. } => (name.node.as_str(), name.span),
+            };
+            sem.record_resolution(
+                op_span,
+                Symbol {
+                    name: op_name.to_string(),
+                    kind: SymbolKind::RelOp,
+                    def_span: None,
+                    owner: None,
+                    doc: None,
+                },
+            );
+        }
         let (bir, bty) = self.check_expr(base, None);
         let (bir, bty) = self.insert_auto_derefs(bir, bty, base.span);
         match op {
@@ -5496,6 +5700,30 @@ fn try_ast_lvalue(expr: &ast::Expr) -> Option<ast::LValue> {
         }),
         _ => None,
     }
+}
+
+fn format_decl_params(params: &[ast::Param], packed: &InfType, tctx: &TypeCtx) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let tys: Vec<String> = match (params.len(), packed) {
+        (1, ty) => vec![tctx.fmt(ty)],
+        (_, InfType::Tuple(ts)) => ts.iter().map(|t| tctx.fmt(t)).collect(),
+        _ => vec![tctx.fmt(packed); params.len()],
+    };
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let name = match &p.pattern.kind {
+                PatternKind::Binding(ident) => ident.node.as_str(),
+                _ => "_",
+            };
+            let ty = tys.get(i).map(String::as_str).unwrap_or("_");
+            format!("{name}: {ty}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn pack_param_types(tys: &[InfType]) -> InfType {
