@@ -89,11 +89,13 @@ pub(super) fn emit_client(
     let schema_sql = escape_percent(&quote_pg_ident(ctx.pg_schema));
 
     for q in &ctx.interface.queries {
+        let fn_name = q.pg_fn_name();
         emit_rows_method(
             out,
             driver,
             &schema_sql,
             &q.name,
+            &fn_name,
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
@@ -104,6 +106,7 @@ pub(super) fn emit_client(
     }
 
     for m in &ctx.interface.modifications {
+        let fn_name = m.pg_fn_name();
         match &m.returns {
             InterfaceModReturn::Rows { fields } => {
                 emit_rows_method(
@@ -111,6 +114,7 @@ pub(super) fn emit_client(
                     driver,
                     &schema_sql,
                     &m.name,
+                    &fn_name,
                     m.doc.as_deref(),
                     &m.params,
                     fields,
@@ -125,6 +129,7 @@ pub(super) fn emit_client(
                     driver,
                     &schema_sql,
                     &m.name,
+                    &fn_name,
                     m.doc.as_deref(),
                     &m.params,
                     ctx,
@@ -208,6 +213,7 @@ fn emit_rows_method(
     driver: PyPgDriver,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
@@ -233,7 +239,7 @@ fn emit_rows_method(
     };
     let sql = format!(
         "SELECT {select_list} FROM {schema_sql}.{}({})",
-        escape_percent(&quote_pg_ident(name)),
+        escape_percent(&quote_pg_ident(pg_fn_name)),
         placeholders.join(", ")
     );
 
@@ -277,6 +283,7 @@ fn emit_count_method(
     driver: PyPgDriver,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
@@ -287,7 +294,7 @@ fn emit_count_method(
         prepare_params(params, ctx, imports, needs_json_helper)?;
     let sql = format!(
         "SELECT {schema_sql}.{}({})",
-        escape_percent(&quote_pg_ident(name)),
+        escape_percent(&quote_pg_ident(pg_fn_name)),
         placeholders.join(", ")
     );
 

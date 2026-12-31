@@ -1,18 +1,17 @@
 use super::{
-    emit_kdoc, format_params_sig, kotlin_string_literal, kt_ident, kt_param_ident, row_class_name,
-    to_camel_case,
+    emit_kdoc, emit_module_json_val, format_params_sig, kotlin_string_literal, kt_ident,
+    kt_param_ident, row_class_name, to_camel_case, KotlinModuleCtx,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-const MODULE_JSON_CHUNK_CHARS: usize = 8192;
-
 pub(super) fn emit_client(
     out: &mut String,
     companion: &mut String,
     ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<&'static str, String> {
@@ -22,10 +21,13 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json = match ctx.shared_module_expr {
+        Some(_) => None,
+        None => Some(ctx.module_json.ok_or_else(|| {
+            "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                .to_string()
+        })?),
+    };
 
     imports.insert("rpcqlsqlite.Executor".to_string());
 
@@ -38,10 +40,12 @@ pub(super) fn emit_client(
             out,
             "queryJson",
             &q.name,
+            &q.runtime_name(),
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
             ctx,
+            mod_ctx,
             needs_json_writer,
             &mut needs_base64,
         )?;
@@ -51,14 +55,14 @@ pub(super) fn emit_client(
         match &m.returns {
             InterfaceModReturn::Count => {
                 emit_kdoc(out, m.doc.as_deref(), "    ");
-                let sig = format_params_sig(&m.params, ctx)?;
+                let sig = format_params_sig(&m.params, ctx, mod_ctx)?;
                 let method = kt_ident(&to_camel_case(&m.name));
                 let _ = writeln!(out, "    fun {method}({sig}): Long {{");
                 emit_args_json(out, &m.params, needs_json_writer);
                 let _ = writeln!(
                     out,
                     "        return executor.modCountJson(MODULE_JSON, {}, _rpcqlArgs)",
-                    kotlin_string_literal(&m.name)
+                    kotlin_string_literal(&m.runtime_name())
                 );
                 out.push_str("    }\n\n");
             }
@@ -68,10 +72,12 @@ pub(super) fn emit_client(
                     out,
                     "modRowsJson",
                     &m.name,
+                    &m.runtime_name(),
                     m.doc.as_deref(),
                     &m.params,
                     fields,
                     ctx,
+                    mod_ctx,
                     needs_json_writer,
                     &mut needs_base64,
                 )?;
@@ -79,36 +85,14 @@ pub(super) fn emit_client(
         }
     }
 
-    // Split MODULE_JSON across buildString appends to stay under the JVM's 65,535-byte
-    // CONSTANT_Utf8 literal limit even for large compiled modules.
-    let _ = writeln!(
-        companion,
-        "        val MODULE_JSON: String = buildString({}) {{",
-        module_json.len()
-    );
-    let mut start = 0usize;
-    let mut count = 0usize;
-    for (byte_idx, _) in module_json.char_indices() {
-        if count == MODULE_JSON_CHUNK_CHARS {
-            let chunk = &module_json[start..byte_idx];
-            let _ = writeln!(
-                companion,
-                "            append({})",
-                kotlin_string_literal(chunk)
-            );
-            start = byte_idx;
-            count = 0;
-        }
-        count += 1;
+    if let Some(expr) = ctx.shared_module_expr {
+        let _ = writeln!(companion, "        val MODULE_JSON: String = {expr}\n");
+    } else if let Some(module_json) = module_json {
+        // Split MODULE_JSON across buildString appends to stay under the JVM's 65,535-byte
+        // CONSTANT_Utf8 literal limit even for large compiled modules.
+        emit_module_json_val(companion, module_json, "        ");
+        companion.push('\n');
     }
-    if start < module_json.len() || module_json.is_empty() {
-        let _ = writeln!(
-            companion,
-            "            append({})",
-            kotlin_string_literal(&module_json[start..])
-        );
-    }
-    companion.push_str("        }\n\n");
 
     if has_rows_method {
         if needs_base64 {
@@ -125,15 +109,17 @@ fn emit_rows_method(
     out: &mut String,
     exec_method: &str,
     name: &str,
+    runtime_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
     ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
     needs_json_writer: &mut bool,
     needs_base64: &mut bool,
 ) -> Result<(), String> {
     emit_kdoc(out, doc, "    ");
-    let sig = format_params_sig(params, ctx)?;
+    let sig = format_params_sig(params, ctx, mod_ctx)?;
     let method = kt_ident(&to_camel_case(name));
     let row_name = row_class_name(name);
     let _ = writeln!(out, "    fun {method}({sig}): List<{row_name}> {{");
@@ -141,7 +127,7 @@ fn emit_rows_method(
     let _ = writeln!(
         out,
         "        val _rpcqlRaw = executor.{exec_method}(MODULE_JSON, {}, _rpcqlArgs)",
-        kotlin_string_literal(name)
+        kotlin_string_literal(runtime_name)
     );
     out.push_str("        val _rpcqlParsed = JsonParser(_rpcqlRaw).parseArray()\n");
     if fields.is_empty() {

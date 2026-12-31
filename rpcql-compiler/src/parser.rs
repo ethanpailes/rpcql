@@ -224,21 +224,45 @@ impl Parser {
 
     fn parse_import(&mut self) -> Option<ImportDecl> {
         let start = self.expect(&TokenKind::Import)?.span;
-        self.expect(&TokenKind::Schema)?;
-        self.expect(&TokenKind::ColonColon)?;
-        if self.eat(&TokenKind::Star).is_some() {
-            let end = self.expect(&TokenKind::Semi)?.span;
-            Some(ImportDecl::SchemaWildcard {
-                span: start.merge(end),
-            })
-        } else {
+        if self.eat(&TokenKind::Schema).is_some() {
+            self.expect(&TokenKind::ColonColon)?;
+            if self.eat(&TokenKind::Star).is_some() {
+                let end = self.expect(&TokenKind::Semi)?.span;
+                return Some(ImportDecl::SchemaWildcard {
+                    span: start.merge(end),
+                });
+            }
             let name = self.expect_ident()?;
             let end = self.expect(&TokenKind::Semi)?.span;
-            Some(ImportDecl::Table {
+            return Some(ImportDecl::Table {
                 name,
                 span: start.merge(end),
-            })
+            });
         }
+        let mut segments = vec![self.expect_ident()?];
+        while self.eat(&TokenKind::ColonColon).is_some() {
+            if let Some(star) = self.eat(&TokenKind::Star) {
+                self.error(
+                    star.span,
+                    "wildcard imports are only allowed for `schema` (e.g. `import schema::*;`)",
+                );
+                self.eat(&TokenKind::Semi);
+                return None;
+            }
+            segments.push(self.expect_ident()?);
+        }
+        let alias = if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "as") {
+            self.bump();
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        let end = self.expect(&TokenKind::Semi)?.span;
+        Some(ImportDecl::ModuleOrSymbol {
+            path: TypePath { segments },
+            alias,
+            span: start.merge(end),
+        })
     }
 
     fn parse_type_params(&mut self) -> Option<Vec<Ident>> {
@@ -594,10 +618,10 @@ impl Parser {
                     span: start.merge(end),
                 })
             }
-            TokenKind::Ident(name) => {
-                let tok = self.bump();
-                let ident = Spanned::new(name, tok.span);
-                let mut end = ident.span;
+            TokenKind::Ident(_) => {
+                let path = self.parse_type_path()?;
+                let start = path.span();
+                let mut end = start;
                 let mut args = Vec::new();
                 if self.eat(&TokenKind::Lt).is_some() {
                     while !self.at(&TokenKind::Gt) && !self.at_eof() {
@@ -608,9 +632,9 @@ impl Parser {
                     }
                     end = self.expect(&TokenKind::Gt)?.span;
                 }
-                let span = ident.span.merge(end);
+                let span = start.merge(end);
                 Some(TypeExpr {
-                    kind: TypeExprKind::Named { name: ident, args },
+                    kind: TypeExprKind::Named { path, args },
                     span,
                 })
             }
@@ -702,13 +726,11 @@ impl Parser {
     // ---- Patterns ----
 
     fn parse_type_path(&mut self) -> Option<TypePath> {
-        let base = self.expect_ident()?;
-        let member = if self.eat(&TokenKind::ColonColon).is_some() {
-            Some(self.expect_ident()?)
-        } else {
-            None
-        };
-        Some(TypePath { base, member })
+        let mut segments = vec![self.expect_ident()?];
+        while self.eat(&TokenKind::ColonColon).is_some() {
+            segments.push(self.expect_ident()?);
+        }
+        Some(TypePath { segments })
     }
 
     fn parse_irrefutable_pattern(&mut self) -> Option<Pattern> {
@@ -727,7 +749,7 @@ impl Parser {
                     self.check_irrefutable(e);
                 }
             }
-            PatternKind::StructOrVariant { path, fields, .. } if path.member.is_none() => {
+            PatternKind::StructOrVariant { fields, .. } => {
                 for f in fields {
                     if let Some(sub) = &f.pattern {
                         self.check_irrefutable(sub);
@@ -817,14 +839,14 @@ impl Parser {
                         kind: PatternKind::StructOrVariant { path, fields, rest },
                         span: pspan.merge(end),
                     })
-                } else if path.member.is_some() {
+                } else if !path.is_single() {
                     Some(Pattern {
                         kind: PatternKind::UnitVariant(path),
                         span: pspan,
                     })
                 } else {
                     Some(Pattern {
-                        kind: PatternKind::Binding(path.base),
+                        kind: PatternKind::Binding(path.segments.into_iter().next().unwrap()),
                         span: pspan,
                     })
                 }
@@ -2353,7 +2375,7 @@ impl Parser {
 
 fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
     match &expr.kind {
-        ExprKind::Path(path) if path.member.is_none() => Some(LValue::Local(path.base.clone())),
+        ExprKind::Path(path) if path.is_single() => Some(LValue::Local(path.first().clone())),
         ExprKind::Deref(inner) => Some(LValue::Deref(Box::new(expr_to_lvalue(inner)?))),
         ExprKind::FieldAccess { base, field } if !field.node.is_empty() => Some(LValue::Field {
             base: Box::new(expr_to_lvalue(base)?),

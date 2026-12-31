@@ -44,10 +44,8 @@ fun main(args: Array<String>) {
             stmt.execute(Files.readString(Path.of("schema.sql"), StandardCharsets.UTF_8))
             stmt.execute(Files.readString(Path.of("seed.sql"), StandardCharsets.UTF_8))
         }
-        for (moduleName in listOf("inventory", "showroom", "sales")) {
-            val sqlPath = Path.of("rpcql", "sql", "$moduleName.sql")
-            stmt.execute(Files.readString(sqlPath, StandardCharsets.UTF_8))
-        }
+        val sqlPath = Path.of("rpcql", "sql", "queries.sql")
+        stmt.execute(Files.readString(sqlPath, StandardCharsets.UTF_8))
     }
 
     val rawAddr = System.getenv("ADDR").orEmpty().ifEmpty { "127.0.0.1:8080" }

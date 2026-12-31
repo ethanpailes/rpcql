@@ -1,5 +1,6 @@
 use crate::sql::quote_ident;
 use rpcql_core::{CompiledModule, DialectError, Type};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// Emits a PostgreSQL SQL script that registers `module` in `rpcql.modules` (keyed by
@@ -76,6 +77,7 @@ pub fn emit_sql_wrappers_with_schema(
     } else {
         quote_ident(wrapper_schema)
     };
+    let mut emitted_fn_names: HashSet<String> = HashSet::new();
 
     for q in &module.queries {
         if let Some(doc) = &q.doc {
@@ -83,7 +85,14 @@ pub fn emit_sql_wrappers_with_schema(
                 let _ = writeln!(out, "-- {line}");
             }
         }
-        let fn_name = format!("{schema_ident}.{}", quote_ident(&q.name));
+        let sql_ident = q.name.replace("::", "__");
+        if !emitted_fn_names.insert(sql_ident.clone()) {
+            return Err(DialectError(format!(
+                "PostgreSQL wrapper function name collision on `{sql_ident}` (from `{}`)",
+                q.name
+            )));
+        }
+        let fn_name = format!("{schema_ident}.{}", quote_ident(&sql_ident));
         let params_sql: Vec<String> = q
             .named_params
             .iter()
@@ -162,7 +171,14 @@ pub fn emit_sql_wrappers_with_schema(
                 let _ = writeln!(out, "-- {line}");
             }
         }
-        let fn_name = format!("{schema_ident}.{}", quote_ident(&m.name));
+        let sql_ident = m.name.replace("::", "__");
+        if !emitted_fn_names.insert(sql_ident.clone()) {
+            return Err(DialectError(format!(
+                "PostgreSQL wrapper function name collision on `{sql_ident}` (from `{}`)",
+                m.name
+            )));
+        }
+        let fn_name = format!("{schema_ident}.{}", quote_ident(&sql_ident));
         let params_sql: Vec<String> = m
             .named_params
             .iter()

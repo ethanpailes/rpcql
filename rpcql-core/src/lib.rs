@@ -18,7 +18,7 @@ pub use dialect::{
     Dialect, DialectError, FnSig, HostRuntime, MockDialect, ParamBinding, ParamShape, SqlQuery,
 };
 pub use interface::{
-    InterfaceEnum, InterfaceField, InterfaceMod, InterfaceModReturn, InterfaceQuery,
+    qualify_name, InterfaceEnum, InterfaceField, InterfaceMod, InterfaceModReturn, InterfaceQuery,
     InterfaceRecordType, InterfaceSchema, InterfaceStruct, InterfaceType, InterfaceVariant,
     InterfaceVariantKind,
 };

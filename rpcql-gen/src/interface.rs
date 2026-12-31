@@ -20,6 +20,8 @@ pub struct InterfaceSchema {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InterfaceStruct {
+    #[serde(default)]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub type_params: Vec<String>,
@@ -31,6 +33,8 @@ pub struct InterfaceStruct {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InterfaceEnum {
+    #[serde(default)]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub type_params: Vec<String>,
@@ -68,6 +72,8 @@ pub struct InterfaceField {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InterfaceQuery {
+    #[serde(default)]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub doc: Option<String>,
@@ -76,14 +82,52 @@ pub struct InterfaceQuery {
     pub returns: InterfaceRecordType,
 }
 
+impl InterfaceQuery {
+    pub fn runtime_name(&self) -> String {
+        if self.module.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}::{}", self.module.join("::"), self.name)
+        }
+    }
+
+    pub fn pg_fn_name(&self) -> String {
+        if self.module.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}__{}", self.module.join("__"), self.name)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct InterfaceMod {
+    #[serde(default)]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub doc: Option<String>,
     #[serde(default)]
     pub params: Vec<InterfaceField>,
     pub returns: InterfaceModReturn,
+}
+
+impl InterfaceMod {
+    pub fn runtime_name(&self) -> String {
+        if self.module.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}::{}", self.module.join("::"), self.name)
+        }
+    }
+
+    pub fn pg_fn_name(&self) -> String {
+        if self.module.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}__{}", self.module.join("__"), self.name)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,11 +163,15 @@ pub enum InterfaceType {
         items: Vec<InterfaceType>,
     },
     Struct {
+        #[serde(default)]
+        module: Vec<String>,
         name: String,
         #[serde(default)]
         args: Vec<InterfaceType>,
     },
     Enum {
+        #[serde(default)]
+        module: Vec<String>,
         name: String,
         #[serde(default)]
         args: Vec<InterfaceType>,

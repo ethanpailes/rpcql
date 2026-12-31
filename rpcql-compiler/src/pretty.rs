@@ -211,6 +211,15 @@ impl Printer<'_> {
             ImportDecl::SchemaWildcard { .. } => {
                 self.out.push_str("import schema::*;");
             }
+            ImportDecl::ModuleOrSymbol { path, alias, .. } => {
+                self.out.push_str("import ");
+                self.print_type_path(path);
+                if let Some(a) = alias {
+                    self.out.push_str(" as ");
+                    self.out.push_str(&a.node);
+                }
+                self.out.push(';');
+            }
         }
     }
 
@@ -261,17 +270,18 @@ impl Printer<'_> {
     }
 
     fn print_type_path(&mut self, path: &TypePath) {
-        self.out.push_str(&path.base.node);
-        if let Some(m) = &path.member {
-            self.out.push_str("::");
-            self.out.push_str(&m.node);
+        for (i, seg) in path.segments.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str("::");
+            }
+            self.out.push_str(&seg.node);
         }
     }
 
     fn print_type_expr(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeExprKind::Named { name, args } => {
-                self.out.push_str(&name.node);
+            TypeExprKind::Named { path, args } => {
+                self.print_type_path(path);
                 if !args.is_empty() {
                     self.out.push('<');
                     for (i, a) in args.iter().enumerate() {
@@ -1301,9 +1311,8 @@ fn zero_ident(id: &mut Ident) {
 }
 
 fn zero_path(p: &mut TypePath) {
-    zero_ident(&mut p.base);
-    if let Some(m) = &mut p.member {
-        zero_ident(m);
+    for seg in &mut p.segments {
+        zero_ident(seg);
     }
 }
 
@@ -1408,14 +1417,21 @@ fn zero_import(imp: &mut ImportDecl) {
             *span = z();
         }
         ImportDecl::SchemaWildcard { span } => *span = z(),
+        ImportDecl::ModuleOrSymbol { path, alias, span } => {
+            zero_path(path);
+            if let Some(a) = alias {
+                zero_ident(a);
+            }
+            *span = z();
+        }
     }
 }
 
 fn zero_type(t: &mut TypeExpr) {
     t.span = z();
     match &mut t.kind {
-        TypeExprKind::Named { name, args } => {
-            zero_ident(name);
+        TypeExprKind::Named { path, args } => {
+            zero_path(path);
             args.iter_mut().for_each(zero_type);
         }
         TypeExprKind::Typeof(e) => zero_expr(e),

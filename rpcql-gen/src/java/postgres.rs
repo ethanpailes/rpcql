@@ -1,6 +1,6 @@
 use super::{
-    emit_javadoc, format_params_sig, java_ident, java_param_ident, java_string_literal,
-    row_record_name, to_camel_case,
+    ModuleLayout, emit_javadoc, format_params_sig, java_ident, java_param_ident,
+    java_string_literal, row_record_name, to_camel_case,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -11,6 +11,7 @@ pub(super) fn emit_client(
     out: &mut String,
     client_name: &str,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(), String> {
@@ -37,30 +38,36 @@ pub(super) fn emit_client(
     let schema_sql = quote_pg_ident(ctx.pg_schema);
 
     for q in &ctx.interface.queries {
+        let fn_name = q.pg_fn_name();
         emit_rows_method(
             out,
             &schema_sql,
             &q.name,
+            &fn_name,
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
             ctx,
+            layout,
             imports,
             needs_json_writer,
         )?;
     }
 
     for m in &ctx.interface.modifications {
+        let fn_name = m.pg_fn_name();
         match &m.returns {
             InterfaceModReturn::Rows { fields } => {
                 emit_rows_method(
                     out,
                     &schema_sql,
                     &m.name,
+                    &fn_name,
                     m.doc.as_deref(),
                     &m.params,
                     fields,
                     ctx,
+                    layout,
                     imports,
                     needs_json_writer,
                 )?;
@@ -70,9 +77,11 @@ pub(super) fn emit_client(
                     out,
                     &schema_sql,
                     &m.name,
+                    &fn_name,
                     m.doc.as_deref(),
                     &m.params,
                     ctx,
+                    layout,
                     imports,
                     needs_json_writer,
                 )?;
@@ -87,10 +96,11 @@ pub(super) fn emit_client(
 fn prepare_params(
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(String, Vec<String>, Vec<String>), String> {
-    let sig = format_params_sig(params, ctx, imports)?;
+    let sig = format_params_sig(params, ctx, layout, imports)?;
     let mut placeholders = Vec::with_capacity(params.len());
     let mut bind_stmts = Vec::with_capacity(params.len());
 
@@ -214,17 +224,19 @@ fn emit_rows_method(
     out: &mut String,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(), String> {
     imports.insert("java.util.ArrayList".to_string());
     imports.insert("java.util.List".to_string());
     let (sig, placeholders, bind_stmts) =
-        prepare_params(params, ctx, imports, needs_json_writer)?;
+        prepare_params(params, ctx, layout, imports, needs_json_writer)?;
 
     let mut select_cols = Vec::with_capacity(fields.len());
     for (cname, cty) in fields {
@@ -242,7 +254,7 @@ fn emit_rows_method(
     };
     let sql = format!(
         "SELECT {select_list} FROM {schema_sql}.{}({})",
-        quote_pg_ident(name),
+        quote_pg_ident(pg_fn_name),
         placeholders.join(", ")
     );
 
@@ -291,17 +303,19 @@ fn emit_count_method(
     out: &mut String,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(), String> {
     let (sig, placeholders, bind_stmts) =
-        prepare_params(params, ctx, imports, needs_json_writer)?;
+        prepare_params(params, ctx, layout, imports, needs_json_writer)?;
     let sql = format!(
         "SELECT {schema_sql}.{}({})",
-        quote_pg_ident(name),
+        quote_pg_ident(pg_fn_name),
         placeholders.join(", ")
     );
 

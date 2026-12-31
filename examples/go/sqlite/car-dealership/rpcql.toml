@@ -1,6 +1,6 @@
 dialect = "sqlite"
 schema = "schema.sql"
-queries = "rpcql/queries"
+entry = "rpcql/queries.rpcql"
 
 [codegen]
 lang = "go"

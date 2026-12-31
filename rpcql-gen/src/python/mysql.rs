@@ -18,10 +18,16 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json_decl = if let Some(expr) = ctx.shared_module_expr {
+        format!("_RPCQL_MODULE_JSON = {expr}")
+    } else {
+        let module_json = ctx.module_json.ok_or_else(|| {
+            "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                .to_string()
+        })?;
+        let lit = serde_json::to_string(module_json).expect("string serialization is infallible");
+        format!("_RPCQL_MODULE_JSON: str = {lit}")
+    };
     for m in &ctx.interface.modifications {
         if matches!(m.returns, InterfaceModReturn::Rows { .. }) {
             return Err(format!(
@@ -39,8 +45,7 @@ pub(super) fn emit_client(
         imports.add_alias("json", "_json");
     }
 
-    let lit = serde_json::to_string(module_json).expect("string serialization is infallible");
-    let _ = writeln!(out, "_RPCQL_MODULE_JSON: str = {lit}\n\n");
+    let _ = writeln!(out, "{module_json_decl}\n\n");
 
     out.push_str(concat!(
         "class _Cursor(Protocol):\n",
@@ -91,10 +96,10 @@ pub(super) fn emit_client(
         emit_docstring(out, q.doc.as_deref(), "        ");
         let args_expr = format_args_json(&q.params, needs_json_helper);
         let _ = writeln!(out, "        _rpcql_args = {args_expr}");
+        let runtime_name = q.runtime_name();
         let _ = writeln!(
             out,
-            "        _rpcql_sql, _rpcql_params = _rpcqlmysql.plan_query(_RPCQL_MODULE_JSON, {:?}, _rpcql_args)",
-            q.name
+            "        _rpcql_sql, _rpcql_params = _rpcqlmysql.plan_query(_RPCQL_MODULE_JSON, {runtime_name:?}, _rpcql_args)"
         );
         out.push_str(concat!(
             "        with self._conn.cursor() as _rpcql_cur:\n",
@@ -125,10 +130,10 @@ pub(super) fn emit_client(
         emit_docstring(out, m.doc.as_deref(), "        ");
         let args_expr = format_args_json(&m.params, needs_json_helper);
         let _ = writeln!(out, "        _rpcql_args = {args_expr}");
+        let runtime_name = m.runtime_name();
         let _ = writeln!(
             out,
-            "        _rpcql_plan = _rpcqlmysql.plan_mod(_RPCQL_MODULE_JSON, {:?}, _rpcql_args)",
-            m.name
+            "        _rpcql_plan = _rpcqlmysql.plan_mod(_RPCQL_MODULE_JSON, {runtime_name:?}, _rpcql_args)"
         );
         out.push_str(concat!(
             "        if _rpcql_plan is None:\n",

@@ -98,24 +98,39 @@ fn run_compile(args: CompileArgs) -> Result<(), String> {
 
     let source = fs::read_to_string(&args.source)
         .map_err(|e| format!("failed to read `{}`: {e}", args.source.display()))?;
+    let root_dir = args
+        .source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let loader = rpcql_compiler::FsModuleLoader::new(root_dir);
 
     let output = match args.dialect {
         DialectArg::Sqlite => {
             let catalog = load_catalog(&args, &SqliteDialect)?;
-            rpcql_compiler::compile(&source, &catalog, &SqliteDialect)
+            rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &SqliteDialect)
         }
         DialectArg::Postgres => {
             let catalog = load_catalog(&args, &PgDialect)?;
-            rpcql_compiler::compile(&source, &catalog, &PgDialect)
+            rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &PgDialect)
         }
         DialectArg::Mysql => {
             let catalog = load_catalog(&args, &MysqlDialect)?;
-            rpcql_compiler::compile(&source, &catalog, &MysqlDialect)
+            rpcql_compiler::compile_with_loader(&source, &loader, &catalog, &MysqlDialect)
         }
     }
     .map_err(|errs| {
         errs.iter()
-            .map(|d| d.format(&source))
+            .map(|d| {
+                if let Some(m) = &d.module
+                    && let Some(path) = loader.resolve_path(m)
+                    && let Ok(mod_src) = fs::read_to_string(&path)
+                {
+                    d.format_in_file(&path.display().to_string(), &mod_src)
+                } else {
+                    d.format(&source)
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     })?;

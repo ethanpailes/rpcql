@@ -19,18 +19,23 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json_decl = if let Some(expr) = ctx.shared_module_expr {
+        format!("_RPCQL_MODULE_JSON = {expr}")
+    } else {
+        let module_json = ctx.module_json.ok_or_else(|| {
+            "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                .to_string()
+        })?;
+        let lit = serde_json::to_string(module_json).expect("string serialization is infallible");
+        format!("_RPCQL_MODULE_JSON: str = {lit}")
+    };
 
     imports.add_from("typing", "Protocol");
     if !ctx.interface.queries.is_empty() || !ctx.interface.modifications.is_empty() {
         imports.add_alias("json", "_json");
     }
 
-    let lit = serde_json::to_string(module_json).expect("string serialization is infallible");
-    let _ = writeln!(out, "_RPCQL_MODULE_JSON: str = {lit}\n\n");
+    let _ = writeln!(out, "{module_json_decl}\n\n");
 
     out.push_str(concat!(
         "class Executor(Protocol):\n",
@@ -50,10 +55,12 @@ pub(super) fn emit_client(
     ));
 
     for q in &ctx.interface.queries {
+        let runtime_name = q.runtime_name();
         emit_rows_method(
             out,
             "query_json",
             &q.name,
+            &runtime_name,
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
@@ -64,6 +71,7 @@ pub(super) fn emit_client(
     }
 
     for m in &ctx.interface.modifications {
+        let runtime_name = m.runtime_name();
         match &m.returns {
             InterfaceModReturn::Count => {
                 out.push('\n');
@@ -75,8 +83,7 @@ pub(super) fn emit_client(
                 let _ = writeln!(out, "        _rpcql_args = {args_expr}");
                 let _ = writeln!(
                     out,
-                    "        return self._executor.mod_count_json(_RPCQL_MODULE_JSON, {:?}, _rpcql_args)",
-                    m.name
+                    "        return self._executor.mod_count_json(_RPCQL_MODULE_JSON, {runtime_name:?}, _rpcql_args)"
                 );
             }
             InterfaceModReturn::Rows { fields } => {
@@ -84,6 +91,7 @@ pub(super) fn emit_client(
                     out,
                     "mod_rows_json",
                     &m.name,
+                    &runtime_name,
                     m.doc.as_deref(),
                     &m.params,
                     fields,
@@ -104,6 +112,7 @@ fn emit_rows_method(
     out: &mut String,
     exec_method: &str,
     name: &str,
+    runtime_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
@@ -121,7 +130,7 @@ fn emit_rows_method(
     let _ = writeln!(out, "        _rpcql_args = {args_expr}");
     let _ = writeln!(
         out,
-        "        _rpcql_raw = self._executor.{exec_method}(_RPCQL_MODULE_JSON, {name:?}, _rpcql_args)"
+        "        _rpcql_raw = self._executor.{exec_method}(_RPCQL_MODULE_JSON, {runtime_name:?}, _rpcql_args)"
     );
     if fields.is_empty() {
         let _ = writeln!(

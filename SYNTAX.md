@@ -123,19 +123,28 @@ item           = import_decl
                | DOC_COMMENT* modify_decl ;
 ```
 
-### 3.1 Table Imports
+### 3.1 Imports
 
-Table imports bring database tables from the host engine's catalog into scope without requiring the author to repeat their schemas. They may appear at the top level or inside any block (including function and query bodies).
+`import` declarations bring either database tables from the host catalog (`schema`) or other `.rpcql` modules/symbols into scope.
 
 ```ebnf
-import_decl    = "import" "schema" "::" ( IDENT | "*" ) ";" ;
+import_decl    = "import" "schema" "::" ( IDENT | "*" ) ";"
+               | "import" type_path ( "as" IDENT )? ";" ;
 ```
+
+(`as` is a contextual keyword recognized only inside `import_decl`.)
+
+- **Table imports** (`import schema::users;`, `import schema::*;`) may appear at the top level or inside any block.
+- **Module and symbol imports** (`import inventory;`, `import common::pagination as page;`, `import common::Patch;`, `import common::Patch as P;`) may appear **only at the top level** and do **not** allow wildcard `*` imports.
 
 Examples:
 
 ```rust
 import schema::*;
 import schema::users;
+import inventory;
+import common::pagination as page;
+import common::Patch;
 ```
 
 ### 3.2 Type Aliases, Structs, and Enums
@@ -274,7 +283,7 @@ match_struct_fields
 match_struct_field
                = IDENT ( ":" match_pattern )? ;
 
-type_path      = IDENT ( "::" IDENT )? ;
+type_path      = IDENT ( "::" IDENT )* ;
 ```
 
 ---

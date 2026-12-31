@@ -299,6 +299,8 @@ pub struct StructFieldDef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructDef {
     pub id: StructId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
     pub name: String,
     pub type_params: Vec<String>,
     pub fields: Vec<StructFieldDef>,
@@ -322,6 +324,8 @@ pub struct EnumVariantDef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumDef {
     pub id: EnumId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
     pub name: String,
     pub type_params: Vec<String>,
     pub variants: Vec<EnumVariantDef>,

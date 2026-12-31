@@ -13,9 +13,7 @@ use uuid::Uuid;
 
 const SCHEMA_SQL: &str = include_str!("../schema.sql");
 const SEED_SQL: &str = include_str!("../seed.sql");
-const INVENTORY_SQL: &str = include_str!("../rpcql/sql/inventory.sql");
-const SHOWROOM_SQL: &str = include_str!("../rpcql/sql/showroom.sql");
-const SALES_SQL: &str = include_str!("../rpcql/sql/sales.sql");
+const QUERIES_SQL: &str = include_str!("../rpcql/sql/queries.sql");
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -66,9 +64,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         client.batch_execute(SCHEMA_SQL).await?;
         client.batch_execute(SEED_SQL).await?;
     }
-    client.batch_execute(INVENTORY_SQL).await?;
-    client.batch_execute(SHOWROOM_SQL).await?;
-    client.batch_execute(SALES_SQL).await?;
+    client.batch_execute(QUERIES_SQL).await?;
 
     let addr = env::var("ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let listener = TcpListener::bind(&addr).await?;

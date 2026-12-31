@@ -2,13 +2,24 @@ mod mysql;
 mod postgres;
 mod sqlite;
 
-use crate::backend::{GenContext, LanguageBackend};
+use crate::backend::{
+    GenContext, LanguageBackend, has_entries, is_empty_slice, partition_modules, pascal_case,
+};
 use crate::interface::{
     InterfaceEnum, InterfaceField, InterfaceModReturn, InterfaceStruct, InterfaceType,
     InterfaceVariantKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::PathBuf;
+
+const MODULE_JSON_CHUNK_CHARS: usize = 8192;
+
+pub(super) struct ModuleLayout<'a> {
+    pub(super) base_pkg: &'a str,
+    pub(super) root_mod_name: &'a str,
+    pub(super) root_client_override: Option<&'a str>,
+}
 
 pub struct JavaBackend;
 
@@ -33,46 +44,152 @@ impl LanguageBackend for JavaBackend {
             .package_name_override
             .or(ctx.config.java.package_name.as_deref())
             .unwrap_or("rpcql");
-        validate_java_package(pkg_name)?;
-
-        let client_name = ctx
+        let root_client_override = ctx
             .client_name_override
-            .or(ctx.config.java.client_name.as_deref())
-            .map(String::from)
-            .unwrap_or_else(|| format!("{}Client", to_pascal_case(ctx.module_name)));
+            .or(ctx.config.java.client_name.as_deref());
+        let layout = ModuleLayout {
+            base_pkg: pkg_name,
+            root_mod_name: ctx.module_name,
+            root_client_override,
+        };
+        generate_unit(ctx, &layout, true)
+    }
 
-        let mut imports: BTreeSet<String> = BTreeSet::new();
-        imports.insert("java.util.Objects".to_string());
-        let mut needs_json_writer = false;
-        let mut body = String::new();
+    fn generate_multi(&self, ctx: &GenContext<'_>) -> Result<BTreeMap<PathBuf, String>, String> {
+        let base_pkg = ctx
+            .package_name_override
+            .or(ctx.config.java.package_name.as_deref())
+            .unwrap_or("rpcql");
+        validate_java_package(base_pkg)?;
 
-        for st in &ctx.interface.structs {
-            emit_struct(&mut body, st, ctx, &mut imports)?;
+        let root_client_override = ctx
+            .client_name_override
+            .or(ctx.config.java.client_name.as_deref());
+
+        let part = partition_modules(ctx.interface);
+        let has_non_root = part
+            .modules
+            .iter()
+            .any(|(path, slice)| !path.is_empty() && !is_empty_slice(slice));
+        if root_client_override.is_some() && has_non_root {
+            return Err(
+                "client_name cannot be overridden when generating multiple Java modules"
+                    .to_string(),
+            );
         }
 
-        for en in &ctx.interface.enums {
-            emit_enum(&mut body, en, ctx, &mut imports)?;
-        }
+        let layout = ModuleLayout {
+            base_pkg,
+            root_mod_name: ctx.module_name,
+            root_client_override,
+        };
 
-        for q in &ctx.interface.queries {
-            let row_name = row_record_name(&q.name);
-            let doc = format!("Output row for query {{@code {}}}.", q.name);
-            emit_row_record(&mut body, &row_name, &doc, &q.returns.fields, ctx, &mut imports)?;
-        }
+        let mut files = BTreeMap::new();
+        let any_entries = part.modules.values().any(has_entries);
+        let shared_expr = if let Some(json) = ctx.module_json
+            && any_entries
+            && matches!(ctx.interface.dialect.as_str(), "sqlite" | "mysql")
+        {
+            files.insert(
+                PathBuf::from("RpcqlModule.java"),
+                emit_rpcql_module_class(base_pkg, json),
+            );
+            Some(format!("{base_pkg}.RpcqlModule.MODULE_JSON"))
+        } else {
+            None
+        };
 
-        for m in &ctx.interface.modifications {
-            if let InterfaceModReturn::Rows { fields } = &m.returns {
-                let row_name = row_record_name(&m.name);
-                let doc = format!("Output row for modify {{@code {}}}.", m.name);
-                emit_row_record(&mut body, &row_name, &doc, fields, ctx, &mut imports)?;
+        for (path, slice) in &part.modules {
+            if is_empty_slice(slice) {
+                continue;
             }
+            let (pkg, class_name, rel_path) =
+                java_module_coords(base_pkg, path, ctx.module_name, root_client_override);
+            let sub_ctx = GenContext {
+                module_name: ctx.module_name,
+                client_name_override: Some(&class_name),
+                package_name_override: Some(&pkg),
+                interface: slice,
+                all_interface: ctx.all_interface,
+                current_module: path,
+                shared_module_expr: shared_expr.as_deref(),
+                go_import_prefix: ctx.go_import_prefix,
+                module_json: ctx.module_json,
+                driver: ctx.driver,
+                pg_schema: ctx.pg_schema,
+                config: ctx.config,
+            };
+            let content = generate_unit(&sub_ctx, &layout, has_entries(slice))?;
+            files.insert(rel_path, content);
         }
 
+        Ok(files)
+    }
+}
+
+fn generate_unit(
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+    include_client: bool,
+) -> Result<String, String> {
+    let pkg_name = ctx
+        .package_name_override
+        .or(ctx.config.java.package_name.as_deref())
+        .unwrap_or("rpcql");
+    validate_java_package(pkg_name)?;
+
+    let client_name = ctx
+        .client_name_override
+        .or(ctx.config.java.client_name.as_deref())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}Client", pascal_case(ctx.module_name)));
+
+    let mut imports: BTreeSet<String> = BTreeSet::new();
+    let mut needs_json_writer = false;
+    let mut body = String::new();
+
+    if !include_client {
+        let _ = writeln!(body, "    private {client_name}() {{}}\n");
+    }
+
+    for st in &ctx.interface.structs {
+        emit_struct(&mut body, st, ctx, layout, &mut imports)?;
+    }
+
+    for en in &ctx.interface.enums {
+        emit_enum(&mut body, en, ctx, layout, &mut imports)?;
+    }
+
+    for q in &ctx.interface.queries {
+        let row_name = row_record_name(&q.name);
+        let doc = format!("Output row for query {{@code {}}}.", q.name);
+        emit_row_record(
+            &mut body,
+            &row_name,
+            &doc,
+            &q.returns.fields,
+            ctx,
+            layout,
+            &mut imports,
+        )?;
+    }
+
+    for m in &ctx.interface.modifications {
+        if let InterfaceModReturn::Rows { fields } = &m.returns {
+            let row_name = row_record_name(&m.name);
+            let doc = format!("Output row for modify {{@code {}}}.", m.name);
+            emit_row_record(&mut body, &row_name, &doc, fields, ctx, layout, &mut imports)?;
+        }
+    }
+
+    if include_client {
+        imports.insert("java.util.Objects".to_string());
         match ctx.interface.dialect.as_str() {
             "postgres" => postgres::emit_client(
                 &mut body,
                 &client_name,
                 ctx,
+                layout,
                 &mut imports,
                 &mut needs_json_writer,
             )?,
@@ -80,6 +197,7 @@ impl LanguageBackend for JavaBackend {
                 &mut body,
                 &client_name,
                 ctx,
+                layout,
                 &mut imports,
                 &mut needs_json_writer,
             )?,
@@ -87,46 +205,139 @@ impl LanguageBackend for JavaBackend {
                 &mut body,
                 &client_name,
                 ctx,
+                layout,
                 &mut imports,
                 &mut needs_json_writer,
             )?,
             other => return Err(format!("unsupported dialect `{other}` for Java backend")),
         }
+    }
 
-        if needs_json_writer {
-            emit_json_writer(&mut body, ctx, &mut imports);
+    if needs_json_writer {
+        emit_json_writer(&mut body, ctx, layout, &mut imports);
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// @generated by rpcql-gen (dialect: {}, driver: {}, format_version: {}, content_hash: {}).",
+        ctx.interface.dialect,
+        ctx.driver,
+        ctx.interface.format_version,
+        ctx.interface.content_hash
+    );
+    out.push_str("// Do not edit by hand.\n\n");
+    let _ = writeln!(out, "package {pkg_name};\n");
+
+    for imp in &imports {
+        let _ = writeln!(out, "import {imp};");
+    }
+    if !imports.is_empty() {
+        out.push('\n');
+    }
+
+    let _ = writeln!(out, "public final class {client_name} {{");
+    out.push_str(&body);
+    out.push_str("}\n");
+    Ok(out)
+}
+
+fn java_module_coords(
+    base_pkg: &str,
+    module: &[String],
+    root_mod_name: &str,
+    root_client_override: Option<&str>,
+) -> (String, String, PathBuf) {
+    if module.is_empty() {
+        let class_name = root_client_override
+            .map(String::from)
+            .unwrap_or_else(|| format!("{}Client", pascal_case(root_mod_name)));
+        let file = PathBuf::from(format!("{class_name}.java"));
+        (base_pkg.to_string(), class_name, file)
+    } else {
+        let parent = &module[..module.len() - 1];
+        let last = &module[module.len() - 1];
+        let package = if parent.is_empty() {
+            base_pkg.to_string()
+        } else {
+            format!("{base_pkg}.{}", parent.join("."))
+        };
+        let class_name = format!("{}Client", pascal_case(last));
+        let mut file = PathBuf::new();
+        for seg in parent {
+            file.push(seg);
         }
+        file.push(format!("{class_name}.java"));
+        (package, class_name, file)
+    }
+}
 
-        let mut out = String::new();
+fn format_type_ref(
+    module: &[String],
+    name: &str,
+    ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
+) -> String {
+    let java_type_name = java_ident(&to_pascal_case(name));
+    if module == ctx.current_module {
+        java_type_name
+    } else {
+        let (target_pkg, target_class, _) = java_module_coords(
+            layout.base_pkg,
+            module,
+            layout.root_mod_name,
+            layout.root_client_override,
+        );
+        format!("{target_pkg}.{target_class}.{java_type_name}")
+    }
+}
+
+fn emit_rpcql_module_class(base_pkg: &str, module_json: &str) -> String {
+    let mut out = String::new();
+    out.push_str("// @generated by rpcql-gen. Do not edit by hand.\n\n");
+    let _ = writeln!(out, "package {base_pkg};\n");
+    out.push_str("public final class RpcqlModule {\n");
+    out.push_str("    public static final String MODULE_JSON = buildModuleJson();\n\n");
+    out.push_str("    private RpcqlModule() {}\n\n");
+    emit_build_module_json(&mut out, module_json);
+    out.push_str("}\n");
+    out
+}
+
+pub(super) fn emit_build_module_json(out: &mut String, module_json: &str) {
+    // Split MODULE_JSON across StringBuilder.append calls to stay under the JVM's 65,535-byte
+    // CONSTANT_Utf8 literal limit even for large compiled modules.
+    let _ = writeln!(
+        out,
+        "    private static String buildModuleJson() {{\n        StringBuilder sb = new StringBuilder({});",
+        module_json.len()
+    );
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (byte_idx, _) in module_json.char_indices() {
+        if count == MODULE_JSON_CHUNK_CHARS {
+            let chunk = &module_json[start..byte_idx];
+            let _ = writeln!(out, "        sb.append({});", java_string_literal(chunk));
+            start = byte_idx;
+            count = 0;
+        }
+        count += 1;
+    }
+    if start < module_json.len() || module_json.is_empty() {
         let _ = writeln!(
             out,
-            "// @generated by rpcql-gen (dialect: {}, driver: {}, format_version: {}, content_hash: {}).",
-            ctx.interface.dialect,
-            ctx.driver,
-            ctx.interface.format_version,
-            ctx.interface.content_hash
+            "        sb.append({});",
+            java_string_literal(&module_json[start..])
         );
-        out.push_str("// Do not edit by hand.\n\n");
-        let _ = writeln!(out, "package {pkg_name};\n");
-
-        for imp in &imports {
-            let _ = writeln!(out, "import {imp};");
-        }
-        if !imports.is_empty() {
-            out.push('\n');
-        }
-
-        let _ = writeln!(out, "public final class {client_name} {{");
-        out.push_str(&body);
-        out.push_str("}\n");
-        Ok(out)
     }
+    out.push_str("        return sb.toString();\n    }\n\n");
 }
 
 fn emit_struct(
     out: &mut String,
     st: &InterfaceStruct,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     emit_javadoc(out, st.doc.as_deref(), "    ");
@@ -139,7 +350,7 @@ fn emit_struct(
     let _ = writeln!(out, "    public record {name}{tp}(");
     for (idx, f) in st.fields.iter().enumerate() {
         let fname = java_ident(&to_camel_case(&f.name));
-        let ty_str = format_java_type(&f.ty, false, ctx, imports)?;
+        let ty_str = format_java_type(&f.ty, false, ctx, layout, imports)?;
         let comma = if idx + 1 < st.fields.len() { "," } else { "" };
         let _ = writeln!(out, "        {ty_str} {fname}{comma}");
     }
@@ -151,6 +362,7 @@ fn emit_enum(
     out: &mut String,
     en: &InterfaceEnum,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let is_all_unit = is_unit_enum(en);
@@ -201,7 +413,7 @@ fn emit_enum(
                 let _ = writeln!(out, "        record {vname}{tp}() implements {name}{tp} {{}}");
             }
             InterfaceVariantKind::Tuple { fields } if fields.len() == 1 => {
-                let ty_str = format_java_type(&fields[0], false, ctx, imports)?;
+                let ty_str = format_java_type(&fields[0], false, ctx, layout, imports)?;
                 let _ = writeln!(
                     out,
                     "        record {vname}{tp}({ty_str} value) implements {name}{tp} {{}}"
@@ -210,7 +422,7 @@ fn emit_enum(
             InterfaceVariantKind::Tuple { fields } => {
                 let mut parts = Vec::with_capacity(fields.len());
                 for (i, fty) in fields.iter().enumerate() {
-                    let ty_str = format_java_type(fty, false, ctx, imports)?;
+                    let ty_str = format_java_type(fty, false, ctx, layout, imports)?;
                     parts.push(format!("{ty_str} field{i}"));
                 }
                 let _ = writeln!(
@@ -222,7 +434,7 @@ fn emit_enum(
             InterfaceVariantKind::Struct { fields } => {
                 let mut parts = Vec::with_capacity(fields.len());
                 for f in fields {
-                    let ty_str = format_java_type(&f.ty, false, ctx, imports)?;
+                    let ty_str = format_java_type(&f.ty, false, ctx, layout, imports)?;
                     let fname = java_ident(&to_camel_case(&f.name));
                     parts.push(format!("{ty_str} {fname}"));
                 }
@@ -244,6 +456,7 @@ fn emit_row_record(
     doc: &str,
     fields: &BTreeMap<String, InterfaceType>,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     emit_javadoc(out, Some(doc), "    ");
@@ -255,7 +468,7 @@ fn emit_row_record(
     let total = fields.len();
     for (idx, (cname, cty)) in fields.iter().enumerate() {
         let fname = java_ident(&to_camel_case(cname));
-        let ty_str = format_java_type(cty, false, ctx, imports)?;
+        let ty_str = format_java_type(cty, false, ctx, layout, imports)?;
         let comma = if idx + 1 < total { "," } else { "" };
         let _ = writeln!(out, "        {ty_str} {fname}{comma}");
     }
@@ -266,6 +479,7 @@ fn emit_row_record(
 fn emit_json_writer(
     out: &mut String,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
 ) {
     imports.insert("java.util.HexFormat".to_string());
@@ -286,8 +500,8 @@ fn emit_json_writer(
         "        }\n",
     ));
 
-    for st in &ctx.interface.structs {
-        let name = java_ident(&to_pascal_case(&st.name));
+    for st in &ctx.all_interface.structs {
+        let name = format_type_ref(&st.module, &st.name, ctx, layout);
         let wc = fmt_wildcards(st.type_params.len());
         let _ = writeln!(out, "        if (value instanceof {name}{wc} v) {{");
         out.push_str("            sb.append('{');\n");
@@ -313,8 +527,8 @@ fn emit_json_writer(
         out.push_str("            sb.append('}');\n            return;\n        }\n");
     }
 
-    for en in &ctx.interface.enums {
-        let name = java_ident(&to_pascal_case(&en.name));
+    for en in &ctx.all_interface.enums {
+        let name = format_type_ref(&en.module, &en.name, ctx, layout);
         if is_unit_enum(en) {
             let _ = writeln!(
                 out,
@@ -484,12 +698,13 @@ pub(super) fn row_record_name(name: &str) -> String {
 pub(super) fn format_params_sig(
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
 ) -> Result<String, String> {
     let mut parts = Vec::with_capacity(params.len());
     for p in params {
         let pname = java_param_ident(&to_camel_case(&p.name));
-        let ty_str = format_java_type(&p.ty, false, ctx, imports)?;
+        let ty_str = format_java_type(&p.ty, false, ctx, layout, imports)?;
         parts.push(format!("{ty_str} {pname}"));
     }
     Ok(parts.join(", "))
@@ -499,6 +714,7 @@ pub(super) fn format_java_type(
     ty: &InterfaceType,
     boxed: bool,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
 ) -> Result<String, String> {
     match ty {
@@ -511,10 +727,10 @@ pub(super) fn format_java_type(
             };
             Ok(if boxed { box_primitive(&raw) } else { raw })
         }
-        InterfaceType::Maybe { inner } => format_java_type(inner, true, ctx, imports),
+        InterfaceType::Maybe { inner } => format_java_type(inner, true, ctx, layout, imports),
         InterfaceType::List { inner } => {
             imports.insert("java.util.List".to_string());
-            let inner_str = format_java_type(inner, true, ctx, imports)?;
+            let inner_str = format_java_type(inner, true, ctx, layout, imports)?;
             Ok(format!("List<{inner_str}>"))
         }
         InterfaceType::Unit => Ok("Void".to_string()),
@@ -522,14 +738,15 @@ pub(super) fn format_java_type(
             imports.insert("java.util.List".to_string());
             Ok("List<Object>".to_string())
         }
-        InterfaceType::Struct { name, args } | InterfaceType::Enum { name, args } => {
-            let base = java_ident(&to_pascal_case(name));
+        InterfaceType::Struct { module, name, args }
+        | InterfaceType::Enum { module, name, args } => {
+            let base = format_type_ref(module, name, ctx, layout);
             if args.is_empty() {
                 Ok(base)
             } else {
                 let parts = args
                     .iter()
-                    .map(|a| format_java_type(a, true, ctx, imports))
+                    .map(|a| format_java_type(a, true, ctx, layout, imports))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("{base}<{}>", parts.join(", ")))
             }

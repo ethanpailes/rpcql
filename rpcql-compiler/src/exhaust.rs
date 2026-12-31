@@ -116,29 +116,35 @@ fn lower_pat(
             }
         }
         PatternKind::UnitVariant(path) => {
-            if let (InfType::Enum { id, .. }, Some(member)) = (&ty, &path.member) {
-                if let Some(def) = enums.get(id) {
-                    if let Some(idx) = def.variants.iter().position(|v| v.name == member.node) {
-                        return Pat::Ctor(Ctor::EnumVariant(*id, idx), vec![]);
+            if let InfType::Enum { id, .. } = &ty {
+                if path.segments.len() >= 2 {
+                    let member = path.last();
+                    if let Some(def) = enums.get(id) {
+                        if let Some(idx) = def.variants.iter().position(|v| v.name == member.node) {
+                            return Pat::Ctor(Ctor::EnumVariant(*id, idx), vec![]);
+                        }
                     }
                 }
             }
             Pat::Wild
         }
         PatternKind::TupleVariant { path, elems } => {
-            if let (InfType::Enum { id, args, .. }, Some(member)) = (&ty, &path.member) {
-                if let Some(def) = enums.get(id) {
-                    if let Some(idx) = def.variants.iter().position(|v| v.name == member.node) {
-                        if let EnumVariantKind::Tuple(vtys) = &def.variants[idx].kind {
-                            let subs = elems
-                                .iter()
-                                .zip(vtys.iter())
-                                .map(|(p, t)| {
-                                    let it = InfType::from_core(t).substitute_params(args);
-                                    lower_pat(p, &it, structs, enums, tctx)
-                                })
-                                .collect();
-                            return Pat::Ctor(Ctor::EnumVariant(*id, idx), subs);
+            if let InfType::Enum { id, args, .. } = &ty {
+                if path.segments.len() >= 2 {
+                    let member = path.last();
+                    if let Some(def) = enums.get(id) {
+                        if let Some(idx) = def.variants.iter().position(|v| v.name == member.node) {
+                            if let EnumVariantKind::Tuple(vtys) = &def.variants[idx].kind {
+                                let subs = elems
+                                    .iter()
+                                    .zip(vtys.iter())
+                                    .map(|(p, t)| {
+                                        let it = InfType::from_core(t).substitute_params(args);
+                                        lower_pat(p, &it, structs, enums, tctx)
+                                    })
+                                    .collect();
+                                return Pat::Ctor(Ctor::EnumVariant(*id, idx), subs);
+                            }
                         }
                     }
                 }
@@ -150,8 +156,8 @@ fn lower_pat(
             for f in fields {
                 field_map.insert(f.name.node.as_str(), f.pattern.as_ref());
             }
-            match (&ty, &path.member) {
-                (InfType::Struct { id, args, .. }, None) => {
+            match &ty {
+                InfType::Struct { id, args, .. } => {
                     if let Some(def) = structs.get(id) {
                         let subs = def
                             .fields
@@ -167,7 +173,8 @@ fn lower_pat(
                         return Pat::Ctor(Ctor::Struct(def.fields.len()), subs);
                     }
                 }
-                (InfType::Enum { id, args, .. }, Some(member)) => {
+                InfType::Enum { id, args, .. } if path.segments.len() >= 2 => {
+                    let member = path.last();
                     if let Some(def) = enums.get(id) {
                         if let Some(idx) = def.variants.iter().position(|v| v.name == member.node) {
                             if let EnumVariantKind::Struct(vfields) = &def.variants[idx].kind {

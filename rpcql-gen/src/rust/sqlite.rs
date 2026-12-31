@@ -1,6 +1,6 @@
 use super::{
-    emit_doc, enum_fn_name, fmt_type_params, format_rust_type, row_struct_name, rust_ident,
-    struct_fn_name, TypeGraph,
+    emit_doc, enum_fn_name, fmt_type_params, format_rust_type, make_raw_string_literal,
+    qualify_type_path, row_struct_name, rust_ident, struct_fn_name, TypeGraph,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceModReturn, InterfaceType, InterfaceVariantKind};
@@ -12,6 +12,7 @@ pub(super) fn emit_client(
     client_name: &str,
     graph: &TypeGraph,
     ctx: &GenContext<'_>,
+    skip_module_json_const: bool,
 ) -> Result<(), String> {
     if ctx.driver != "rusqlite" {
         return Err(format!(
@@ -19,16 +20,25 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
 
-    let raw_lit = make_raw_string_literal(module_json);
-    let _ = writeln!(
-        out,
-        "#[allow(dead_code)]\nconst __RPCQL_MODULE_JSON: &str = {raw_lit};\n"
-    );
+    if !skip_module_json_const {
+        if let Some(expr) = ctx.shared_module_expr {
+            let _ = writeln!(
+                out,
+                "#[allow(dead_code)]\nconst __RPCQL_MODULE_JSON: &str = {expr};\n"
+            );
+        } else {
+            let module_json = ctx.module_json.ok_or_else(|| {
+                "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                    .to_string()
+            })?;
+            let raw_lit = make_raw_string_literal(module_json);
+            let _ = writeln!(
+                out,
+                "#[allow(dead_code)]\nconst __RPCQL_MODULE_JSON: &str = {raw_lit};\n"
+            );
+        }
+    }
 
     out.push_str(
         "#[allow(dead_code, clippy::all)]\n\
@@ -117,7 +127,7 @@ Ok(())\n    \
 let mut __out = Vec::with_capacity(__rows.len());\n        \
 for __row in __rows {{\n            \
 __out.push({row_name} {{",
-            q.name
+            q.runtime_name()
         );
         for (cname, cty) in &q.returns.fields {
             let dec = decode_row_col(cname, cty)?;
@@ -156,7 +166,7 @@ Ok(__out)\n    \
                 let _ = writeln!(
                     out,
                     "        ];\n        Ok(self.runner.execute_mod_count(&self.module, {:?}, __args)?)\n    }}\n",
-                    m.name
+                    m.runtime_name()
                 );
             }
             InterfaceModReturn::Rows { fields } => {
@@ -180,7 +190,7 @@ Ok(__out)\n    \
 let mut __out = Vec::with_capacity(__rows.len());\n        \
 for __row in __rows {{\n            \
 __out.push({row_name} {{",
-                    m.name
+                    m.runtime_name()
                 );
                 for (cname, cty) in fields {
                     let dec = decode_row_col(cname, cty)?;
@@ -197,23 +207,26 @@ Ok(__out)\n    \
     }
     out.push_str("}\n\n");
 
-    for s in &ctx.interface.structs {
-        let (tp_map, generics, fn_args) = encoder_sig(&s.name, &s.type_params);
+    for s in &ctx.all_interface.structs {
+        let qual_ty = qualify_type_path(&s.module, &s.name, ctx.current_module);
+        let (tp_map, generics, fn_args) = encoder_sig(&qual_ty, &s.type_params);
+        let mod_match = module_match_expr("s", &s.module);
+        let disp_name = display_qualified_name(&s.module, &s.name);
         let _ = writeln!(
             out,
             "#[allow(dead_code, non_snake_case, clippy::all)]\n\
 fn {}{generics}({}) -> Result<rpcql_interp::Value<rpcql_sqlite::SqliteScalar>, Error> {{\n    \
-let __struct_id = __module.structs.iter().find(|s| s.name == {:?}).map(|s| s.id)\n        \
+let __struct_id = __module.structs.iter().find(|s| {mod_match} && s.name == {:?}).map(|s| s.id)\n        \
 .ok_or_else(|| Error::Module(\"missing struct `{}` in module\".to_string()))?;\n    \
 let mut __fields = std::collections::BTreeMap::new();",
-            struct_fn_name(s),
+            struct_fn_name(&s.module, &s.name),
             fn_args.join(", "),
             s.name,
-            s.name
+            disp_name
         );
         for f in &s.fields {
             let fname = rust_ident(&f.name);
-            let boxed = graph.needs_box(&s.name, &f.ty);
+            let boxed = graph.needs_box(&s.module, &s.name, &f.ty);
             let expr = encode_ref_expr(&f.ty, &format!("&__val.{fname}"), boxed, "__module", &tp_map)?;
             let _ = writeln!(out, "    __fields.insert({:?}.to_string(), {expr});", f.name);
         }
@@ -223,20 +236,22 @@ let mut __fields = std::collections::BTreeMap::new();",
         );
     }
 
-    for e in &ctx.interface.enums {
-        let (tp_map, generics, fn_args) = encoder_sig(&e.name, &e.type_params);
-        let ename = rust_ident(&e.name);
+    for e in &ctx.all_interface.enums {
+        let qual_ty = qualify_type_path(&e.module, &e.name, ctx.current_module);
+        let (tp_map, generics, fn_args) = encoder_sig(&qual_ty, &e.type_params);
+        let mod_match = module_match_expr("e", &e.module);
+        let disp_name = display_qualified_name(&e.module, &e.name);
         let _ = writeln!(
             out,
             "#[allow(dead_code, non_snake_case, clippy::all)]\n\
 fn {}{generics}({}) -> Result<rpcql_interp::Value<rpcql_sqlite::SqliteScalar>, Error> {{\n    \
-let __enum_id = __module.enums.iter().find(|e| e.name == {:?}).map(|e| e.id)\n        \
+let __enum_id = __module.enums.iter().find(|e| {mod_match} && e.name == {:?}).map(|e| e.id)\n        \
 .ok_or_else(|| Error::Module(\"missing enum `{}` in module\".to_string()))?;\n    \
 match __val {{",
-            enum_fn_name(e),
+            enum_fn_name(&e.module, &e.name),
             fn_args.join(", "),
             e.name,
-            e.name
+            disp_name
         );
         for v in &e.variants {
             let vname = rust_ident(&v.name);
@@ -244,7 +259,7 @@ match __val {{",
                 InterfaceVariantKind::Unit => {
                     let _ = writeln!(
                         out,
-                        "        {ename}::{vname} => Ok(rpcql_interp::Value::Enum {{ enum_id: __enum_id, variant: {:?}.to_string(), payload: rpcql_interp::EnumPayload::Unit }}),",
+                        "        {qual_ty}::{vname} => Ok(rpcql_interp::Value::Enum {{ enum_id: __enum_id, variant: {:?}.to_string(), payload: rpcql_interp::EnumPayload::Unit }}),",
                         v.name
                     );
                 }
@@ -252,12 +267,12 @@ match __val {{",
                     let binds: Vec<String> = (0..fields.len()).map(|i| format!("__v{i}")).collect();
                     let mut elems = Vec::with_capacity(fields.len());
                     for (i, fty) in fields.iter().enumerate() {
-                        let boxed = graph.needs_box(&e.name, fty);
+                        let boxed = graph.needs_box(&e.module, &e.name, fty);
                         elems.push(encode_ref_expr(fty, &binds[i], boxed, "__module", &tp_map)?);
                     }
                     let _ = writeln!(
                         out,
-                        "        {ename}::{vname}({}) => Ok(rpcql_interp::Value::Enum {{ enum_id: __enum_id, variant: {:?}.to_string(), payload: rpcql_interp::EnumPayload::Tuple(vec![{}]) }}),",
+                        "        {qual_ty}::{vname}({}) => Ok(rpcql_interp::Value::Enum {{ enum_id: __enum_id, variant: {:?}.to_string(), payload: rpcql_interp::EnumPayload::Tuple(vec![{}]) }}),",
                         binds.join(", "),
                         v.name,
                         elems.join(", ")
@@ -267,12 +282,12 @@ match __val {{",
                     let binds: Vec<String> = fields.iter().map(|f| rust_ident(&f.name)).collect();
                     let _ = writeln!(
                         out,
-                        "        {ename}::{vname} {{ {} }} => {{\n            let mut __fields = std::collections::BTreeMap::new();",
+                        "        {qual_ty}::{vname} {{ {} }} => {{\n            let mut __fields = std::collections::BTreeMap::new();",
                         binds.join(", ")
                     );
                     for f in fields {
                         let fname = rust_ident(&f.name);
-                        let boxed = graph.needs_box(&e.name, &f.ty);
+                        let boxed = graph.needs_box(&e.module, &e.name, &f.ty);
                         let expr = encode_ref_expr(&f.ty, &fname, boxed, "__module", &tp_map)?;
                         let _ = writeln!(
                             out,
@@ -294,12 +309,15 @@ match __val {{",
     Ok(())
 }
 
-fn encoder_sig(name: &str, type_params: &[String]) -> (HashMap<String, String>, String, Vec<String>) {
+fn encoder_sig(
+    qual_ty: &str,
+    type_params: &[String],
+) -> (HashMap<String, String>, String, Vec<String>) {
     let mut tp_map = HashMap::new();
     let mut gen_params = Vec::new();
     let mut args = vec![
         "__module: &rpcql_core::CompiledModule".to_string(),
-        format!("__val: &{}{}", rust_ident(name), fmt_type_params(type_params)),
+        format!("__val: &{qual_ty}{}", fmt_type_params(type_params)),
     ];
     for (i, tp) in type_params.iter().enumerate() {
         let fn_t = format!("__F{i}");
@@ -393,25 +411,27 @@ fn encode_expr(
             )),
             other => Err(format!("unsupported SQLite scalar `{other}`")),
         },
-        InterfaceType::Struct { name, args } => {
+        InterfaceType::Struct { module, name, args } => {
             let mut call_args = vec![module_expr.to_string(), ref_expr.to_string()];
             for a in args {
                 let body = encode_expr(a, "__a", "__m", tp_map)?;
                 call_args.push(format!("&|__m, __a| Ok({body})"));
             }
             Ok(format!(
-                "__rpcql_encode_struct_{name}({})?",
+                "{}({})?",
+                struct_fn_name(module, name),
                 call_args.join(", ")
             ))
         }
-        InterfaceType::Enum { name, args } => {
+        InterfaceType::Enum { module, name, args } => {
             let mut call_args = vec![module_expr.to_string(), ref_expr.to_string()];
             for a in args {
                 let body = encode_expr(a, "__a", "__m", tp_map)?;
                 call_args.push(format!("&|__m, __a| Ok({body})"));
             }
             Ok(format!(
-                "__rpcql_encode_enum_{name}({})?",
+                "{}({})?",
+                enum_fn_name(module, name),
                 call_args.join(", ")
             ))
         }
@@ -448,14 +468,19 @@ fn decode_row_col(col: &str, ty: &InterfaceType) -> Result<String, String> {
     }
 }
 
-fn make_raw_string_literal(s: &str) -> String {
-    let mut hashes = 1usize;
-    loop {
-        let end = format!("\"{}", "#".repeat(hashes));
-        if !s.contains(&end) {
-            let h = "#".repeat(hashes);
-            return format!("r{h}\"{s}\"{h}");
-        }
-        hashes += 1;
+fn module_match_expr(var: &str, module: &[String]) -> String {
+    if module.is_empty() {
+        format!("{var}.module.is_empty()")
+    } else {
+        let elems: Vec<String> = module.iter().map(|m| format!("{m:?}")).collect();
+        format!("{var}.module == [{}]", elems.join(", "))
+    }
+}
+
+fn display_qualified_name(module: &[String], name: &str) -> String {
+    if module.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}::{name}", module.join("::"))
     }
 }

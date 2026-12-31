@@ -85,9 +85,18 @@ struct Cli {
     #[arg(long = "schema-json", conflicts_with = "ddl")]
     schema_json: Option<PathBuf>,
 
-    /// Write generated source code to this path (defaults to stdout).
-    #[arg(short = 'o', long = "out")]
+    /// Write generated source code to this path (defaults to stdout; single-module only).
+    #[arg(short = 'o', long = "out", conflicts_with = "out_dir")]
     out: Option<PathBuf>,
+
+    /// Write a multi-module generated file tree into this directory.
+    #[arg(long = "out-dir", conflicts_with = "out")]
+    out_dir: Option<PathBuf>,
+
+    /// Go import path prefix pointing to `--out-dir` (e.g. `example.com/app/internal/rpcql`).
+    /// Auto-detected from `go.mod` when omitted.
+    #[arg(long = "go-import-prefix")]
+    go_import_prefix: Option<String>,
 
     /// Path to `rpcql-gen.toml` (auto-loaded from `./rpcql-gen.toml` if present).
     #[arg(long = "config")]
@@ -216,16 +225,50 @@ fn run(cli: Cli) -> Result<(), String> {
     };
 
     let module_name = cli.module_name.as_deref().unwrap_or(&default_mod_name);
+    let detected_go_prefix = if cli.go_import_prefix.is_some() {
+        cli.go_import_prefix.clone()
+    } else if matches!(cli.lang, LangArg::Go) {
+        cli.out_dir.as_deref().and_then(detect_go_import_path)
+    } else {
+        None
+    };
     let ctx = GenContext {
         module_name,
         client_name_override: cli.client_name.as_deref(),
         package_name_override: cli.package_name.as_deref(),
         interface: &interface,
+        all_interface: &interface,
+        current_module: &[],
+        shared_module_expr: None,
+        go_import_prefix: detected_go_prefix.as_deref(),
         module_json: module_json.as_deref(),
         driver,
         pg_schema: &pg_schema,
         config: &config,
     };
+
+    if let Some(out_dir) = &cli.out_dir {
+        let files = backend.generate_multi(&ctx)?;
+        for (rel_path, content) in files {
+            let full_path = out_dir.join(&rel_path);
+            if let Some(parent) = full_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+            }
+            fs::write(&full_path, content)
+                .map_err(|e| format!("failed to write `{}`: {e}", full_path.display()))?;
+        }
+        return Ok(());
+    }
+
+    if backend::is_multi_module(&interface) {
+        return Err(
+            "this rpcql module contains submodules; pass `--out-dir <dir>` instead of `-o` / stdout"
+                .to_string(),
+        );
+    }
 
     let generated = backend.generate(&ctx)?;
     if let Some(out_path) = &cli.out {
@@ -241,6 +284,38 @@ fn run(cli: Cli) -> Result<(), String> {
         print!("{generated}");
     }
     Ok(())
+}
+
+fn detect_go_import_path(dest_dir: &Path) -> Option<String> {
+    let abs = if dest_dir.is_absolute() {
+        dest_dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(dest_dir)
+    };
+    for ancestor in abs.ancestors() {
+        let go_mod = ancestor.join("go.mod");
+        if go_mod.is_file() {
+            let content = fs::read_to_string(&go_mod).ok()?;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("module ") {
+                    let mod_path = rest.split_whitespace().next()?.trim_matches('"');
+                    let rel = abs.strip_prefix(ancestor).ok()?;
+                    let rel_str = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    return if rel_str.is_empty() {
+                        Some(mod_path.to_string())
+                    } else {
+                        Some(format!("{mod_path}/{rel_str}"))
+                    };
+                }
+            }
+        }
+    }
+    None
 }
 
 struct TempDir(PathBuf);

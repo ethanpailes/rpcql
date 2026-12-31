@@ -1,18 +1,17 @@
 use super::{
-    emit_javadoc, format_params_sig, java_ident, java_param_ident, java_string_literal,
-    row_record_name, to_camel_case,
+    ModuleLayout, emit_build_module_json, emit_javadoc, format_params_sig, java_ident,
+    java_param_ident, java_string_literal, row_record_name, to_camel_case,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-const MODULE_JSON_CHUNK_CHARS: usize = 8192;
-
 pub(super) fn emit_client(
     out: &mut String,
     client_name: &str,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(), String> {
@@ -22,10 +21,14 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json = if ctx.shared_module_expr.is_none() {
+        Some(ctx.module_json.ok_or_else(|| {
+            "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                .to_string()
+        })?)
+    } else {
+        None
+    };
     for m in &ctx.interface.modifications {
         if matches!(m.returns, InterfaceModReturn::Rows { .. }) {
             return Err(format!(
@@ -49,7 +52,11 @@ pub(super) fn emit_client(
         imports.insert("rpcqlmysql.PlannedSql".to_string());
     }
 
-    out.push_str("    private static final String MODULE_JSON = buildModuleJson();\n\n");
+    if let Some(expr) = ctx.shared_module_expr {
+        let _ = writeln!(out, "    private static final String MODULE_JSON = {expr};\n");
+    } else {
+        out.push_str("    private static final String MODULE_JSON = buildModuleJson();\n\n");
+    }
     out.push_str("    private final Connection conn;\n\n");
     let _ = writeln!(
         out,
@@ -86,7 +93,7 @@ pub(super) fn emit_client(
         imports.insert("java.util.ArrayList".to_string());
         imports.insert("java.util.List".to_string());
         emit_javadoc(out, q.doc.as_deref(), "    ");
-        let sig = format_params_sig(&q.params, ctx, imports)?;
+        let sig = format_params_sig(&q.params, ctx, layout, imports)?;
         let method = java_ident(&to_camel_case(&q.name));
         let row_name = row_record_name(&q.name);
         let _ = writeln!(
@@ -97,7 +104,7 @@ pub(super) fn emit_client(
         let _ = writeln!(
             out,
             "        PlannedSql _rpcqlPlan = Planner.planQuery(MODULE_JSON, {}, _rpcqlArgs);",
-            java_string_literal(&q.name)
+            java_string_literal(&q.runtime_name())
         );
         let _ = writeln!(out, "        List<{row_name}> _rpcqlOut = new ArrayList<>();");
         out.push_str(
@@ -123,14 +130,14 @@ pub(super) fn emit_client(
 
     for m in &ctx.interface.modifications {
         emit_javadoc(out, m.doc.as_deref(), "    ");
-        let sig = format_params_sig(&m.params, ctx, imports)?;
+        let sig = format_params_sig(&m.params, ctx, layout, imports)?;
         let method = java_ident(&to_camel_case(&m.name));
         let _ = writeln!(out, "    public long {method}({sig}) throws SQLException {{");
         emit_args_json(out, &m.params);
         let _ = writeln!(
             out,
             "        PlannedSql _rpcqlPlan = Planner.planMod(MODULE_JSON, {}, _rpcqlArgs);",
-            java_string_literal(&m.name)
+            java_string_literal(&m.runtime_name())
         );
         out.push_str("        if (_rpcqlPlan == null) {\n            return 0L;\n        }\n");
         out.push_str(
@@ -168,30 +175,9 @@ pub(super) fn emit_client(
         ));
     }
 
-    let _ = writeln!(
-        out,
-        "    private static String buildModuleJson() {{\n        StringBuilder sb = new StringBuilder({});",
-        module_json.len()
-    );
-    let mut start = 0usize;
-    let mut count = 0usize;
-    for (byte_idx, _) in module_json.char_indices() {
-        if count == MODULE_JSON_CHUNK_CHARS {
-            let chunk = &module_json[start..byte_idx];
-            let _ = writeln!(out, "        sb.append({});", java_string_literal(chunk));
-            start = byte_idx;
-            count = 0;
-        }
-        count += 1;
+    if let Some(module_json) = module_json {
+        emit_build_module_json(out, module_json);
     }
-    if start < module_json.len() || module_json.is_empty() {
-        let _ = writeln!(
-            out,
-            "        sb.append({});",
-            java_string_literal(&module_json[start..])
-        );
-    }
-    out.push_str("        return sb.toString();\n    }\n\n");
 
     Ok(())
 }

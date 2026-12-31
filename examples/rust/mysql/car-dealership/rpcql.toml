@@ -1,6 +1,6 @@
 dialect = "mysql"
 schema = "schema.sql"
-queries = "rpcql/queries"
+entry = "rpcql/queries.rpcql"
 
 [codegen]
 lang = "rust"

@@ -551,10 +551,8 @@ async function main(): Promise<void> {
     await pool.query(readFileSync(resolve(BASE_DIR, "schema.sql"), "utf8"));
     await pool.query(readFileSync(resolve(BASE_DIR, "seed.sql"), "utf8"));
   }
-  for (const moduleName of ["inventory", "showroom", "sales"]) {
-    const sqlPath = resolve(BASE_DIR, "rpcql", "sql", `${moduleName}.sql`);
-    await pool.query(readFileSync(sqlPath, "utf8"));
-  }
+  const sqlPath = resolve(BASE_DIR, "rpcql", "sql", "queries.sql");
+  await pool.query(readFileSync(sqlPath, "utf8"));
 
   const rawAddr = process.env["ADDR"] || "127.0.0.1:8080";
   const [host, port] = parseAddr(rawAddr);

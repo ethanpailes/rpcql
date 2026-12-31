@@ -1,6 +1,6 @@
 dialect = "postgres"
 schema = "schema.sql"
-queries = "rpcql/queries"
+entry = "rpcql/queries.rpcql"
 
 [postgres]
 sql_out = "rpcql/sql"

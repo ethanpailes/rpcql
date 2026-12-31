@@ -25,6 +25,7 @@ pub enum SymbolKind {
     RelOp,
     ScalarType,
     DialectFn,
+    Module,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -37,6 +38,9 @@ pub struct Symbol {
     /// Enclosing struct, enum, or table name for fields, variants, and columns.
     pub owner: Option<String>,
     pub doc: Option<String>,
+    /// Module where this symbol is defined (`None` or empty for the current/entry module,
+    /// or `Some(path)` for a cross-file module).
+    pub module: Option<Vec<String>>,
 }
 
 /// Recorded when an expression ends in an incomplete trailing `.` (e.g. `row.` or `opts.`).
@@ -170,5 +174,9 @@ fn is_tighter(candidate: Span, current: Option<Span>) -> bool {
 }
 
 fn same_symbol(a: &Symbol, b: &Symbol) -> bool {
-    a.kind == b.kind && a.name == b.name && a.def_span == b.def_span && a.owner == b.owner
+    a.kind == b.kind
+        && a.name == b.name
+        && a.def_span == b.def_span
+        && a.owner == b.owner
+        && a.module == b.module
 }

@@ -209,6 +209,7 @@ fn classify_token(
                     SymbolKind::TypeAlias | SymbolKind::ScalarType => TT_TYPE,
                     SymbolKind::TypeParam => TT_TYPE_PARAM,
                     SymbolKind::Builtin => TT_MACRO,
+                    SymbolKind::Module => TT_NAMESPACE,
                 };
                 return Some((tt, mods));
             }
@@ -382,12 +383,29 @@ fn format_symbol_hover_header(doc: &Document, sym: &Symbol, ty: Option<&InfType>
             Some(t) if !matches!(t, InfType::Error) => format!("{}: {t}", sym.name),
             _ => sym.name.clone(),
         },
+        SymbolKind::Module => format!("module {}", sym.name),
     }
 }
 
 pub fn goto_definition(doc: &Document, pos: Position) -> Option<GotoDefinitionResponse> {
     let (_, sym) = lookup_symbol_at_pos(doc, pos)?;
     if let Some(def_span) = sym.def_span {
+        let sym_mod = sym.module.as_deref().unwrap_or(&[]);
+        if sym_mod != doc.module_path.as_slice() {
+            if let Some(root) = &doc.module_root
+                && !sym_mod.is_empty()
+                && let Some(target_path) = rpcql_compiler::FsModuleLoader::new(root).resolve_path(sym_mod)
+                && let Ok(target_text) = std::fs::read_to_string(&target_path)
+                && let Some(target_uri) = path_to_uri(&target_path)
+            {
+                let target_idx = LineIndex::new(&target_text);
+                return Some(GotoDefinitionResponse::Scalar(Location {
+                    uri: target_uri,
+                    range: span_to_range(&target_idx, &target_text, def_span),
+                }));
+            }
+            return None;
+        }
         return Some(GotoDefinitionResponse::Scalar(Location {
             uri: doc.uri.clone(),
             range: span_to_range(&doc.line_index, &doc.text, def_span),
@@ -439,6 +457,7 @@ fn imported_table_names(doc: &Document) -> Vec<String> {
             match imp {
                 ast::ImportDecl::Table { name, .. } => explicit.push(name.node.clone()),
                 ast::ImportDecl::SchemaWildcard { .. } => wildcard = true,
+                ast::ImportDecl::ModuleOrSymbol { .. } => {}
             }
         }
     }
@@ -616,11 +635,7 @@ fn collect_shorthands_block(block: &Block, out: &mut Vec<(Span, Option<String>, 
 fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<(Span, Option<String>, String)>) {
     match &expr.kind {
         ExprKind::StructLit { path, fields } => {
-            let owner = if path.member.is_none() {
-                Some(path.base.node.clone())
-            } else {
-                None
-            };
+            let owner = Some(path.last().node.clone());
             for f in fields {
                 if let Some(val) = &f.value {
                     collect_shorthands_expr(val, out);
@@ -712,11 +727,7 @@ fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<(Span, Option<String>, Str
 fn collect_shorthands_pattern(pat: &Pattern, out: &mut Vec<(Span, Option<String>, String)>) {
     match &pat.kind {
         PatternKind::StructOrVariant { path, fields, .. } => {
-            let owner = if path.member.is_none() {
-                Some(path.base.node.clone())
-            } else {
-                None
-            };
+            let owner = Some(path.last().node.clone());
             for f in fields {
                 if let Some(sub) = &f.pattern {
                     collect_shorthands_pattern(sub, out);
@@ -766,6 +777,22 @@ pub fn document_symbols(doc: &Document) -> DocumentSymbolResponse {
                     deprecated: None,
                     range: r,
                     selection_range: r,
+                    children: None,
+                });
+            }
+            Item::Import(ast::ImportDecl::ModuleOrSymbol { path, alias, span }) => {
+                let label = match alias {
+                    Some(a) => format!("{} as {}", path.display(), a.node),
+                    None => path.display(),
+                };
+                symbols.push(DocumentSymbol {
+                    name: label,
+                    detail: None,
+                    kind: LspSymbolKind::NAMESPACE,
+                    tags: None,
+                    deprecated: None,
+                    range: span_to_range(&doc.line_index, &doc.text, *span),
+                    selection_range: span_to_range(&doc.line_index, &doc.text, path.span()),
                     children: None,
                 });
             }

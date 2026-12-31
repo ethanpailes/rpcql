@@ -513,11 +513,8 @@ def main() -> None:
             conn.execute("CREATE EXTENSION IF NOT EXISTS rpcql_pg_ext;")
             conn.execute((BASE_DIR / "schema.sql").read_text(encoding="utf-8"))
             conn.execute((BASE_DIR / "seed.sql").read_text(encoding="utf-8"))
-        for module_name in ("inventory", "showroom", "sales"):
-            script = (BASE_DIR / "rpcql" / "sql" / f"{module_name}.sql").read_text(
-                encoding="utf-8"
-            )
-            conn.execute(script)
+        script = (BASE_DIR / "rpcql" / "sql" / "queries.sql").read_text(encoding="utf-8")
+        conn.execute(script)
 
         # Single-threaded HTTPServer shares one psycopg connection without a pool dependency.
         addr = os.environ.get("ADDR", "127.0.0.1:8080")

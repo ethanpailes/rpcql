@@ -1,4 +1,4 @@
-use super::{emit_doc, format_rust_type, row_struct_name, rust_ident};
+use super::{emit_doc, format_rust_type, make_raw_string_literal, row_struct_name, rust_ident};
 use crate::backend::GenContext;
 use crate::interface::{InterfaceModReturn, InterfaceType};
 use std::fmt::Write;
@@ -7,6 +7,7 @@ pub(super) fn emit_client(
     out: &mut String,
     client_name: &str,
     ctx: &GenContext<'_>,
+    skip_module_json_const: bool,
 ) -> Result<(), String> {
     if ctx.driver != "rpcql-mysql" {
         return Err(format!(
@@ -14,10 +15,6 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
     for m in &ctx.interface.modifications {
         if matches!(m.returns, InterfaceModReturn::Rows { .. }) {
             return Err(format!(
@@ -27,11 +24,24 @@ pub(super) fn emit_client(
         }
     }
 
-    let raw_lit = make_raw_string_literal(module_json);
-    let _ = writeln!(
-        out,
-        "#[allow(dead_code)]\nconst __RPCQL_MODULE_JSON: &str = {raw_lit};\n"
-    );
+    if !skip_module_json_const {
+        if let Some(expr) = ctx.shared_module_expr {
+            let _ = writeln!(
+                out,
+                "#[allow(dead_code)]\nconst __RPCQL_MODULE_JSON: &str = {expr};\n"
+            );
+        } else {
+            let module_json = ctx.module_json.ok_or_else(|| {
+                "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                    .to_string()
+            })?;
+            let raw_lit = make_raw_string_literal(module_json);
+            let _ = writeln!(
+                out,
+                "#[allow(dead_code)]\nconst __RPCQL_MODULE_JSON: &str = {raw_lit};\n"
+            );
+        }
+    }
 
     out.push_str(concat!(
         "/// Minimal executor abstraction over any MySQL / MariaDB connection or transaction.\n",
@@ -159,7 +169,7 @@ pub(super) fn emit_client(
         let _ = writeln!(
             out,
             "        let __plan = self.planner.plan_query_json(&self.module, {:?}, &__args)?;",
-            q.name
+            q.runtime_name()
         );
         out.push_str(
             "        let __rows = self.exec.query(&__plan.sql, &__plan.params).map_err(Error::Exec)?;\n",
@@ -193,7 +203,7 @@ pub(super) fn emit_client(
         let _ = writeln!(
             out,
             "        let Some(__plan) = self.planner.plan_mod_json(&self.module, {:?}, &__args)? else {{\n            return Ok(0);\n        }};",
-            m.name
+            m.runtime_name()
         );
         out.push_str(
             "        self.exec.execute(&__plan.sql, &__plan.params).map_err(Error::Exec)\n    }\n",
@@ -307,17 +317,5 @@ fn decode_row_col(idx: usize, col: &str, ty: &InterfaceType) -> Result<String, S
         Ok(format!(
             "match __row.get({idx}) {{ {arm}, other => return Err(Error::Decode(format!(\"unexpected value for `{col}` at column {idx}: {{other:?}}\"))) }}"
         ))
-    }
-}
-
-fn make_raw_string_literal(s: &str) -> String {
-    let mut hashes = 1usize;
-    loop {
-        let end = format!("\"{}", "#".repeat(hashes));
-        if !s.contains(&end) {
-            let h = "#".repeat(hashes);
-            return format!("r{h}\"{s}\"{h}");
-        }
-        hashes += 1;
     }
 }

@@ -44,6 +44,8 @@ pub struct LocalDef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptFn {
     pub id: FnId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
     pub name: String,
     pub doc: Option<String>,
     pub type_params: Vec<String>,
@@ -57,6 +59,9 @@ pub struct ScriptFn {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptQuery {
     pub id: QueryId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
+    /// Qualified runtime lookup key (`module::name` when `module` is non-empty, else `name`).
     pub name: String,
     pub doc: Option<String>,
     pub type_params: Vec<String>,
@@ -72,6 +77,9 @@ pub struct ScriptQuery {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptMod {
     pub id: ModId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
+    /// Qualified runtime lookup key (`module::name` when `module` is non-empty, else `name`).
     pub name: String,
     pub doc: Option<String>,
     pub type_params: Vec<String>,

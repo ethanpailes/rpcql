@@ -79,7 +79,28 @@ Database tables are **not** implicitly in scope; they must be imported via:
 - A table imported inside a block is scoped to that block and follows normal shadowing rules.
 - Imported table bindings are immutable (they cannot be assigned to, though they may be shadowed).
 
-### 2.3 Entry Points (`query` and `modify`)
+### 2.3 Cross-File Modules & Imports
+
+rpcql has a file-based, root-relative module system with **no** `mod` declaration keyword and **no** visibility modifiers (all top-level `type`, `struct`, `enum`, `fn`, `query`, and `modify` items are visible across modules):
+
+- **On-disk layout (1-to-1 files and directories)**: Every project compiles from a single entry file (configured via `entry = "rpcql/queries.rpcql"` in `rpcql.toml`). All non-`schema` module paths are anchored at the directory containing that entry file:
+  - `foo.rpcql` defines module `foo`.
+  - `foo/bar.rpcql` defines submodule `foo::bar` (a directory `foo/` may exist without `foo.rpcql` as a pure namespace container, in which case `foo::bar` is valid while importing `foo` itself is an error).
+  - `schema` is reserved for the database catalog; a file named `schema.rpcql` is a compile-time error.
+- **Imports**: Non-`schema` imports are top-level only and do not support `*` wildcards:
+  - `import a::b;` imports module `a::b` and binds it to `b` (or `c` with `as c`).
+  - `import a::b::Sym;` imports symbol `Sym` (`type`, `struct`, `enum`, `fn`, `query`, or `modify`) from module `a::b` and binds it to `Sym` (or `S` with `as S`).
+  - Circular module imports (direct or indirect) are a compile-time error.
+- **Fully qualified inline paths**: A multi-segment path such as `a::b::Foo`, `a::b::Order::Asc`, or `a::b::my_fn(...)` may be used directly without an explicit `import` line. When resolving a multi-segment path, local/imported module aliases and enums are checked before loading a root-relative module file.
+- **Exporting entry points (root entry file only)**:
+  - Only the entry file (`queries.rpcql`) exports `query` and `modify` entry points into the compiled interface (`interface.json`). Imports inside non-root modules are never transitively exported.
+  - Entry points declared directly in the entry file are exported at `module: []`.
+  - `import foo::my_query;` (or `as alias`) in the entry file exports `my_query` (or `alias`) flat at `module: []`.
+  - `import a::foo;` in the entry file exports `a::foo`'s own `query` and `modify` entry points (non-recursively — submodules under `a/foo/` are not included) under `module: ["a", "foo"]` (or `["alias"]` with `as alias`).
+  - Importing a pure-helper module (containing no `query`/`modify`) exports nothing at the interface layer.
+  - Exporting two entry points with the same name in the same module, or exporting the same entry point twice, is a compile-time error.
+
+### 2.4 Entry Points (`query` and `modify`)
 
 A module may declare zero or more `query` and `modify` items. Both obey the same typing and scoping rules as a `fn`, except:
 - Their parameter types must be serializable/accepted by the embedding RPC host (scalars, `Maybe<T>`, `List<T>`, tuples, `struct`s, and `enum`s composed thereof — not `*T`, records, `rel`, `mod`, `fn`, or `\`).

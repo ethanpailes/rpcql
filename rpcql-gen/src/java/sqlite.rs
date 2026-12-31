@@ -1,18 +1,17 @@
 use super::{
-    emit_javadoc, format_params_sig, java_ident, java_param_ident, java_string_literal,
-    row_record_name, to_camel_case,
+    ModuleLayout, emit_build_module_json, emit_javadoc, format_params_sig, java_ident,
+    java_param_ident, java_string_literal, row_record_name, to_camel_case,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-const MODULE_JSON_CHUNK_CHARS: usize = 8192;
-
 pub(super) fn emit_client(
     out: &mut String,
     client_name: &str,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(), String> {
@@ -22,17 +21,25 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json = if ctx.shared_module_expr.is_none() {
+        Some(ctx.module_json.ok_or_else(|| {
+            "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                .to_string()
+        })?)
+    } else {
+        None
+    };
 
     imports.insert("rpcqlsqlite.Executor".to_string());
 
     let mut has_rows_method = false;
     let mut needs_base64 = false;
 
-    out.push_str("    private static final String MODULE_JSON = buildModuleJson();\n\n");
+    if let Some(expr) = ctx.shared_module_expr {
+        let _ = writeln!(out, "    private static final String MODULE_JSON = {expr};\n");
+    } else {
+        out.push_str("    private static final String MODULE_JSON = buildModuleJson();\n\n");
+    }
     out.push_str("    private final Executor executor;\n\n");
     let _ = writeln!(
         out,
@@ -41,14 +48,17 @@ pub(super) fn emit_client(
 
     for q in &ctx.interface.queries {
         has_rows_method = true;
+        let runtime_name = q.runtime_name();
         emit_rows_method(
             out,
             "queryJson",
             &q.name,
+            &runtime_name,
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
             ctx,
+            layout,
             imports,
             needs_json_writer,
             &mut needs_base64,
@@ -56,17 +66,18 @@ pub(super) fn emit_client(
     }
 
     for m in &ctx.interface.modifications {
+        let runtime_name = m.runtime_name();
         match &m.returns {
             InterfaceModReturn::Count => {
                 emit_javadoc(out, m.doc.as_deref(), "    ");
-                let sig = format_params_sig(&m.params, ctx, imports)?;
+                let sig = format_params_sig(&m.params, ctx, layout, imports)?;
                 let method = java_ident(&to_camel_case(&m.name));
                 let _ = writeln!(out, "    public long {method}({sig}) {{");
                 emit_args_json(out, &m.params, needs_json_writer);
                 let _ = writeln!(
                     out,
                     "        return executor.modCountJson(MODULE_JSON, {}, _rpcqlArgs);",
-                    java_string_literal(&m.name)
+                    java_string_literal(&runtime_name)
                 );
                 out.push_str("    }\n\n");
             }
@@ -76,10 +87,12 @@ pub(super) fn emit_client(
                     out,
                     "modRowsJson",
                     &m.name,
+                    &runtime_name,
                     m.doc.as_deref(),
                     &m.params,
                     fields,
                     ctx,
+                    layout,
                     imports,
                     needs_json_writer,
                     &mut needs_base64,
@@ -88,32 +101,9 @@ pub(super) fn emit_client(
         }
     }
 
-    // Split MODULE_JSON across StringBuilder.append calls to stay under the JVM's 65,535-byte
-    // CONSTANT_Utf8 literal limit even for large compiled modules.
-    let _ = writeln!(
-        out,
-        "    private static String buildModuleJson() {{\n        StringBuilder sb = new StringBuilder({});",
-        module_json.len()
-    );
-    let mut start = 0usize;
-    let mut count = 0usize;
-    for (byte_idx, _) in module_json.char_indices() {
-        if count == MODULE_JSON_CHUNK_CHARS {
-            let chunk = &module_json[start..byte_idx];
-            let _ = writeln!(out, "        sb.append({});", java_string_literal(chunk));
-            start = byte_idx;
-            count = 0;
-        }
-        count += 1;
+    if let Some(module_json) = module_json {
+        emit_build_module_json(out, module_json);
     }
-    if start < module_json.len() || module_json.is_empty() {
-        let _ = writeln!(
-            out,
-            "        sb.append({});",
-            java_string_literal(&module_json[start..])
-        );
-    }
-    out.push_str("        return sb.toString();\n    }\n\n");
 
     if has_rows_method {
         imports.insert("java.util.ArrayList".to_string());
@@ -134,10 +124,12 @@ fn emit_rows_method(
     out: &mut String,
     exec_method: &str,
     name: &str,
+    runtime_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
     ctx: &GenContext<'_>,
+    layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
     needs_base64: &mut bool,
@@ -145,7 +137,7 @@ fn emit_rows_method(
     imports.insert("java.util.List".to_string());
     imports.insert("java.util.ArrayList".to_string());
     emit_javadoc(out, doc, "    ");
-    let sig = format_params_sig(params, ctx, imports)?;
+    let sig = format_params_sig(params, ctx, layout, imports)?;
     let method = java_ident(&to_camel_case(name));
     let row_name = row_record_name(name);
     let _ = writeln!(out, "    public List<{row_name}> {method}({sig}) {{");
@@ -153,7 +145,7 @@ fn emit_rows_method(
     let _ = writeln!(
         out,
         "        String _rpcqlRaw = executor.{exec_method}(MODULE_JSON, {}, _rpcqlArgs);",
-        java_string_literal(name)
+        java_string_literal(runtime_name)
     );
     out.push_str("        List<Object> _rpcqlParsed = new JsonParser(_rpcqlRaw).parseArray();\n");
     let _ = writeln!(

@@ -4,16 +4,48 @@ pub type Ident = Spanned<String>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypePath {
-    pub base: Ident,
-    pub member: Option<Ident>,
+    pub segments: Vec<Ident>,
 }
 
 impl TypePath {
-    pub fn span(&self) -> Span {
-        match &self.member {
-            Some(m) => self.base.span.merge(m.span),
-            None => self.base.span,
+    pub fn single(ident: Ident) -> Self {
+        Self {
+            segments: vec![ident],
         }
+    }
+
+    pub fn is_single(&self) -> bool {
+        self.segments.len() == 1
+    }
+
+    pub fn as_single(&self) -> Option<&Ident> {
+        if self.segments.len() == 1 {
+            self.segments.first()
+        } else {
+            None
+        }
+    }
+
+    pub fn first(&self) -> &Ident {
+        &self.segments[0]
+    }
+
+    pub fn last(&self) -> &Ident {
+        self.segments.last().expect("TypePath is never empty")
+    }
+
+    pub fn span(&self) -> Span {
+        let first = self.segments.first().expect("TypePath is never empty").span;
+        let last = self.segments.last().expect("TypePath is never empty").span;
+        first.merge(last)
+    }
+
+    pub fn display(&self) -> String {
+        self.segments
+            .iter()
+            .map(|s| s.node.as_str())
+            .collect::<Vec<_>>()
+            .join("::")
     }
 }
 
@@ -49,14 +81,26 @@ impl Item {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportDecl {
-    Table { name: Ident, span: Span },
-    SchemaWildcard { span: Span },
+    Table {
+        name: Ident,
+        span: Span,
+    },
+    SchemaWildcard {
+        span: Span,
+    },
+    ModuleOrSymbol {
+        path: TypePath,
+        alias: Option<Ident>,
+        span: Span,
+    },
 }
 
 impl ImportDecl {
     pub fn span(&self) -> Span {
         match self {
-            ImportDecl::Table { span, .. } | ImportDecl::SchemaWildcard { span } => *span,
+            ImportDecl::Table { span, .. }
+            | ImportDecl::SchemaWildcard { span }
+            | ImportDecl::ModuleOrSymbol { span, .. } => *span,
         }
     }
 }
@@ -160,7 +204,7 @@ pub struct TypeExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExprKind {
     Named {
-        name: Ident,
+        path: TypePath,
         args: Vec<TypeExpr>,
     },
     Typeof(Box<Expr>),

@@ -16,6 +16,8 @@ pub struct InterfaceSchema {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceStruct {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_params: Vec<String>,
@@ -26,6 +28,8 @@ pub struct InterfaceStruct {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceEnum {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_params: Vec<String>,
@@ -62,6 +66,8 @@ pub struct InterfaceField {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceQuery {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
@@ -69,13 +75,47 @@ pub struct InterfaceQuery {
     pub returns: InterfaceRecordType,
 }
 
+impl InterfaceQuery {
+    /// Returns the qualified runtime key used inside `CompiledModule` (`module::name` or `name`).
+    pub fn runtime_name(&self) -> String {
+        qualify_name(&self.module, &self.name, "::")
+    }
+
+    /// Returns the PostgreSQL wrapper function identifier (`module__name` or `name`).
+    pub fn pg_fn_name(&self) -> String {
+        qualify_name(&self.module, &self.name, "__")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceMod {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module: Vec<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
     pub params: Vec<InterfaceField>,
     pub returns: InterfaceModReturn,
+}
+
+impl InterfaceMod {
+    /// Returns the qualified runtime key used inside `CompiledModule` (`module::name` or `name`).
+    pub fn runtime_name(&self) -> String {
+        qualify_name(&self.module, &self.name, "::")
+    }
+
+    /// Returns the PostgreSQL wrapper function identifier (`module__name` or `name`).
+    pub fn pg_fn_name(&self) -> String {
+        qualify_name(&self.module, &self.name, "__")
+    }
+}
+
+pub fn qualify_name(module: &[String], name: &str, sep: &str) -> String {
+    if module.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}{sep}{name}", module.join(sep))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,11 +149,15 @@ pub enum InterfaceType {
         items: Vec<InterfaceType>,
     },
     Struct {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        module: Vec<String>,
         name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<InterfaceType>,
     },
     Enum {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        module: Vec<String>,
         name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<InterfaceType>,

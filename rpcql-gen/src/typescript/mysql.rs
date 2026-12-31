@@ -18,10 +18,16 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json_init = match ctx.shared_module_expr {
+        Some(expr) => expr.to_string(),
+        None => {
+            let module_json = ctx.module_json.ok_or_else(|| {
+                "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                    .to_string()
+            })?;
+            ts_string_literal(module_json)
+        }
+    };
     for m in &ctx.interface.modifications {
         if matches!(m.returns, InterfaceModReturn::Rows { .. }) {
             return Err(format!(
@@ -56,8 +62,7 @@ pub(super) fn emit_client(
         "}\n\n",
     ));
 
-    let lit = ts_string_literal(module_json);
-    let _ = writeln!(out, "const _RPCQL_MODULE_JSON: string = {lit};\n");
+    let _ = writeln!(out, "const _RPCQL_MODULE_JSON: string = {module_json_init};\n");
 
     let _ = writeln!(out, "export class {client_name} {{");
     out.push_str(concat!(
@@ -95,7 +100,7 @@ pub(super) fn emit_client(
         let _ = writeln!(
             out,
             "    const _rpcqlPlan = this.#planner.planQuery(_RPCQL_MODULE_JSON, {}, {args_expr});",
-            ts_string_literal(&q.name)
+            ts_string_literal(&q.runtime_name())
         );
         out.push_str(
             "    const [_rpcqlRaw] = await this.#db.query(_rpcqlPlan.sql, _rpcqlPlan.params);\n",
@@ -120,7 +125,7 @@ pub(super) fn emit_client(
         let _ = writeln!(
             out,
             "    const _rpcqlPlan = this.#planner.planMod(_RPCQL_MODULE_JSON, {}, {args_expr});",
-            ts_string_literal(&m.name)
+            ts_string_literal(&m.runtime_name())
         );
         out.push_str("    if (_rpcqlPlan === null) return 0;\n");
         out.push_str(

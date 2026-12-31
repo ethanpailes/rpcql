@@ -19,10 +19,16 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json_init = match ctx.shared_module_expr {
+        Some(expr) => expr.to_string(),
+        None => {
+            let module_json = ctx.module_json.ok_or_else(|| {
+                "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                    .to_string()
+            })?;
+            ts_string_literal(module_json)
+        }
+    };
 
     let mut needs_base64 = false;
 
@@ -35,8 +41,7 @@ pub(super) fn emit_client(
         "}\n\n",
     ));
 
-    let lit = ts_string_literal(module_json);
-    let _ = writeln!(out, "const _RPCQL_MODULE_JSON: string = {lit};\n");
+    let _ = writeln!(out, "const _RPCQL_MODULE_JSON: string = {module_json_init};\n");
 
     let _ = writeln!(out, "export class {client_name} {{");
     out.push_str(concat!(
@@ -52,6 +57,7 @@ pub(super) fn emit_client(
             out,
             "queryJson",
             &q.name,
+            &q.runtime_name(),
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
@@ -73,7 +79,7 @@ pub(super) fn emit_client(
                 let _ = writeln!(
                     out,
                     "    return this.#executor.modCountJson(_RPCQL_MODULE_JSON, {}, {args_expr});",
-                    ts_string_literal(&m.name)
+                    ts_string_literal(&m.runtime_name())
                 );
                 out.push_str("  }\n");
             }
@@ -82,6 +88,7 @@ pub(super) fn emit_client(
                     out,
                     "modRowsJson",
                     &m.name,
+                    &m.runtime_name(),
                     m.doc.as_deref(),
                     &m.params,
                     fields,
@@ -116,6 +123,7 @@ fn emit_rows_method(
     out: &mut String,
     exec_method: &str,
     name: &str,
+    runtime_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
@@ -133,7 +141,7 @@ fn emit_rows_method(
     let _ = writeln!(
         out,
         "    const _rpcqlRaw = this.#executor.{exec_method}(_RPCQL_MODULE_JSON, {}, {args_expr});",
-        ts_string_literal(name)
+        ts_string_literal(runtime_name)
     );
 
     let mut needs_map = false;

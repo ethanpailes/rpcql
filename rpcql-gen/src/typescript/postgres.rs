@@ -46,6 +46,7 @@ pub(super) fn emit_client(
             out,
             &schema_sql,
             &q.name,
+            &q.pg_fn_name(),
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
@@ -61,6 +62,7 @@ pub(super) fn emit_client(
                     out,
                     &schema_sql,
                     &m.name,
+                    &m.pg_fn_name(),
                     m.doc.as_deref(),
                     &m.params,
                     fields,
@@ -73,6 +75,7 @@ pub(super) fn emit_client(
                     out,
                     &schema_sql,
                     &m.name,
+                    &m.pg_fn_name(),
                     m.doc.as_deref(),
                     &m.params,
                     ctx,
@@ -146,6 +149,7 @@ fn emit_rows_method(
     out: &mut String,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
@@ -169,7 +173,7 @@ fn emit_rows_method(
     };
     let sql = format!(
         "SELECT {select_list} FROM {schema_sql}.{}({})",
-        quote_pg_ident(name),
+        quote_pg_ident(pg_fn_name),
         placeholders.join(", ")
     );
 
@@ -207,6 +211,7 @@ fn emit_count_method(
     out: &mut String,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
@@ -215,7 +220,7 @@ fn emit_count_method(
     let (sig, placeholders, bind_exprs) = prepare_params(params, ctx, needs_json_helper)?;
     let sql = format!(
         "SELECT {schema_sql}.{}({}) AS \"__count\"",
-        quote_pg_ident(name),
+        quote_pg_ident(pg_fn_name),
         placeholders.join(", ")
     );
 

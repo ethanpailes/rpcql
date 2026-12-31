@@ -67,12 +67,14 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
     for q in &ctx.interface.queries {
         emit_doc(out, q.doc.as_deref(), "");
         let row_name = row_struct_name(&q.name);
+        let pg_fn_name = q.pg_fn_name();
         emit_rows_method(
             out,
             driver,
             client_name,
             &schema_sql,
             &q.name,
+            &pg_fn_name,
             &q.params,
             &q.returns.fields,
             &row_name,
@@ -84,6 +86,7 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
 
     for m in &ctx.interface.modifications {
         emit_doc(out, m.doc.as_deref(), "");
+        let pg_fn_name = m.pg_fn_name();
         match &m.returns {
             InterfaceModReturn::Rows { fields } => {
                 let row_name = row_struct_name(&m.name);
@@ -93,6 +96,7 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
                     client_name,
                     &schema_sql,
                     &m.name,
+                    &pg_fn_name,
                     &m.params,
                     fields,
                     &row_name,
@@ -108,6 +112,7 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
                     client_name,
                     &schema_sql,
                     &m.name,
+                    &pg_fn_name,
                     &m.params,
                     ctx,
                     imports,
@@ -236,6 +241,7 @@ fn emit_rows_method(
     client_name: &str,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
     row_name: &str,
@@ -261,7 +267,7 @@ fn emit_rows_method(
     };
     let sql = format!(
         "SELECT {select_list} FROM {schema_sql}.{}({})",
-        quote_pg_ident(name),
+        quote_pg_ident(pg_fn_name),
         placeholders.join(", ")
     );
 
@@ -316,6 +322,7 @@ fn emit_count_method(
     client_name: &str,
     schema_sql: &str,
     name: &str,
+    pg_fn_name: &str,
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
     imports: &mut BTreeSet<String>,
@@ -325,7 +332,7 @@ fn emit_count_method(
         prepare_params(driver, params, ctx, imports, need_array_helper)?;
     let sql = format!(
         "SELECT {schema_sql}.{}({})",
-        quote_pg_ident(name),
+        quote_pg_ident(pg_fn_name),
         placeholders.join(", ")
     );
     let method = to_pascal_case(name);

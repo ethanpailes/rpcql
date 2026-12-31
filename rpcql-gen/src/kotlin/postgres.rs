@@ -1,6 +1,6 @@
 use super::{
     emit_kdoc, format_params_sig, kotlin_string_literal, kt_ident, kt_param_ident, row_class_name,
-    to_camel_case,
+    to_camel_case, KotlinModuleCtx,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
@@ -10,6 +10,7 @@ use std::fmt::Write;
 pub(super) fn emit_client(
     out: &mut String,
     ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<&'static str, String> {
@@ -28,10 +29,12 @@ pub(super) fn emit_client(
             out,
             &schema_sql,
             &q.name,
+            &q.pg_fn_name(),
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
             ctx,
+            mod_ctx,
             imports,
             needs_json_writer,
         )?;
@@ -44,10 +47,12 @@ pub(super) fn emit_client(
                     out,
                     &schema_sql,
                     &m.name,
+                    &m.pg_fn_name(),
                     m.doc.as_deref(),
                     &m.params,
                     fields,
                     ctx,
+                    mod_ctx,
                     imports,
                     needs_json_writer,
                 )?;
@@ -57,9 +62,11 @@ pub(super) fn emit_client(
                     out,
                     &schema_sql,
                     &m.name,
+                    &m.pg_fn_name(),
                     m.doc.as_deref(),
                     &m.params,
                     ctx,
+                    mod_ctx,
                     imports,
                     needs_json_writer,
                 )?;
@@ -73,10 +80,11 @@ pub(super) fn emit_client(
 fn prepare_params(
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(String, Vec<String>, Vec<String>), String> {
-    let sig = format_params_sig(params, ctx)?;
+    let sig = format_params_sig(params, ctx, mod_ctx)?;
     let mut placeholders = Vec::with_capacity(params.len());
     let mut bind_stmts = Vec::with_capacity(params.len());
 
@@ -201,15 +209,17 @@ fn emit_rows_method(
     out: &mut String,
     schema_sql: &str,
     name: &str,
+    fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
     ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(), String> {
     let (sig, placeholders, bind_stmts) =
-        prepare_params(params, ctx, imports, needs_json_writer)?;
+        prepare_params(params, ctx, mod_ctx, imports, needs_json_writer)?;
 
     let mut select_cols = Vec::with_capacity(fields.len());
     for (cname, cty) in fields {
@@ -227,7 +237,7 @@ fn emit_rows_method(
     };
     let sql = format!(
         "SELECT {select_list} FROM {schema_sql}.{}({})",
-        quote_pg_ident(name),
+        quote_pg_ident(fn_name),
         placeholders.join(", ")
     );
 
@@ -274,18 +284,20 @@ fn emit_count_method(
     out: &mut String,
     schema_sql: &str,
     name: &str,
+    fn_name: &str,
     doc: Option<&str>,
     params: &[InterfaceField],
     ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<(), String> {
     imports.insert("java.sql.SQLException".to_string());
     let (sig, placeholders, bind_stmts) =
-        prepare_params(params, ctx, imports, needs_json_writer)?;
+        prepare_params(params, ctx, mod_ctx, imports, needs_json_writer)?;
     let sql = format!(
         "SELECT {schema_sql}.{}({})",
-        quote_pg_ident(name),
+        quote_pg_ident(fn_name),
         placeholders.join(", ")
     );
 

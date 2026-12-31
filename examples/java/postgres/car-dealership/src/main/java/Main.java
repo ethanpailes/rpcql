@@ -65,10 +65,8 @@ public final class Main {
                 stmt.execute(Files.readString(Path.of("schema.sql"), StandardCharsets.UTF_8));
                 stmt.execute(Files.readString(Path.of("seed.sql"), StandardCharsets.UTF_8));
             }
-            for (String moduleName : List.of("inventory", "showroom", "sales")) {
-                Path sqlPath = Path.of("rpcql", "sql", moduleName + ".sql");
-                stmt.execute(Files.readString(sqlPath, StandardCharsets.UTF_8));
-            }
+            Path sqlPath = Path.of("rpcql", "sql", "queries.sql");
+            stmt.execute(Files.readString(sqlPath, StandardCharsets.UTF_8));
         }
 
         String rawAddr = System.getenv("ADDR");

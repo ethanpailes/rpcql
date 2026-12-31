@@ -74,13 +74,14 @@ fn gen_rel_op_name(u: &mut Unstructured<'_>) -> Result<Ident> {
 }
 
 fn gen_type_path(u: &mut Unstructured<'_>, allow_member: bool) -> Result<TypePath> {
-    let base = gen_ident(u)?;
-    let member = if allow_member && u.arbitrary::<bool>()? {
-        Some(gen_ident(u)?)
-    } else {
-        None
-    };
-    Ok(TypePath { base, member })
+    let mut segments = vec![gen_ident(u)?];
+    if allow_member {
+        let extra = u.int_in_range(0..=2)?;
+        for _ in 0..extra {
+            segments.push(gen_ident(u)?);
+        }
+    }
+    Ok(TypePath { segments })
 }
 
 fn gen_doc(u: &mut Unstructured<'_>) -> Result<Option<String>> {
@@ -168,13 +169,25 @@ pub fn gen_program(u: &mut Unstructured<'_>) -> Result<Program> {
 }
 
 fn gen_import(u: &mut Unstructured<'_>) -> Result<ImportDecl> {
-    if u.arbitrary()? {
-        Ok(ImportDecl::Table {
+    match u.int_in_range(0..=2)? {
+        0 => Ok(ImportDecl::Table {
             name: gen_ident(u)?,
             span: z(),
-        })
-    } else {
-        Ok(ImportDecl::SchemaWildcard { span: z() })
+        }),
+        1 => Ok(ImportDecl::SchemaWildcard { span: z() }),
+        _ => {
+            let path = gen_type_path(u, true)?;
+            let alias = if u.arbitrary()? {
+                Some(gen_ident(u)?)
+            } else {
+                None
+            };
+            Ok(ImportDecl::ModuleOrSymbol {
+                path,
+                alias,
+                span: z(),
+            })
+        }
     }
 }
 
@@ -306,7 +319,7 @@ fn gen_type_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<TypeExpr> {
         match u.int_in_range(0..=1)? {
             0 => TypeExprKind::Unit,
             _ => TypeExprKind::Named {
-                name: gen_ident(u)?,
+                path: gen_type_path(u, true)?,
                 args: vec![],
             },
         }
@@ -319,7 +332,7 @@ fn gen_type_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<TypeExpr> {
                     .map(|_| gen_type_expr(u, depth - 1))
                     .collect::<Result<_>>()?;
                 TypeExprKind::Named {
-                    name: gen_ident(u)?,
+                    path: gen_type_path(u, true)?,
                     args,
                 }
             }
@@ -441,8 +454,7 @@ fn gen_single_match_pattern(u: &mut Unstructured<'_>, depth: usize) -> Result<Pa
             1 => PatternKind::Binding(gen_ident(u)?),
             2 => PatternKind::Literal(gen_pat_lit(u)?),
             _ => PatternKind::UnitVariant(TypePath {
-                base: gen_ident(u)?,
-                member: Some(gen_ident(u)?),
+                segments: vec![gen_ident(u)?, gen_ident(u)?],
             }),
         }
     } else {
@@ -451,8 +463,7 @@ fn gen_single_match_pattern(u: &mut Unstructured<'_>, depth: usize) -> Result<Pa
             1 => PatternKind::Binding(gen_ident(u)?),
             2 => PatternKind::Literal(gen_pat_lit(u)?),
             3 => PatternKind::UnitVariant(TypePath {
-                base: gen_ident(u)?,
-                member: Some(gen_ident(u)?),
+                segments: vec![gen_ident(u)?, gen_ident(u)?],
             }),
             4 => {
                 let n = u.int_in_range(1..=3)?;
@@ -466,8 +477,7 @@ fn gen_single_match_pattern(u: &mut Unstructured<'_>, depth: usize) -> Result<Pa
                 let n = u.int_in_range(0..=2)?;
                 PatternKind::TupleVariant {
                     path: TypePath {
-                        base: gen_ident(u)?,
-                        member: Some(gen_ident(u)?),
+                        segments: vec![gen_ident(u)?, gen_ident(u)?],
                     },
                     elems: (0..n)
                         .map(|_| gen_match_pattern(u, depth - 1))

@@ -27,14 +27,8 @@ var schemaSQL string
 //go:embed seed.sql
 var seedSQL string
 
-//go:embed rpcql/sql/inventory.sql
-var inventorySQL string
-
-//go:embed rpcql/sql/showroom.sql
-var showroomSQL string
-
-//go:embed rpcql/sql/sales.sql
-var salesSQL string
+//go:embed rpcql/sql/queries.sql
+var queriesSQL string
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"dollars": func(cents int64) string {
@@ -256,7 +250,7 @@ func main() {
 			}
 		}
 	}
-	for _, script := range []string{inventorySQL, showroomSQL, salesSQL} {
+	for _, script := range []string{queriesSQL} {
 		if _, err := pool.Exec(ctx, script); err != nil {
 			log.Fatal(err)
 		}

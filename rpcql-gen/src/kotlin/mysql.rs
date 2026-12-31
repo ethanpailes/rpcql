@@ -1,18 +1,17 @@
 use super::{
-    emit_kdoc, format_params_sig, kotlin_string_literal, kt_ident, kt_param_ident, row_class_name,
-    to_camel_case,
+    emit_kdoc, emit_module_json_val, format_params_sig, kotlin_string_literal, kt_ident,
+    kt_param_ident, row_class_name, to_camel_case, KotlinModuleCtx,
 };
 use crate::backend::GenContext;
 use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-const MODULE_JSON_CHUNK_CHARS: usize = 8192;
-
 pub(super) fn emit_client(
     out: &mut String,
     companion: &mut String,
     ctx: &GenContext<'_>,
+    mod_ctx: KotlinModuleCtx<'_>,
     imports: &mut BTreeSet<String>,
     needs_json_writer: &mut bool,
 ) -> Result<&'static str, String> {
@@ -22,10 +21,13 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json = match ctx.shared_module_expr {
+        Some(_) => None,
+        None => Some(ctx.module_json.ok_or_else(|| {
+            "MySQL code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                .to_string()
+        })?),
+    };
     for m in &ctx.interface.modifications {
         if matches!(m.returns, InterfaceModReturn::Rows { .. }) {
             return Err(format!(
@@ -69,7 +71,7 @@ pub(super) fn emit_client(
 
     for q in &ctx.interface.queries {
         emit_kdoc(out, q.doc.as_deref(), "    ");
-        let sig = format_params_sig(&q.params, ctx)?;
+        let sig = format_params_sig(&q.params, ctx, mod_ctx)?;
         let method = kt_ident(&to_camel_case(&q.name));
         let row_name = row_class_name(&q.name);
         let _ = writeln!(out, "    fun {method}({sig}): List<{row_name}> {{");
@@ -77,7 +79,7 @@ pub(super) fn emit_client(
         let _ = writeln!(
             out,
             "        val _rpcqlPlan = Planner.planQuery(MODULE_JSON, {}, _rpcqlArgs)",
-            kotlin_string_literal(&q.name)
+            kotlin_string_literal(&q.runtime_name())
         );
         let _ = writeln!(out, "        val _rpcqlOut = ArrayList<{row_name}>()");
         out.push_str("        conn.prepareStatement(_rpcqlPlan.sql()).use { _rpcqlPs ->\n");
@@ -101,48 +103,26 @@ pub(super) fn emit_client(
 
     for m in &ctx.interface.modifications {
         emit_kdoc(out, m.doc.as_deref(), "    ");
-        let sig = format_params_sig(&m.params, ctx)?;
+        let sig = format_params_sig(&m.params, ctx, mod_ctx)?;
         let method = kt_ident(&to_camel_case(&m.name));
         let _ = writeln!(out, "    fun {method}({sig}): Long {{");
         emit_args_json(out, &m.params);
         let _ = writeln!(
             out,
             "        val _rpcqlPlan = Planner.planMod(MODULE_JSON, {}, _rpcqlArgs) ?: return 0L",
-            kotlin_string_literal(&m.name)
+            kotlin_string_literal(&m.runtime_name())
         );
         out.push_str("        return conn.prepareStatement(_rpcqlPlan.sql()).use { _rpcqlPs ->\n");
         out.push_str("            bindParams(_rpcqlPs, _rpcqlPlan.params())\n");
         out.push_str("            _rpcqlPs.executeUpdate().toLong()\n        }\n    }\n\n");
     }
 
-    let _ = writeln!(
-        companion,
-        "        val MODULE_JSON: String = buildString({}) {{",
-        module_json.len()
-    );
-    let mut start = 0usize;
-    let mut count = 0usize;
-    for (byte_idx, _) in module_json.char_indices() {
-        if count == MODULE_JSON_CHUNK_CHARS {
-            let chunk = &module_json[start..byte_idx];
-            let _ = writeln!(
-                companion,
-                "            append({})",
-                kotlin_string_literal(chunk)
-            );
-            start = byte_idx;
-            count = 0;
-        }
-        count += 1;
+    if let Some(expr) = ctx.shared_module_expr {
+        let _ = writeln!(companion, "        val MODULE_JSON: String = {expr}\n");
+    } else if let Some(module_json) = module_json {
+        emit_module_json_val(companion, module_json, "        ");
+        companion.push('\n');
     }
-    if start < module_json.len() || module_json.is_empty() {
-        let _ = writeln!(
-            companion,
-            "            append({})",
-            kotlin_string_literal(&module_json[start..])
-        );
-    }
-    companion.push_str("        }\n\n");
 
     if has_ops {
         companion.push_str(concat!(

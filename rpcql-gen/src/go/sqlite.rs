@@ -1,4 +1,6 @@
-use super::{emit_doc, format_params_sig, row_struct_name, to_camel_case, to_pascal_case};
+use super::{
+    emit_doc, format_params_sig, go_string_literal, row_struct_name, to_camel_case, to_pascal_case,
+};
 use crate::backend::GenContext;
 use crate::interface::InterfaceModReturn;
 use std::collections::BTreeSet;
@@ -16,14 +18,23 @@ pub(super) fn emit_client(
             ctx.driver
         ));
     }
-    let module_json = ctx.module_json.ok_or_else(|| {
-        "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
-            .to_string()
-    })?;
+    let module_json_rhs = if let Some(expr) = ctx.shared_module_expr {
+        if expr.starts_with("rpcqlmodule.")
+            && let Some(prefix) = ctx.go_import_prefix
+        {
+            imports.insert(format!("{}/rpcqlmodule", prefix.trim_end_matches('/')));
+        }
+        expr.to_string()
+    } else {
+        let module_json = ctx.module_json.ok_or_else(|| {
+            "SQLite code generation requires the compiled `.rpcqlc` module (pass `--module-in <file>` when using `--interface-json`)"
+                .to_string()
+        })?;
+        go_string_literal(module_json)
+    };
 
     imports.insert("encoding/json".to_string());
-    let lit = go_string_literal(module_json);
-    let _ = writeln!(out, "const rpcqlModuleJSON = {lit}\n");
+    let _ = writeln!(out, "const rpcqlModuleJSON = {module_json_rhs}\n");
 
     out.push_str(
         "// Executor is satisfied by *rpcqlsqlite.DB and *rpcqlsqlite.Tx.\n\
@@ -56,7 +67,7 @@ func New{client_name}(exec Executor) *{client_name} {{\n\treturn &{client_name}{
         let _ = writeln!(
             out,
             "\traw, err := c.exec.QueryJSON(rpcqlModuleJSON, {:?}, args)",
-            q.name
+            q.runtime_name()
         );
         out.push_str("\tif err != nil {\n\t\treturn nil, err\n\t}\n");
         let _ = writeln!(out, "\tout := []{row_name}{{}}");
@@ -84,7 +95,7 @@ func New{client_name}(exec Executor) *{client_name} {{\n\treturn &{client_name}{
                 let _ = writeln!(
                     out,
                     "\treturn c.exec.ModCountJSON(rpcqlModuleJSON, {:?}, args)\n}}\n",
-                    m.name
+                    m.runtime_name()
                 );
             }
             InterfaceModReturn::Rows { .. } => {
@@ -103,7 +114,7 @@ func New{client_name}(exec Executor) *{client_name} {{\n\treturn &{client_name}{
                 let _ = writeln!(
                     out,
                     "\traw, err := c.exec.ModRowsJSON(rpcqlModuleJSON, {:?}, args)",
-                    m.name
+                    m.runtime_name()
                 );
                 out.push_str("\tif err != nil {\n\t\treturn nil, err\n\t}\n");
                 let _ = writeln!(out, "\tout := []{row_name}{{}}");
@@ -113,12 +124,4 @@ func New{client_name}(exec Executor) *{client_name} {{\n\treturn &{client_name}{
     }
 
     Ok(())
-}
-
-fn go_string_literal(s: &str) -> String {
-    if !s.contains('`') && !s.contains('\r') {
-        format!("`{s}`")
-    } else {
-        serde_json::to_string(s).expect("string serialization is infallible")
-    }
 }

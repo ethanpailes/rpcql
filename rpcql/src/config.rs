@@ -78,8 +78,8 @@ pub struct ProjectConfig {
     pub dialect: Dialect,
     #[serde(default = "default_schema")]
     pub schema: PathBuf,
-    #[serde(default = "default_queries")]
-    pub queries: PathBuf,
+    #[serde(default = "default_entry")]
+    pub entry: PathBuf,
     #[serde(default)]
     pub postgres: PostgresConfig,
     #[serde(default)]
@@ -242,8 +242,8 @@ fn default_schema() -> PathBuf {
     PathBuf::from("schema.sql")
 }
 
-fn default_queries() -> PathBuf {
-    PathBuf::from("rpcql/queries")
+fn default_entry() -> PathBuf {
+    PathBuf::from("rpcql/queries.rpcql")
 }
 
 pub struct LoadedProject {
@@ -398,7 +398,7 @@ versioned = true
         "\
 dialect = \"{dialect}\"
 schema = {schema_lit}
-queries = \"rpcql/queries\"
+entry = \"rpcql/queries.rpcql\"
 
 {postgres_section}[codegen]
 lang = \"{lang}\"

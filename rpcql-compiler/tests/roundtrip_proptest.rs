@@ -37,12 +37,12 @@ fn arb_rel_op_name() -> impl Strategy<Value = Ident> {
 
 fn arb_type_path(allow_member: bool) -> BoxedStrategy<TypePath> {
     if allow_member {
-        (arb_ident(), prop::option::of(arb_ident()))
-            .prop_map(|(base, member)| TypePath { base, member })
+        prop::collection::vec(arb_ident(), 1..=3)
+            .prop_map(|segments| TypePath { segments })
             .boxed()
     } else {
         arb_ident()
-            .prop_map(|base| TypePath { base, member: None })
+            .prop_map(TypePath::single)
             .boxed()
     }
 }
@@ -191,11 +191,8 @@ fn arb_match_pat() -> BoxedStrategy<Pattern> {
             kind: PatternKind::Literal(l),
             span: z()
         }),
-        (arb_ident(), arb_ident()).prop_map(|(base, m)| Pattern {
-            kind: PatternKind::UnitVariant(TypePath {
-                base,
-                member: Some(m)
-            }),
+        prop::collection::vec(arb_ident(), 2..=3).prop_map(|segments| Pattern {
+            kind: PatternKind::UnitVariant(TypePath { segments }),
             span: z()
         }),
     ];
@@ -207,16 +204,12 @@ fn arb_match_pat() -> BoxedStrategy<Pattern> {
                     span: z()
                 }),
                 (
-                    arb_ident(),
-                    arb_ident(),
+                    prop::collection::vec(arb_ident(), 2..=3),
                     prop::collection::vec(inner.clone(), 0..=2)
                 )
-                    .prop_map(|(base, m, elems)| Pattern {
+                    .prop_map(|(segments, elems)| Pattern {
                         kind: PatternKind::TupleVariant {
-                            path: TypePath {
-                                base,
-                                member: Some(m)
-                            },
+                            path: TypePath { segments },
                             elems,
                         },
                         span: z(),
@@ -260,8 +253,8 @@ fn arb_type_expr() -> BoxedStrategy<TypeExpr> {
             kind: TypeExprKind::Unit,
             span: z()
         }),
-        arb_ident().prop_map(|name| TypeExpr {
-            kind: TypeExprKind::Named { name, args: vec![] },
+        arb_type_path(true).prop_map(|path| TypeExpr {
+            kind: TypeExprKind::Named { path, args: vec![] },
             span: z()
         }),
     ];
@@ -272,18 +265,15 @@ fn arb_type_expr() -> BoxedStrategy<TypeExpr> {
             (arb_ident(), arb_ident()).prop_map(|(from, to)| RecordTypeClause::Rename { from, to }),
         ];
         prop_oneof![
-            (arb_ident(), prop::collection::vec(inner.clone(), 0..=2)).prop_map(|(name, args)| {
+            (arb_type_path(true), prop::collection::vec(inner.clone(), 0..=2)).prop_map(|(path, args)| {
                 TypeExpr {
-                    kind: TypeExprKind::Named { name, args },
+                    kind: TypeExprKind::Named { path, args },
                     span: z(),
                 }
             }),
             arb_ident().prop_map(|name| TypeExpr {
                 kind: TypeExprKind::Typeof(Box::new(Expr {
-                    kind: ExprKind::Path(TypePath {
-                        base: name,
-                        member: None
-                    }),
+                    kind: ExprKind::Path(TypePath::single(name)),
                     span: z()
                 })),
                 span: z()
@@ -462,6 +452,13 @@ fn arb_import() -> impl Strategy<Value = ImportDecl> {
     prop_oneof![
         arb_ident().prop_map(|name| ImportDecl::Table { name, span: z() }),
         Just(ImportDecl::SchemaWildcard { span: z() }),
+        (arb_type_path(true), prop::option::of(arb_ident())).prop_map(|(path, alias)| {
+            ImportDecl::ModuleOrSymbol {
+                path,
+                alias,
+                span: z(),
+            }
+        }),
     ]
 }
 

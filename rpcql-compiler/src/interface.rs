@@ -39,6 +39,7 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         .iter()
         .filter(|s| reachable_structs.contains(&s.id))
         .map(|s| InterfaceStruct {
+            module: s.module.clone(),
             name: s.name.clone(),
             type_params: s.type_params.clone(),
             doc: s.doc.clone(),
@@ -47,7 +48,7 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
                 .iter()
                 .map(|f| InterfaceField {
                     name: f.name.clone(),
-                    ty: to_interface_type(&f.ty),
+                    ty: to_interface_type(&f.ty, module),
                     doc: f.doc.clone(),
                 })
                 .collect(),
@@ -59,6 +60,7 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         .iter()
         .filter(|e| reachable_enums.contains(&e.id))
         .map(|e| InterfaceEnum {
+            module: e.module.clone(),
             name: e.name.clone(),
             type_params: e.type_params.clone(),
             doc: e.doc.clone(),
@@ -71,14 +73,14 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
                     kind: match &v.kind {
                         EnumVariantKind::Unit => InterfaceVariantKind::Unit,
                         EnumVariantKind::Tuple(ts) => InterfaceVariantKind::Tuple {
-                            fields: ts.iter().map(to_interface_type).collect(),
+                            fields: ts.iter().map(|t| to_interface_type(t, module)).collect(),
                         },
                         EnumVariantKind::Struct(fs) => InterfaceVariantKind::Struct {
                             fields: fs
                                 .iter()
                                 .map(|f| InterfaceField {
                                     name: f.name.clone(),
-                                    ty: to_interface_type(&f.ty),
+                                    ty: to_interface_type(&f.ty, module),
                                     doc: f.doc.clone(),
                                 })
                                 .collect(),
@@ -99,7 +101,7 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
                         fields: r
                             .fields
                             .iter()
-                            .map(|(k, v)| (k.clone(), to_interface_type(v)))
+                            .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
                             .collect(),
                     },
                     _ => InterfaceRecordType {
@@ -111,14 +113,15 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
                 },
             };
             InterfaceQuery {
-                name: q.name.clone(),
+                module: q.module.clone(),
+                name: q.name.rsplit("::").next().unwrap_or(&q.name).to_string(),
                 doc: q.doc.clone(),
                 params: q
                     .named_params
                     .iter()
                     .map(|(name, ty)| InterfaceField {
                         name: name.clone(),
-                        ty: to_interface_type(ty),
+                        ty: to_interface_type(ty, module),
                         doc: None,
                     })
                     .collect(),
@@ -138,7 +141,7 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
                             fields: r
                                 .fields
                                 .iter()
-                                .map(|(k, v)| (k.clone(), to_interface_type(v)))
+                                .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
                                 .collect(),
                         },
                         _ => InterfaceModReturn::Rows {
@@ -150,14 +153,15 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
                 _ => InterfaceModReturn::Count,
             };
             InterfaceMod {
-                name: m.name.clone(),
+                module: m.module.clone(),
+                name: m.name.rsplit("::").next().unwrap_or(&m.name).to_string(),
                 doc: m.doc.clone(),
                 params: m
                     .named_params
                     .iter()
                     .map(|(name, ty)| InterfaceField {
                         name: name.clone(),
-                        ty: to_interface_type(ty),
+                        ty: to_interface_type(ty, module),
                         doc: None,
                     })
                     .collect(),
@@ -245,27 +249,45 @@ fn collect_reachable(
     }
 }
 
-fn to_interface_type(ty: &Type) -> InterfaceType {
+fn to_interface_type(ty: &Type, module: &CompiledModule) -> InterfaceType {
     match ty {
         Type::Scalar(s) => InterfaceType::Scalar { name: s.0.clone() },
         Type::Maybe(t) => InterfaceType::Maybe {
-            inner: Box::new(to_interface_type(t)),
+            inner: Box::new(to_interface_type(t, module)),
         },
         Type::List(t) => InterfaceType::List {
-            inner: Box::new(to_interface_type(t)),
+            inner: Box::new(to_interface_type(t, module)),
         },
         Type::Unit => InterfaceType::Unit,
         Type::Tuple(ts) => InterfaceType::Tuple {
-            items: ts.iter().map(to_interface_type).collect(),
+            items: ts.iter().map(|t| to_interface_type(t, module)).collect(),
         },
-        Type::Struct { name, args, .. } => InterfaceType::Struct {
-            name: name.clone(),
-            args: args.iter().map(to_interface_type).collect(),
-        },
-        Type::Enum { name, args, .. } => InterfaceType::Enum {
-            name: name.clone(),
-            args: args.iter().map(to_interface_type).collect(),
-        },
+        Type::Struct { id, name, args } => {
+            let mod_path = module
+                .structs
+                .iter()
+                .find(|s| s.id == *id)
+                .map(|s| s.module.clone())
+                .unwrap_or_default();
+            InterfaceType::Struct {
+                module: mod_path,
+                name: name.clone(),
+                args: args.iter().map(|t| to_interface_type(t, module)).collect(),
+            }
+        }
+        Type::Enum { id, name, args } => {
+            let mod_path = module
+                .enums
+                .iter()
+                .find(|e| e.id == *id)
+                .map(|e| e.module.clone())
+                .unwrap_or_default();
+            InterfaceType::Enum {
+                module: mod_path,
+                name: name.clone(),
+                args: args.iter().map(|t| to_interface_type(t, module)).collect(),
+            }
+        }
         Type::TypeParam { name, .. } => InterfaceType::TypeParam { name: name.clone() },
         // Records, rels, fns, and callbacks do not appear inside RPC params/fields.
         other => InterfaceType::Scalar {

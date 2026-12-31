@@ -2,14 +2,16 @@ use crate::ast::{self, Ident, Pattern, PatternKind, QExpr, QExprKind, QInRhs, QP
 use crate::diag::{CompileResult, Diagnostic};
 use crate::exhaust::is_exhaustive;
 use crate::infer::{InfType, TypeCtx};
+use crate::loader::{format_mod_path, ModuleGraph, ModulePath};
 use crate::semantics::{SemanticIndex, Symbol, SymbolKind};
 use rpcql_core::{
-    AggKind, BinOp, BlockIr, BuiltinFn, CaptureIr, CaptureKind, Catalog, CompiledModule, Dialect,
-    EnumDef, EnumId, EnumVariantDef, EnumVariantInitIr, EnumVariantKind, EnumVariantPatternIr,
-    ExprIr, ExprIrKind, FnId, InsertSourceIr, JoinKind, LValueIr, Literal, LocalDef, LocalId,
-    MatchArmIr, ModId, PathStep, PatternIr, QueryCallbackIr, QueryId, QueryParamIr, RelOpIr,
-    RowId, ScalarIr, ScalarIrKind, ScalarType, ScriptFn, ScriptMod, ScriptQuery, SetOpKind,
-    SortKeyIr, Span, StmtIr, StructDef, StructFieldDef, StructId, Type, UnOp, FORMAT_VERSION,
+    qualify_name, AggKind, BinOp, BlockIr, BuiltinFn, CaptureIr, CaptureKind, Catalog,
+    CompiledModule, Dialect, EnumDef, EnumId, EnumVariantDef, EnumVariantInitIr, EnumVariantKind,
+    EnumVariantPatternIr, ExprIr, ExprIrKind, FnId, InsertSourceIr, JoinKind, LValueIr, Literal,
+    LocalDef, LocalId, MatchArmIr, ModId, PathStep, PatternIr, QueryCallbackIr, QueryId,
+    QueryParamIr, RelOpIr, RowId, ScalarIr, ScalarIrKind, ScalarType, ScriptFn, ScriptMod,
+    ScriptQuery, SetOpKind, SortKeyIr, Span, StmtIr, StructDef, StructFieldDef, StructId, Type,
+    UnOp, FORMAT_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -29,13 +31,26 @@ pub fn check_and_lower<D: Dialect>(
     catalog: &Catalog,
     dialect: &D,
 ) -> CompileResult<CompiledModule> {
-    let mut checker = Checker::new(catalog, dialect, false);
-    let mut module = checker.run(program);
+    let graph = single_module_graph(program.clone());
+    check_graph_and_lower(&graph, catalog, dialect)
+}
+
+/// Typechecks and lowers a pre-loaded multi-file [`ModuleGraph`] into one linked [`CompiledModule`].
+pub fn check_graph_and_lower<D: Dialect>(
+    graph: &ModuleGraph,
+    catalog: &Catalog,
+    dialect: &D,
+) -> CompileResult<CompiledModule> {
+    let mut checker = Checker::new(catalog, dialect, None);
+    let (mut module, entry_spans) = checker.run_graph(graph);
     if !checker.errors.is_empty() {
         return Err(checker.errors);
     }
-    let query_spans = collect_entry_spans(program);
-    module.referenced_schema = crate::analysis::analyze_module(&module, catalog, &query_spans)?;
+    let span_refs: HashMap<&str, Span> = entry_spans
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    module.referenced_schema = crate::analysis::analyze_module(&module, catalog, &span_refs)?;
     Ok(module)
 }
 
@@ -46,9 +61,19 @@ pub fn check_and_analyze<D: Dialect>(
     catalog: &Catalog,
     dialect: &D,
 ) -> CheckOutput {
-    let mut checker = Checker::new(catalog, dialect, true);
-    let mut module = checker.run(program);
-    let semantics = checker.semantics.take().unwrap_or_default();
+    let graph = single_module_graph(program.clone());
+    check_graph_and_analyze(&graph, catalog, dialect)
+}
+
+/// Typechecks a [`ModuleGraph`] while collecting a [`SemanticIndex`] for `graph.root`.
+pub fn check_graph_and_analyze<D: Dialect>(
+    graph: &ModuleGraph,
+    catalog: &Catalog,
+    dialect: &D,
+) -> CheckOutput {
+    let mut checker = Checker::new(catalog, dialect, Some(graph.root.clone()));
+    let (mut module, entry_spans) = checker.run_graph(graph);
+    let semantics = checker.saved_semantics.take().unwrap_or_default();
     let mut errors = checker.errors;
     if !errors.is_empty() {
         return CheckOutput {
@@ -57,8 +82,11 @@ pub fn check_and_analyze<D: Dialect>(
             errors,
         };
     }
-    let query_spans = collect_entry_spans(program);
-    match crate::analysis::analyze_module(&module, catalog, &query_spans) {
+    let span_refs: HashMap<&str, Span> = entry_spans
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    match crate::analysis::analyze_module(&module, catalog, &span_refs) {
         Ok(ref_schema) => {
             module.referenced_schema = ref_schema;
             CheckOutput {
@@ -78,23 +106,61 @@ pub fn check_and_analyze<D: Dialect>(
     }
 }
 
-fn collect_entry_spans(program: &ast::Program) -> HashMap<&str, Span> {
-    program
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            ast::Item::Query(q) => Some((q.name.node.as_str(), q.span)),
-            ast::Item::Modify(m) => Some((m.name.node.as_str(), m.span)),
-            _ => None,
-        })
-        .collect()
+fn single_module_graph(program: ast::Program) -> ModuleGraph {
+    let mut modules = BTreeMap::new();
+    modules.insert(
+        Vec::new(),
+        crate::loader::LoadedModule {
+            path: Vec::new(),
+            source: String::new(),
+            tokens: Vec::new(),
+            comments: Vec::new(),
+            program,
+            diagnostics: Vec::new(),
+        },
+    );
+    ModuleGraph {
+        root: Vec::new(),
+        modules,
+        topo_order: vec![Vec::new()],
+        diagnostics: Vec::new(),
+    }
+}
+
+fn mod_opt(path: &[String]) -> Option<Vec<String>> {
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_vec())
+    }
 }
 
 #[derive(Clone, Copy)]
 enum TypeEntry {
     Struct(StructId),
     Enum(EnumId),
-    Alias(usize), // index into program alias list
+    Alias(usize),         // index into current module's type_aliases
+    ResolvedAlias(usize), // index into global resolved_aliases (from another module)
+}
+
+#[derive(Clone)]
+struct ResolvedAlias {
+    module: ModulePath,
+    name: String,
+    type_params: Vec<String>,
+    body: InfType,
+    span: Span,
+    doc: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct ModuleExports {
+    types: HashMap<String, TypeEntry>,
+    fns: HashMap<String, FnSigInfo>,
+    queries: Vec<ScriptQuery>,
+    query_spans: HashMap<String, Span>,
+    modifications: Vec<ScriptMod>,
+    mod_spans: HashMap<String, Span>,
 }
 
 #[derive(Clone)]
@@ -161,6 +227,21 @@ struct Checker<'a, D: Dialect> {
     tctx: TypeCtx,
     errors: Vec<Diagnostic>,
 
+    current_module: ModulePath,
+    collect_semantics_for: Option<ModulePath>,
+    saved_semantics: Option<SemanticIndex>,
+    module_exports: HashMap<ModulePath, ModuleExports>,
+    resolved_aliases: Vec<ResolvedAlias>,
+    all_functions: Vec<ScriptFn>,
+    next_fn_id: u32,
+    next_query_id: u32,
+    next_mod_id: u32,
+    imported_modules: HashMap<String, ModulePath>,
+    /// `(source_module, symbol_name, alias, import_span)` for imported `query`/`modify` items.
+    imported_entries: Vec<(ModulePath, String, Option<String>, Span)>,
+    /// `(source_module, alias, import_span)` for imported modules (`import a::b [as c];`).
+    imported_mod_decls: Vec<(ModulePath, Option<String>, Span)>,
+
     type_ns: HashMap<String, TypeEntry>,
     type_aliases: Vec<ast::TypeAliasDecl>,
     resolving_aliases: HashSet<String>,
@@ -171,11 +252,11 @@ struct Checker<'a, D: Dialect> {
     enum_order: Vec<EnumId>,
 
     fns: HashMap<String, FnSigInfo>,
-    fn_decls: Vec<ast::FnDecl>,
+    fn_decls: Vec<(FnId, ast::FnDecl)>,
     queries: HashMap<String, QuerySigInfo>,
-    query_decls: Vec<ast::QueryDecl>,
+    query_decls: Vec<(QueryId, ast::QueryDecl)>,
     modifications: HashMap<String, ModSigInfo>,
-    modify_decls: Vec<ast::ModifyDecl>,
+    modify_decls: Vec<(ModId, ast::ModifyDecl)>,
     local_mod_rows: HashMap<LocalId, InfType>,
 
     scopes: Vec<Scope>,
@@ -190,11 +271,14 @@ struct Checker<'a, D: Dialect> {
     /// Deferred record field accesses on still-unresolved `InfType::Var` row params.
     pending_field_checks: Vec<(InfType, Ident, InfType)>,
 
-    /// Optional semantic side-table (populated only by `check_and_analyze`).
+    /// Optional semantic side-table (populated only while checking `collect_semantics_for`).
     semantics: Option<SemanticIndex>,
     struct_spans: HashMap<StructId, Span>,
+    struct_modules: HashMap<StructId, ModulePath>,
     enum_spans: HashMap<EnumId, Span>,
+    enum_modules: HashMap<EnumId, ModulePath>,
     fn_spans: HashMap<FnId, (Span, Option<String>)>,
+    fn_modules: HashMap<FnId, ModulePath>,
     local_spans: HashMap<LocalId, Span>,
     row_spans: HashMap<RowId, Span>,
     struct_field_spans: HashMap<(StructId, String), Span>,
@@ -203,12 +287,24 @@ struct Checker<'a, D: Dialect> {
 }
 
 impl<'a, D: Dialect> Checker<'a, D> {
-    fn new(catalog: &'a Catalog, dialect: &'a D, collect_semantics: bool) -> Self {
+    fn new(catalog: &'a Catalog, dialect: &'a D, collect_semantics_for: Option<ModulePath>) -> Self {
         Self {
             catalog,
             dialect,
             tctx: TypeCtx::default(),
             errors: Vec::new(),
+            current_module: Vec::new(),
+            collect_semantics_for,
+            saved_semantics: None,
+            module_exports: HashMap::new(),
+            resolved_aliases: Vec::new(),
+            all_functions: Vec::new(),
+            next_fn_id: 0,
+            next_query_id: 0,
+            next_mod_id: 0,
+            imported_modules: HashMap::new(),
+            imported_entries: Vec::new(),
+            imported_mod_decls: Vec::new(),
             type_ns: HashMap::new(),
             type_aliases: Vec::new(),
             resolving_aliases: HashSet::new(),
@@ -233,15 +329,117 @@ impl<'a, D: Dialect> Checker<'a, D> {
             var_spans: HashMap::new(),
             fn_captures: Vec::new(),
             pending_field_checks: Vec::new(),
-            semantics: collect_semantics.then(SemanticIndex::default),
+            semantics: None,
             struct_spans: HashMap::new(),
+            struct_modules: HashMap::new(),
             enum_spans: HashMap::new(),
+            enum_modules: HashMap::new(),
             fn_spans: HashMap::new(),
+            fn_modules: HashMap::new(),
             local_spans: HashMap::new(),
             row_spans: HashMap::new(),
             struct_field_spans: HashMap::new(),
             enum_variant_spans: HashMap::new(),
             type_param_spans: HashMap::new(),
+        }
+    }
+
+    fn record_module_ref(&mut self, span: Span, mod_path: &[String]) {
+        if let Some(sem) = &mut self.semantics {
+            sem.record_resolution(
+                span,
+                Symbol {
+                    name: mod_path.join("::"),
+                    kind: SymbolKind::Module,
+                    def_span: Some(Span::new(0, 0)),
+                    owner: None,
+                    doc: None,
+                    module: mod_opt(mod_path),
+                },
+            );
+        }
+    }
+
+    fn resolve_type_path(&mut self, path: &ast::TypePath) -> Option<TypeEntry> {
+        if let Some(ident) = path.as_single() {
+            return self.type_ns.get(&ident.node).copied();
+        }
+        let first = &path.segments[0];
+        if let Some(mod_path) = self.imported_modules.get(&first.node).cloned() {
+            if path.segments.len() == 2 {
+                self.record_module_ref(first.span, &mod_path);
+                return self
+                    .module_exports
+                    .get(&mod_path)
+                    .and_then(|e| e.types.get(&path.segments[1].node).copied());
+            }
+            return None;
+        }
+        let mod_segs: Vec<String> = path.segments[..path.segments.len() - 1]
+            .iter()
+            .map(|s| s.node.clone())
+            .collect();
+        if let Some(exports) = self.module_exports.get(&mod_segs) {
+            let entry = exports.types.get(&path.last().node).copied();
+            if entry.is_some() {
+                let prefix_span = path.segments[0]
+                    .span
+                    .merge(path.segments[path.segments.len() - 2].span);
+                self.record_module_ref(prefix_span, &mod_segs);
+            }
+            entry
+        } else {
+            None
+        }
+    }
+
+    fn resolve_enum_prefix(&mut self, prefix: &[Ident]) -> Option<(EnumId, Span)> {
+        if prefix.is_empty() {
+            return None;
+        }
+        let tp = ast::TypePath {
+            segments: prefix.to_vec(),
+        };
+        let last_span = prefix.last().unwrap().span;
+        match self.resolve_type_path(&tp) {
+            Some(TypeEntry::Enum(eid)) => Some((eid, last_span)),
+            _ => None,
+        }
+    }
+
+    fn resolve_fn_path(&mut self, path: &ast::TypePath) -> Option<FnSigInfo> {
+        if path.is_single() {
+            return self.fns.get(&path.first().node).cloned();
+        }
+        let first = &path.segments[0];
+        if let Some(mod_path) = self.imported_modules.get(&first.node).cloned() {
+            if path.segments.len() == 2 {
+                let sig = self
+                    .module_exports
+                    .get(&mod_path)
+                    .and_then(|e| e.fns.get(&path.segments[1].node).cloned());
+                if sig.is_some() {
+                    self.record_module_ref(first.span, &mod_path);
+                }
+                return sig;
+            }
+            return None;
+        }
+        let mod_segs: Vec<String> = path.segments[..path.segments.len() - 1]
+            .iter()
+            .map(|s| s.node.clone())
+            .collect();
+        if let Some(exports) = self.module_exports.get(&mod_segs) {
+            let sig = exports.fns.get(&path.last().node).cloned();
+            if sig.is_some() {
+                let prefix_span = path.segments[0]
+                    .span
+                    .merge(path.segments[path.segments.len() - 2].span);
+                self.record_module_ref(prefix_span, &mod_segs);
+            }
+            sig
+        } else {
+            None
         }
     }
 
@@ -254,6 +452,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         member_span: Span,
     ) {
         if let Some(sem) = &mut self.semantics {
+            let emod = self.enum_modules.get(&eid).and_then(|m| mod_opt(m));
             sem.record_resolution(
                 base_span,
                 Symbol {
@@ -262,6 +461,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     def_span: self.enum_spans.get(&eid).copied(),
                     owner: None,
                     doc: def.doc.clone(),
+                    module: emod.clone(),
                 },
             );
             sem.record_resolution(
@@ -275,13 +475,15 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         .copied(),
                     owner: Some(def.name.clone()),
                     doc: var.doc.clone(),
+                    module: emod,
                 },
             );
         }
     }
 
     fn error(&mut self, span: Span, msg: impl Into<String>) {
-        self.errors.push(Diagnostic::error(span, msg));
+        self.errors
+            .push(Diagnostic::error(span, msg).with_module(self.current_module.clone()));
     }
 
     fn fresh_row_id(&mut self) -> RowId {
@@ -294,6 +496,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         let id = LocalId(self.current_locals.len() as u32);
         let placeholder = self.encode_type(&ty, span);
         if let Some(sem) = &mut self.semantics {
+            let cur_mod = mod_opt(&self.current_module);
             self.local_spans.insert(id, span);
             sem.record_expr_type(span, ty.clone());
             sem.record_definition(
@@ -304,6 +507,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     def_span: Some(span),
                     owner: None,
                     doc: None,
+                    module: cur_mod,
                 },
             );
         }
@@ -665,15 +869,257 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
     // ---- Pass 1..4 driver ----
 
-    fn run(&mut self, program: &ast::Program) -> CompiledModule {
+    fn run_graph(&mut self, graph: &ModuleGraph) -> (CompiledModule, HashMap<String, Span>) {
+        let mut root_exports = ModuleExports::default();
+        let mut root_imported_entries = Vec::new();
+        let mut root_imported_mods = Vec::new();
+
+        for mod_path in &graph.topo_order {
+            let Some(loaded) = graph.modules.get(mod_path) else {
+                continue;
+            };
+            let exports = self.check_single_module(mod_path.clone(), &loaded.program);
+            if mod_path == &graph.root {
+                root_exports = exports.clone();
+                root_imported_entries = std::mem::take(&mut self.imported_entries);
+                root_imported_mods = std::mem::take(&mut self.imported_mod_decls);
+            }
+            self.module_exports.insert(mod_path.clone(), exports);
+        }
+
+        // Assemble exported queries and modifications from the root module only.
+        self.current_module = graph.root.clone();
+        let mut exported_queries: Vec<ScriptQuery> = Vec::new();
+        let mut exported_mods: Vec<ScriptMod> = Vec::new();
+        let mut entry_spans: HashMap<String, Span> = HashMap::new();
+        let mut seen_names: HashSet<(ModulePath, String)> = HashSet::new();
+        let mut seen_sources: HashSet<(ModulePath, String, bool)> = HashSet::new();
+
+        // Entrypoints declared directly in the root module export flat at `module: []`.
+        for mut q in root_exports.queries {
+            let local_name = q.name.clone();
+            let span = root_exports
+                .query_spans
+                .get(&local_name)
+                .copied()
+                .unwrap_or_default();
+            seen_names.insert((Vec::new(), local_name.clone()));
+            seen_sources.insert((graph.root.clone(), local_name.clone(), true));
+            q.id = QueryId(exported_queries.len() as u32);
+            q.module = Vec::new();
+            q.name = local_name.clone();
+            entry_spans.insert(local_name, span);
+            exported_queries.push(q);
+        }
+        for mut m in root_exports.modifications {
+            let local_name = m.name.clone();
+            let span = root_exports
+                .mod_spans
+                .get(&local_name)
+                .copied()
+                .unwrap_or_default();
+            seen_names.insert((Vec::new(), local_name.clone()));
+            seen_sources.insert((graph.root.clone(), local_name.clone(), false));
+            m.id = ModId(exported_mods.len() as u32);
+            m.module = Vec::new();
+            m.name = local_name.clone();
+            entry_spans.insert(local_name, span);
+            exported_mods.push(m);
+        }
+
+        // Directly imported entrypoints (`import a::b::q [as alias];`) export flat at `module: []`.
+        for (src_mod, sym_name, alias, span) in root_imported_entries {
+            let export_name = alias.unwrap_or_else(|| sym_name.clone());
+            let Some(src_exports) = self.module_exports.get(&src_mod).cloned() else {
+                continue;
+            };
+            if let Some(mut q) = src_exports
+                .queries
+                .iter()
+                .find(|q| q.name == sym_name)
+                .cloned()
+            {
+                if !seen_sources.insert((src_mod.clone(), sym_name.clone(), true)) {
+                    self.error(
+                        span,
+                        format!(
+                            "query `{}::{sym_name}` is already exported",
+                            format_mod_path(&src_mod)
+                        ),
+                    );
+                    continue;
+                }
+                if !seen_names.insert((Vec::new(), export_name.clone())) {
+                    self.error(
+                        span,
+                        format!("duplicate exported entrypoint `{export_name}` in root module"),
+                    );
+                    continue;
+                }
+                q.id = QueryId(exported_queries.len() as u32);
+                q.module = Vec::new();
+                q.name = export_name.clone();
+                entry_spans.insert(export_name, span);
+                exported_queries.push(q);
+            } else if let Some(mut m) = src_exports
+                .modifications
+                .iter()
+                .find(|m| m.name == sym_name)
+                .cloned()
+            {
+                if !seen_sources.insert((src_mod.clone(), sym_name.clone(), false)) {
+                    self.error(
+                        span,
+                        format!(
+                            "modify `{}::{sym_name}` is already exported",
+                            format_mod_path(&src_mod)
+                        ),
+                    );
+                    continue;
+                }
+                if !seen_names.insert((Vec::new(), export_name.clone())) {
+                    self.error(
+                        span,
+                        format!("duplicate exported entrypoint `{export_name}` in root module"),
+                    );
+                    continue;
+                }
+                m.id = ModId(exported_mods.len() as u32);
+                m.module = Vec::new();
+                m.name = export_name.clone();
+                entry_spans.insert(export_name, span);
+                exported_mods.push(m);
+            }
+        }
+
+        // Module imports (`import a::b [as alias];`) export that module's own entrypoints under `export_module`.
+        for (src_mod, alias, span) in root_imported_mods {
+            let export_module = match alias {
+                Some(a) => vec![a],
+                None => src_mod.clone(),
+            };
+            let Some(src_exports) = self.module_exports.get(&src_mod).cloned() else {
+                continue;
+            };
+            for mut q in src_exports.queries {
+                let sym_name = q.name.clone();
+                if !seen_sources.insert((src_mod.clone(), sym_name.clone(), true)) {
+                    self.error(
+                        span,
+                        format!(
+                            "query `{}::{sym_name}` is already exported",
+                            format_mod_path(&src_mod)
+                        ),
+                    );
+                    continue;
+                }
+                if !seen_names.insert((export_module.clone(), sym_name.clone())) {
+                    self.error(
+                        span,
+                        format!(
+                            "duplicate exported entrypoint `{}`",
+                            qualify_name(&export_module, &sym_name, "::")
+                        ),
+                    );
+                    continue;
+                }
+                let qname = qualify_name(&export_module, &sym_name, "::");
+                q.id = QueryId(exported_queries.len() as u32);
+                q.module = export_module.clone();
+                q.name = qname.clone();
+                entry_spans.insert(qname, span);
+                exported_queries.push(q);
+            }
+            for mut m in src_exports.modifications {
+                let sym_name = m.name.clone();
+                if !seen_sources.insert((src_mod.clone(), sym_name.clone(), false)) {
+                    self.error(
+                        span,
+                        format!(
+                            "modify `{}::{sym_name}` is already exported",
+                            format_mod_path(&src_mod)
+                        ),
+                    );
+                    continue;
+                }
+                if !seen_names.insert((export_module.clone(), sym_name.clone())) {
+                    self.error(
+                        span,
+                        format!(
+                            "duplicate exported entrypoint `{}`",
+                            qualify_name(&export_module, &sym_name, "::")
+                        ),
+                    );
+                    continue;
+                }
+                let mname = qualify_name(&export_module, &sym_name, "::");
+                m.id = ModId(exported_mods.len() as u32);
+                m.module = export_module.clone();
+                m.name = mname.clone();
+                entry_spans.insert(mname, span);
+                exported_mods.push(m);
+            }
+        }
+
+        let structs = self
+            .struct_order
+            .iter()
+            .filter_map(|id| self.structs.get(id).cloned())
+            .collect();
+        let enums = self
+            .enum_order
+            .iter()
+            .filter_map(|id| self.enums.get(id).cloned())
+            .collect();
+        let functions = std::mem::take(&mut self.all_functions);
+
+        (
+            CompiledModule {
+                format_version: FORMAT_VERSION,
+                dialect: self.dialect.name().to_string(),
+                schema: self.catalog.clone(),
+                referenced_schema: Catalog::new(),
+                structs,
+                enums,
+                functions,
+                queries: exported_queries,
+                modifications: exported_mods,
+            },
+            entry_spans,
+        )
+    }
+
+    fn check_single_module(&mut self, mod_path: ModulePath, program: &ast::Program) -> ModuleExports {
+        self.current_module = mod_path.clone();
+        self.type_ns.clear();
+        self.type_aliases.clear();
+        self.resolving_aliases.clear();
+        self.imported_modules.clear();
+        self.imported_entries.clear();
+        self.imported_mod_decls.clear();
+        self.fns.clear();
+        self.fn_decls.clear();
+        self.queries.clear();
+        self.query_decls.clear();
+        self.modifications.clear();
+        self.modify_decls.clear();
+        self.scopes = vec![Scope::default()];
+        self.pending_field_checks.clear();
+        self.semantics = (self.collect_semantics_for.as_ref() == Some(&mod_path))
+            .then(SemanticIndex::default);
+        let initial_errors = self.errors.len();
+        let cur_mod_opt = mod_opt(&mod_path);
+
         let mut struct_decls = Vec::new();
         let mut enum_decls = Vec::new();
         let mut top_values = HashSet::new();
+        let mut own_types: HashMap<String, TypeEntry> = HashMap::new();
+        let mut own_fns: HashMap<String, FnSigInfo> = HashMap::new();
 
         // Pass 1: register top-level imports and item names.
         for item in &program.items {
             match item {
-                ast::Item::Import(imp) => self.apply_import(imp),
+                ast::Item::Import(imp) => self.apply_import(imp, true, Some(&mut top_values)),
                 ast::Item::TypeAlias(ta) => {
                     let idx = self.type_aliases.len();
                     if self
@@ -692,6 +1138,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: Some(ta.name.span),
                                 owner: None,
                                 doc: ta.doc.clone(),
+                                module: cur_mod_opt.clone(),
                             },
                         );
                     }
@@ -706,8 +1153,10 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     {
                         self.error(sd.name.span, format!("duplicate type `{}`", sd.name.node));
                     }
+                    own_types.insert(sd.name.node.clone(), TypeEntry::Struct(id));
+                    self.struct_spans.insert(id, sd.name.span);
+                    self.struct_modules.insert(id, mod_path.clone());
                     if let Some(sem) = &mut self.semantics {
-                        self.struct_spans.insert(id, sd.name.span);
                         sem.record_definition(
                             sd.name.span,
                             Symbol {
@@ -716,6 +1165,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: Some(sd.name.span),
                                 owner: None,
                                 doc: sd.doc.clone(),
+                                module: cur_mod_opt.clone(),
                             },
                         );
                     }
@@ -731,8 +1181,10 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     {
                         self.error(ed.name.span, format!("duplicate type `{}`", ed.name.node));
                     }
+                    own_types.insert(ed.name.node.clone(), TypeEntry::Enum(id));
+                    self.enum_spans.insert(id, ed.name.span);
+                    self.enum_modules.insert(id, mod_path.clone());
                     if let Some(sem) = &mut self.semantics {
-                        self.enum_spans.insert(id, ed.name.span);
                         sem.record_definition(
                             ed.name.span,
                             Symbol {
@@ -741,6 +1193,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: Some(ed.name.span),
                                 owner: None,
                                 doc: ed.doc.clone(),
+                                module: cur_mod_opt.clone(),
                             },
                         );
                     }
@@ -751,9 +1204,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     if !top_values.insert(fd.name.node.clone()) {
                         self.error(fd.name.span, format!("duplicate function `{}`", fd.name.node));
                     }
+                    let fid = FnId(self.next_fn_id);
+                    self.next_fn_id += 1;
+                    self.fn_spans.insert(fid, (fd.name.span, fd.doc.clone()));
+                    self.fn_modules.insert(fid, mod_path.clone());
                     if let Some(sem) = &mut self.semantics {
-                        let fid = FnId(self.fn_decls.len() as u32);
-                        self.fn_spans.insert(fid, (fd.name.span, fd.doc.clone()));
                         sem.record_definition(
                             fd.name.span,
                             Symbol {
@@ -762,15 +1217,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: Some(fd.name.span),
                                 owner: None,
                                 doc: fd.doc.clone(),
+                                module: cur_mod_opt.clone(),
                             },
                         );
                     }
-                    self.fn_decls.push(fd.clone());
+                    self.fn_decls.push((fid, fd.clone()));
                 }
                 ast::Item::Query(qd) => {
                     if !top_values.insert(qd.name.node.clone()) {
                         self.error(qd.name.span, format!("duplicate query `{}`", qd.name.node));
                     }
+                    let qid = QueryId(self.next_query_id);
+                    self.next_query_id += 1;
                     if let Some(sem) = &mut self.semantics {
                         sem.record_definition(
                             qd.name.span,
@@ -780,15 +1238,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: Some(qd.name.span),
                                 owner: None,
                                 doc: qd.doc.clone(),
+                                module: cur_mod_opt.clone(),
                             },
                         );
                     }
-                    self.query_decls.push(qd.clone());
+                    self.query_decls.push((qid, qd.clone()));
                 }
                 ast::Item::Modify(md) => {
                     if !top_values.insert(md.name.node.clone()) {
                         self.error(md.name.span, format!("duplicate modify `{}`", md.name.node));
                     }
+                    let mid = ModId(self.next_mod_id);
+                    self.next_mod_id += 1;
                     if let Some(sem) = &mut self.semantics {
                         sem.record_definition(
                             md.name.span,
@@ -798,10 +1259,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: Some(md.name.span),
                                 owner: None,
                                 doc: md.doc.clone(),
+                                module: cur_mod_opt.clone(),
                             },
                         );
                     }
-                    self.modify_decls.push(md.clone());
+                    self.modify_decls.push((mid, md.clone()));
                 }
             }
         }
@@ -824,6 +1286,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(p.span),
                             owner: None,
                             doc: None,
+                            module: cur_mod_opt.clone(),
                         },
                     );
                 }
@@ -837,9 +1300,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     self.error(f.name.span, format!("duplicate field `{}` in struct `{}`", f.name.node, sd.name.node));
                 }
                 let ty = self.resolve_type_expr(&f.ty);
+                self.struct_field_spans
+                    .insert((*id, f.name.node.clone()), f.name.span);
                 if let Some(sem) = &mut self.semantics {
-                    self.struct_field_spans
-                        .insert((*id, f.name.node.clone()), f.name.span);
                     sem.record_expr_type(f.name.span, ty.clone());
                     sem.record_definition(
                         f.name.span,
@@ -849,6 +1312,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(f.name.span),
                             owner: Some(sd.name.node.clone()),
                             doc: f.doc.clone(),
+                            module: cur_mod_opt.clone(),
                         },
                     );
                 }
@@ -864,6 +1328,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 *id,
                 StructDef {
                     id: *id,
+                    module: mod_path.clone(),
                     name: sd.name.node.clone(),
                     type_params: tp_names,
                     fields,
@@ -889,6 +1354,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(p.span),
                             owner: None,
                             doc: None,
+                            module: cur_mod_opt.clone(),
                         },
                     );
                 }
@@ -901,9 +1367,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if !seen_variants.insert(v.name.node.clone()) {
                     self.error(v.name.span, format!("duplicate variant `{}` in enum `{}`", v.name.node, ed.name.node));
                 }
+                self.enum_variant_spans
+                    .insert((*id, v.name.node.clone()), v.name.span);
                 if let Some(sem) = &mut self.semantics {
-                    self.enum_variant_spans
-                        .insert((*id, v.name.node.clone()), v.name.span);
                     sem.record_definition(
                         v.name.span,
                         Symbol {
@@ -912,6 +1378,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(v.name.span),
                             owner: Some(ed.name.node.clone()),
                             doc: v.doc.clone(),
+                            module: cur_mod_opt.clone(),
                         },
                     );
                 }
@@ -955,6 +1422,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 *id,
                 EnumDef {
                     id: *id,
+                    module: mod_path.clone(),
                     name: ed.name.node.clone(),
                     type_params: tp_names,
                     variants,
@@ -963,7 +1431,8 @@ impl<'a, D: Dialect> Checker<'a, D> {
             );
         }
 
-        // Validate all type aliases eagerly (detects cycles / invalid updates even if unused).
+        // Validate all type aliases eagerly (detects cycles / invalid updates even if unused),
+        // and store their resolved bodies for cross-module imports.
         let aliases_clone = self.type_aliases.clone();
         for ta in &aliases_clone {
             let mut tp = HashMap::new();
@@ -972,15 +1441,25 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
             self.current_type_params = tp;
             self.resolving_aliases.insert(ta.name.node.clone());
-            let _ = self.resolve_type_expr(&ta.ty);
+            let body = self.resolve_type_expr(&ta.ty);
             self.resolving_aliases.remove(&ta.name.node);
             self.current_type_params.clear(); self.type_param_spans.clear();
+            let ridx = self.resolved_aliases.len();
+            self.resolved_aliases.push(ResolvedAlias {
+                module: mod_path.clone(),
+                name: ta.name.node.clone(),
+                type_params: ta.type_params.iter().map(|p| p.node.clone()).collect(),
+                body,
+                span: ta.name.span,
+                doc: ta.doc.clone(),
+            });
+            own_types.insert(ta.name.node.clone(), TypeEntry::ResolvedAlias(ridx));
         }
 
         // Pass 2b: resolve fn & query signatures.
         let fn_decls = self.fn_decls.clone();
-        for (idx, fd) in fn_decls.iter().enumerate() {
-            let id = FnId(idx as u32);
+        for (id, fd) in &fn_decls {
+            let id = *id;
             let mut tp = HashMap::new();
             let mut tp_names = Vec::new();
             for (i, p) in fd.type_params.iter().enumerate() {
@@ -997,6 +1476,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(p.span),
                             owner: None,
                             doc: None,
+                            module: cur_mod_opt.clone(),
                         },
                     );
                 }
@@ -1010,20 +1490,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 None => self.tctx.fresh_var(),
             };
             self.current_type_params.clear(); self.type_param_spans.clear();
-            self.fns.insert(
-                fd.name.node.clone(),
-                FnSigInfo {
-                    id,
-                    type_params: tp_names,
-                    param_ty,
-                    ret_ty,
-                },
-            );
+            let sig = FnSigInfo {
+                id,
+                type_params: tp_names,
+                param_ty,
+                ret_ty,
+            };
+            self.fns.insert(fd.name.node.clone(), sig.clone());
+            own_fns.insert(fd.name.node.clone(), sig);
         }
 
         let query_decls = self.query_decls.clone();
-        for (idx, qd) in query_decls.iter().enumerate() {
-            let id = QueryId(idx as u32);
+        for (id, qd) in &query_decls {
+            let id = *id;
             let mut tp = HashMap::new();
             let mut tp_names = Vec::new();
             for (i, p) in qd.type_params.iter().enumerate() {
@@ -1040,6 +1519,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(p.span),
                             owner: None,
                             doc: None,
+                            module: cur_mod_opt.clone(),
                         },
                     );
                 }
@@ -1077,8 +1557,8 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
 
         let modify_decls = self.modify_decls.clone();
-        for (idx, md) in modify_decls.iter().enumerate() {
-            let id = ModId(idx as u32);
+        for (id, md) in &modify_decls {
+            let id = *id;
             let mut tp = HashMap::new();
             let mut tp_names = Vec::new();
             for (i, p) in md.type_params.iter().enumerate() {
@@ -1095,6 +1575,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(p.span),
                             owner: None,
                             doc: None,
+                            module: cur_mod_opt.clone(),
                         },
                     );
                 }
@@ -1134,7 +1615,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         // Pass 3: check & lower fn, query, and modify bodies.
         let mut functions = Vec::new();
         let mut fn_ret_tys = Vec::new();
-        for fd in &fn_decls {
+        for (_, fd) in &fn_decls {
             let sig = self.fns[&fd.name.node].clone();
             let (sfn, ret_ty) = self.check_fn(fd, &sig);
             functions.push(sfn);
@@ -1143,18 +1624,22 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
         let mut queries = Vec::new();
         let mut query_ret_tys = Vec::new();
-        for qd in &query_decls {
+        let mut query_spans = HashMap::new();
+        for (_, qd) in &query_decls {
             let sig = self.queries[&qd.name.node].clone();
             let (sq, ret_ty) = self.check_query(qd, &sig);
+            query_spans.insert(qd.name.node.clone(), qd.span);
             queries.push(sq);
             query_ret_tys.push((ret_ty, qd.span));
         }
 
         let mut modifications = Vec::new();
         let mut mod_ret_tys = Vec::new();
-        for md in &modify_decls {
+        let mut mod_spans = HashMap::new();
+        for (_, md) in &modify_decls {
             let sig = self.modifications[&md.name.node].clone();
             let (sm, ret_ty) = self.check_modify(md, &sig);
+            mod_spans.insert(md.name.node.clone(), md.span);
             modifications.push(sm);
             mod_ret_tys.push((ret_ty, md.span));
         }
@@ -1219,7 +1704,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             self.finalize_block(&mut sq.body, *span);
 
             // Verify query returns a concrete `rel R`.
-            if self.errors.is_empty() {
+            if self.errors.len() == initial_errors {
                 match &sq.return_type {
                     Type::Rel(inner) => match inner.as_ref() {
                         Type::Record(_) if !inner.has_type_params() => {}
@@ -1246,17 +1731,6 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
         }
 
-        let structs = self
-            .struct_order
-            .iter()
-            .filter_map(|id| self.structs.get(id).cloned())
-            .collect();
-        let enums = self
-            .enum_order
-            .iter()
-            .filter_map(|id| self.enums.get(id).cloned())
-            .collect();
-
         for (sm, (ret_ty, span)) in modifications.iter_mut().zip(mod_ret_tys.iter()) {
             let rt = self.encode_type(ret_ty, *span);
             sm.return_type = rt;
@@ -1271,7 +1745,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             self.finalize_block(&mut sm.body, *span);
 
             // Verify modify returns `mod int` or a concrete `mod rel R`.
-            if self.errors.is_empty() {
+            if self.errors.len() == initial_errors {
                 let valid = match &sm.return_type {
                     Type::Mod(inner) => match inner.as_ref() {
                         t if t.is_int() => true,
@@ -1296,7 +1770,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         }
 
         if let Some(mut sem) = self.semantics.take() {
-            for fd in &self.fn_decls {
+            for (_, fd) in &self.fn_decls {
                 if let Some(sig) = self.fns.get(&fd.name.node) {
                     let tp = if sig.type_params.is_empty() {
                         String::new()
@@ -1310,7 +1784,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     sem.return_types.insert(fd.name.span, sig.ret_ty.clone());
                 }
             }
-            for qd in &self.query_decls {
+            for (_, qd) in &self.query_decls {
                 if let Some(sig) = self.queries.get(&qd.name.node) {
                     let tp = if sig.type_params.is_empty() {
                         String::new()
@@ -1330,7 +1804,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     sem.return_types.insert(qd.name.span, sig.ret_ty.clone());
                 }
             }
-            for md in &self.modify_decls {
+            for (_, md) in &self.modify_decls {
                 if let Some(sig) = self.modifications.get(&md.name.node) {
                     let tp = if sig.type_params.is_empty() {
                         String::new()
@@ -1351,23 +1825,32 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 }
             }
             sem.resolve_all(&mut self.tctx);
-            self.semantics = Some(sem);
+            self.saved_semantics = Some(sem);
         }
 
-        CompiledModule {
-            format_version: FORMAT_VERSION,
-            dialect: self.dialect.name().to_string(),
-            schema: self.catalog.clone(),
-            referenced_schema: Catalog::new(),
-            structs,
-            enums,
-            functions,
+        // Resolve inferred `FnSigInfo` return types before exporting to callers.
+        for sig in own_fns.values_mut() {
+            sig.ret_ty = self.tctx.deep_resolve(&sig.ret_ty);
+            sig.param_ty = self.tctx.deep_resolve(&sig.param_ty);
+        }
+        self.all_functions.extend(functions);
+
+        ModuleExports {
+            types: own_types,
+            fns: own_fns,
             queries,
+            query_spans,
             modifications,
+            mod_spans,
         }
     }
 
-    fn apply_import(&mut self, imp: &ast::ImportDecl) {
+    fn apply_import(
+        &mut self,
+        imp: &ast::ImportDecl,
+        is_top_level: bool,
+        mut top_values: Option<&mut HashSet<String>>,
+    ) {
         match imp {
             ast::ImportDecl::Table { name, span } => {
                 if self.catalog.get(&name.node).is_none() {
@@ -1393,6 +1876,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: None,
                             owner: None,
                             doc,
+                            module: None,
                         },
                     );
                 }
@@ -1404,6 +1888,181 @@ impl<'a, D: Dialect> Checker<'a, D> {
             }
             ast::ImportDecl::SchemaWildcard { .. } => {
                 self.scopes.last_mut().unwrap().wildcard_schema = true;
+            }
+            ast::ImportDecl::ModuleOrSymbol { path, alias, span } => {
+                if !is_top_level {
+                    self.error(
+                        *span,
+                        "module imports are only allowed at the top level of a file",
+                    );
+                    return;
+                }
+                let segs: Vec<String> = path.segments.iter().map(|s| s.node.clone()).collect();
+                if self.module_exports.contains_key(&segs) {
+                    // Module import: `import a::b [as c];`
+                    let local_name = alias
+                        .as_ref()
+                        .map(|a| a.node.clone())
+                        .unwrap_or_else(|| path.last().node.clone());
+                    if self
+                        .imported_modules
+                        .insert(local_name.clone(), segs.clone())
+                        .is_some()
+                    {
+                        self.error(
+                            *span,
+                            format!("duplicate imported module name `{local_name}`"),
+                        );
+                        return;
+                    }
+                    self.record_module_ref(path.span(), &segs);
+                    if let Some(a) = alias {
+                        self.record_module_ref(a.span, &segs);
+                    }
+                    self.imported_mod_decls
+                        .push((segs, alias.as_ref().map(|a| a.node.clone()), *span));
+                    return;
+                }
+                if segs.len() >= 2 {
+                    let parent = segs[..segs.len() - 1].to_vec();
+                    let sym_ident = path.last();
+                    let sym_name = &sym_ident.node;
+                    if let Some(exports) = self.module_exports.get(&parent).cloned() {
+                        let prefix_span = path.segments[0]
+                            .span
+                            .merge(path.segments[path.segments.len() - 2].span);
+                        self.record_module_ref(prefix_span, &parent);
+                        let local_name = alias
+                            .as_ref()
+                            .map(|a| a.node.clone())
+                            .unwrap_or_else(|| sym_name.clone());
+                        if let Some(&entry) = exports.types.get(sym_name) {
+                            if self.type_ns.insert(local_name.clone(), entry).is_some() {
+                                self.error(
+                                    *span,
+                                    format!("duplicate type `{local_name}` imported from `{}`", parent.join("::")),
+                                );
+                            }
+                            if let Some(sem) = &mut self.semantics {
+                                let sym = match entry {
+                                    TypeEntry::Struct(id) => Some(Symbol {
+                                        name: self.structs.get(&id).map(|s| s.name.clone()).unwrap_or_else(|| sym_name.clone()),
+                                        kind: SymbolKind::Struct,
+                                        def_span: self.struct_spans.get(&id).copied(),
+                                        owner: None,
+                                        doc: self.structs.get(&id).and_then(|s| s.doc.clone()),
+                                        module: mod_opt(&parent),
+                                    }),
+                                    TypeEntry::Enum(id) => Some(Symbol {
+                                        name: self.enums.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| sym_name.clone()),
+                                        kind: SymbolKind::Enum,
+                                        def_span: self.enum_spans.get(&id).copied(),
+                                        owner: None,
+                                        doc: self.enums.get(&id).and_then(|e| e.doc.clone()),
+                                        module: mod_opt(&parent),
+                                    }),
+                                    TypeEntry::ResolvedAlias(idx) => self.resolved_aliases.get(idx).map(|ra| Symbol {
+                                        name: ra.name.clone(),
+                                        kind: SymbolKind::TypeAlias,
+                                        def_span: Some(ra.span),
+                                        owner: None,
+                                        doc: ra.doc.clone(),
+                                        module: mod_opt(&parent),
+                                    }),
+                                    TypeEntry::Alias(_) => None,
+                                };
+                                if let Some(sym) = sym {
+                                    sem.record_resolution(sym_ident.span, sym);
+                                }
+                            }
+                            return;
+                        }
+                        if let Some(sig) = exports.fns.get(sym_name).cloned() {
+                            if let Some(tv) = top_values.as_deref_mut()
+                                && !tv.insert(local_name.clone())
+                            {
+                                self.error(
+                                    *span,
+                                    format!("duplicate function `{local_name}` imported from `{}`", parent.join("::")),
+                                );
+                            }
+                            if let Some(sem) = &mut self.semantics {
+                                let (def_span, doc) = self
+                                    .fn_spans
+                                    .get(&sig.id)
+                                    .cloned()
+                                    .map(|(s, d)| (Some(s), d))
+                                    .unwrap_or((None, None));
+                                sem.record_resolution(
+                                    sym_ident.span,
+                                    Symbol {
+                                        name: sym_name.clone(),
+                                        kind: SymbolKind::Function,
+                                        def_span,
+                                        owner: None,
+                                        doc,
+                                        module: mod_opt(&parent),
+                                    },
+                                );
+                            }
+                            self.fns.insert(local_name, sig);
+                            return;
+                        }
+                        if let Some(q) = exports.queries.iter().find(|q| &q.name == sym_name) {
+                            if let Some(sem) = &mut self.semantics {
+                                sem.record_resolution(
+                                    sym_ident.span,
+                                    Symbol {
+                                        name: sym_name.clone(),
+                                        kind: SymbolKind::Query,
+                                        def_span: exports.query_spans.get(sym_name).copied(),
+                                        owner: None,
+                                        doc: q.doc.clone(),
+                                        module: mod_opt(&parent),
+                                    },
+                                );
+                            }
+                            self.imported_entries.push((
+                                parent,
+                                sym_name.clone(),
+                                alias.as_ref().map(|a| a.node.clone()),
+                                *span,
+                            ));
+                            return;
+                        }
+                        if let Some(m) = exports.modifications.iter().find(|m| &m.name == sym_name) {
+                            if let Some(sem) = &mut self.semantics {
+                                sem.record_resolution(
+                                    sym_ident.span,
+                                    Symbol {
+                                        name: sym_name.clone(),
+                                        kind: SymbolKind::Modify,
+                                        def_span: exports.mod_spans.get(sym_name).copied(),
+                                        owner: None,
+                                        doc: m.doc.clone(),
+                                        module: mod_opt(&parent),
+                                    },
+                                );
+                            }
+                            self.imported_entries.push((
+                                parent,
+                                sym_name.clone(),
+                                alias.as_ref().map(|a| a.node.clone()),
+                                *span,
+                            ));
+                            return;
+                        }
+                        self.error(
+                            sym_ident.span,
+                            format!(
+                                "module `{}` has no item named `{sym_name}`",
+                                parent.join("::")
+                            ),
+                        );
+                        return;
+                    }
+                }
+                // If the module failed to load (missing or cyclic), the loader already reported it.
             }
         }
     }
@@ -1430,11 +2089,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     self.check_rpc_serializable_inner(t, span, visiting);
                 }
             }
-            InfType::Struct { id, name, args } => {
+            InfType::Struct { id, name: _, args } => {
                 for a in &args {
                     self.check_rpc_serializable_inner(a, span, visiting);
                 }
-                if visiting.insert(format!("S:{name}")) {
+                if visiting.insert(format!("S:{}", id.0)) {
                     if let Some(def) = self.structs.get(&id).cloned() {
                         for f in &def.fields {
                             let ft = InfType::from_core(&f.ty).substitute_params(&args);
@@ -1443,11 +2102,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     }
                 }
             }
-            InfType::Enum { id, name, args } => {
+            InfType::Enum { id, name: _, args } => {
                 for a in &args {
                     self.check_rpc_serializable_inner(a, span, visiting);
                 }
-                if visiting.insert(format!("E:{name}")) {
+                if visiting.insert(format!("E:{}", id.0)) {
                     if let Some(def) = self.enums.get(&id).cloned() {
                         for v in &def.variants {
                             match &v.kind {
@@ -1576,45 +2235,50 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 let updated = self.apply_record_update(&base_fields, &assigns, &removes, &renames);
                 InfType::Record(updated)
             }
-            ast::TypeExprKind::Named { name, args } => {
-                if let Some(&idx) = self.current_type_params.get(&name.node) {
-                    if !args.is_empty() {
-                        self.error(name.span, format!("type parameter `{}` cannot take type arguments", name.node));
+            ast::TypeExprKind::Named { path, args } => {
+                let name = path.last();
+                if path.is_single() {
+                    if let Some(&idx) = self.current_type_params.get(&name.node) {
+                        if !args.is_empty() {
+                            self.error(name.span, format!("type parameter `{}` cannot take type arguments", name.node));
+                        }
+                        if let Some(sem) = &mut self.semantics {
+                            let cur_mod = mod_opt(&self.current_module);
+                            sem.record_resolution(
+                                name.span,
+                                Symbol {
+                                    name: name.node.clone(),
+                                    kind: SymbolKind::TypeParam,
+                                    def_span: self.type_param_spans.get(&name.node).copied(),
+                                    owner: None,
+                                    doc: None,
+                                    module: cur_mod,
+                                },
+                            );
+                        }
+                        return InfType::TypeParam {
+                            index: idx,
+                            name: name.node.clone(),
+                        };
                     }
-                    if let Some(sem) = &mut self.semantics {
-                        sem.record_resolution(
-                            name.span,
-                            Symbol {
-                                name: name.node.clone(),
-                                kind: SymbolKind::TypeParam,
-                                def_span: self.type_param_spans.get(&name.node).copied(),
-                                owner: None,
-                                doc: None,
-                            },
-                        );
+                    if name.node == "Maybe" {
+                        if args.len() != 1 {
+                            self.error(te.span, format!("`Maybe` expects 1 type argument, found {}", args.len()));
+                            return InfType::Error;
+                        }
+                        let inner = self.resolve_type_expr(&args[0]);
+                        return InfType::maybe(inner);
                     }
-                    return InfType::TypeParam {
-                        index: idx,
-                        name: name.node.clone(),
-                    };
+                    if name.node == "List" {
+                        if args.len() != 1 {
+                            self.error(te.span, format!("`List` expects 1 type argument, found {}", args.len()));
+                            return InfType::Error;
+                        }
+                        let inner = self.resolve_type_expr(&args[0]);
+                        return InfType::list(inner);
+                    }
                 }
-                if name.node == "Maybe" {
-                    if args.len() != 1 {
-                        self.error(te.span, format!("`Maybe` expects 1 type argument, found {}", args.len()));
-                        return InfType::Error;
-                    }
-                    let inner = self.resolve_type_expr(&args[0]);
-                    return InfType::maybe(inner);
-                }
-                if name.node == "List" {
-                    if args.len() != 1 {
-                        self.error(te.span, format!("`List` expects 1 type argument, found {}", args.len()));
-                        return InfType::Error;
-                    }
-                    let inner = self.resolve_type_expr(&args[0]);
-                    return InfType::list(inner);
-                }
-                if let Some(entry) = self.type_ns.get(&name.node).cloned() {
+                if let Some(entry) = self.resolve_type_path(path) {
                     let resolved_args: Vec<InfType> =
                         args.iter().map(|a| self.resolve_type_expr(a)).collect();
                     match entry {
@@ -1634,23 +2298,30 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                     ),
                                 );
                             }
+                            let canonical_name = self
+                                .structs
+                                .get(&id)
+                                .map(|s| s.name.clone())
+                                .unwrap_or_else(|| name.node.clone());
                             if let Some(sem) = &mut self.semantics {
                                 let def_span = self.struct_spans.get(&id).copied();
                                 let doc = self.structs.get(&id).and_then(|s| s.doc.clone());
+                                let smod = self.struct_modules.get(&id).and_then(|m| mod_opt(m));
                                 sem.record_resolution(
                                     name.span,
                                     Symbol {
-                                        name: name.node.clone(),
+                                        name: canonical_name.clone(),
                                         kind: SymbolKind::Struct,
                                         def_span,
                                         owner: None,
                                         doc,
+                                        module: smod,
                                     },
                                 );
                             }
                             return InfType::Struct {
                                 id,
-                                name: name.node.clone(),
+                                name: canonical_name,
                                 args: resolved_args,
                             };
                         }
@@ -1670,23 +2341,30 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                     ),
                                 );
                             }
+                            let canonical_name = self
+                                .enums
+                                .get(&id)
+                                .map(|e| e.name.clone())
+                                .unwrap_or_else(|| name.node.clone());
                             if let Some(sem) = &mut self.semantics {
                                 let def_span = self.enum_spans.get(&id).copied();
                                 let doc = self.enums.get(&id).and_then(|e| e.doc.clone());
+                                let emod = self.enum_modules.get(&id).and_then(|m| mod_opt(m));
                                 sem.record_resolution(
                                     name.span,
                                     Symbol {
-                                        name: name.node.clone(),
+                                        name: canonical_name.clone(),
                                         kind: SymbolKind::Enum,
                                         def_span,
                                         owner: None,
                                         doc,
+                                        module: emod,
                                     },
                                 );
                             }
                             return InfType::Enum {
                                 id,
-                                name: name.node.clone(),
+                                name: canonical_name,
                                 args: resolved_args,
                             };
                         }
@@ -1716,6 +2394,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             self.current_type_params = saved_tp;
                             self.resolving_aliases.remove(&ta.name.node);
                             if let Some(sem) = &mut self.semantics {
+                                let cur_mod = mod_opt(&self.current_module);
                                 sem.record_resolution(
                                     name.span,
                                     Symbol {
@@ -1724,14 +2403,44 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                         def_span: Some(ta.name.span),
                                         owner: None,
                                         doc: ta.doc.clone(),
+                                        module: cur_mod,
                                     },
                                 );
                             }
                             return body_ty.substitute_params(&resolved_args);
                         }
+                        TypeEntry::ResolvedAlias(idx) => {
+                            let ra = self.resolved_aliases[idx].clone();
+                            if resolved_args.len() != ra.type_params.len() {
+                                self.error(
+                                    te.span,
+                                    format!(
+                                        "type alias `{}` expects {} type argument(s), found {}",
+                                        ra.name,
+                                        ra.type_params.len(),
+                                        resolved_args.len()
+                                    ),
+                                );
+                                return InfType::Error;
+                            }
+                            if let Some(sem) = &mut self.semantics {
+                                sem.record_resolution(
+                                    name.span,
+                                    Symbol {
+                                        name: ra.name.clone(),
+                                        kind: SymbolKind::TypeAlias,
+                                        def_span: Some(ra.span),
+                                        owner: None,
+                                        doc: ra.doc.clone(),
+                                        module: mod_opt(&ra.module),
+                                    },
+                                );
+                            }
+                            return ra.body.substitute_params(&resolved_args);
+                        }
                     }
                 }
-                if self.dialect.is_scalar(&name.node) {
+                if path.is_single() && self.dialect.is_scalar(&name.node) {
                     if !args.is_empty() {
                         self.error(te.span, format!("scalar type `{}` cannot take type arguments", name.node));
                     }
@@ -1744,12 +2453,13 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: None,
                                 owner: Some(self.dialect.name().to_string()),
                                 doc: None,
+                                module: None,
                             },
                         );
                     }
                     return InfType::scalar(&name.node);
                 }
-                self.error(name.span, format!("unknown type `{}`", name.node));
+                self.error(path.span(), format!("unknown type `{}`", path.display()));
                 InfType::Error
             }
         }
@@ -1880,6 +2590,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         (
             ScriptFn {
                 id: sig.id,
+                module: self.current_module.clone(),
                 name: fd.name.node.clone(),
                 doc: fd.doc.clone(),
                 type_params: sig.type_params.clone(),
@@ -1927,6 +2638,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         (
             ScriptQuery {
                 id: sig.id,
+                module: self.current_module.clone(),
                 name: qd.name.node.clone(),
                 doc: qd.doc.clone(),
                 type_params: sig.type_params.clone(),
@@ -1975,6 +2687,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         (
             ScriptMod {
                 id: sig.id,
+                module: self.current_module.clone(),
                 name: md.name.node.clone(),
                 doc: md.doc.clone(),
                 type_params: sig.type_params.clone(),
@@ -1996,6 +2709,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
             1 => {
                 let p = &params[0];
                 let ir = self.check_pattern(&p.pattern, packed_ty, false, &mut seen, None);
+                if contains_enum_variant(&ir) {
+                    self.error(p.pattern.span, "refutable enum variant pattern is not allowed in a parameter");
+                }
                 self.insert_bindings(seen);
                 ir
             }
@@ -2006,7 +2722,11 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 };
                 let mut pats = Vec::new();
                 for (p, ety) in params.iter().zip(elem_tys.iter()) {
-                    pats.push(self.check_pattern(&p.pattern, ety, false, &mut seen, None));
+                    let ir = self.check_pattern(&p.pattern, ety, false, &mut seen, None);
+                    if contains_enum_variant(&ir) {
+                        self.error(p.pattern.span, "refutable enum variant pattern is not allowed in a parameter");
+                    }
+                    pats.push(ir);
                 }
                 self.insert_bindings(seen);
                 PatternIr::Tuple(pats)
@@ -2094,7 +2814,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         match stmt {
             ast::Stmt::Empty(_) => None,
             ast::Stmt::Import(imp) => {
-                self.apply_import(imp);
+                self.apply_import(imp, false, None);
                 None
             }
             ast::Stmt::Let {
@@ -2116,6 +2836,12 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 };
                 let mut seen = HashMap::new();
                 let pat_ir = self.check_pattern(pattern, &bind_ty, *mutable, &mut seen, None);
+                if contains_enum_variant(&pat_ir) {
+                    self.error(
+                        pattern.span,
+                        "refutable enum variant pattern is not allowed here; use `match`, `if let`, or `let ... else`",
+                    );
+                }
                 if let PatternIr::Binding(id) = &pat_ir
                     && let Some(row_ty) = self.mod_target_row(&val_ir)
                 {
@@ -2259,6 +2985,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 let id = if let Some(prev) = reuse_ids.and_then(|m| m.get(&ident.node)) {
                     if let Some(sem) = &mut self.semantics {
                         let def_span = self.local_spans.get(&prev.0).copied();
+                        let cur_mod = mod_opt(&self.current_module);
                         sem.record_resolution(
                             ident.span,
                             Symbol {
@@ -2267,6 +2994,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span,
                                 owner: None,
                                 doc: None,
+                                module: cur_mod,
                             },
                         );
                     }
@@ -2387,11 +3115,15 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 PatternIr::Tuple(irs)
             }
             PatternKind::UnitVariant(path) => {
-                let Some(member) = &path.member else {
+                if path.segments.len() < 2 {
                     self.error(path.span(), "expected qualified enum variant `Enum::Variant`");
                     return PatternIr::Wildcard;
-                };
-                let Some((eid, def, args)) = self.resolve_enum_for_pattern(&path.base, &resolved, pat.span) else {
+                }
+                let prefix = &path.segments[..path.segments.len() - 1];
+                let member = path.last();
+                let Some((eid, def, args, enum_span)) =
+                    self.resolve_enum_for_pattern(prefix, &resolved, pat.span)
+                else {
                     return PatternIr::Wildcard;
                 };
                 let Some(var) = def.variants.iter().find(|v| v.name == member.node) else {
@@ -2402,7 +3134,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 if !matches!(var.kind, EnumVariantKind::Unit) {
                     self.error(pat.span, format!("variant `{}::{}` is not a unit variant", def.name, member.node));
                 }
-                self.record_enum_variant_ref(eid, &def, var, path.base.span, member.span);
+                self.record_enum_variant_ref(eid, &def, var, enum_span, member.span);
                 PatternIr::EnumVariant {
                     enum_id: eid,
                     variant: member.node.clone(),
@@ -2410,11 +3142,15 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 }
             }
             PatternKind::TupleVariant { path, elems } => {
-                let Some(member) = &path.member else {
+                if path.segments.len() < 2 {
                     self.error(path.span(), "tuple variant pattern must be qualified as `Enum::Variant(...)`");
                     return PatternIr::Wildcard;
-                };
-                let Some((eid, def, args)) = self.resolve_enum_for_pattern(&path.base, &resolved, pat.span) else {
+                }
+                let prefix = &path.segments[..path.segments.len() - 1];
+                let member = path.last();
+                let Some((eid, def, args, enum_span)) =
+                    self.resolve_enum_for_pattern(prefix, &resolved, pat.span)
+                else {
                     return PatternIr::Wildcard;
                 };
                 let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
@@ -2425,7 +3161,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     self.error(pat.span, format!("variant `{}::{}` is not a tuple variant", def.name, member.node));
                     return PatternIr::Wildcard;
                 };
-                self.record_enum_variant_ref(eid, &def, &var, path.base.span, member.span);
+                self.record_enum_variant_ref(eid, &def, &var, enum_span, member.span);
                 if vtys.len() != elems.len() {
                     self.error(
                         pat.span,
@@ -2450,50 +3186,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 }
             }
             PatternKind::StructOrVariant { path, fields, rest } => {
-                if let Some(member) = &path.member {
-                    let Some((eid, def, args)) = self.resolve_enum_for_pattern(&path.base, &resolved, pat.span) else {
-                        return PatternIr::Wildcard;
-                    };
-                    let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
-                        self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
-                        return PatternIr::Wildcard;
-                    };
-                    let EnumVariantKind::Struct(vfields) = var.kind.clone() else {
-                        self.error(pat.span, format!("variant `{}::{}` is not a struct variant", def.name, member.node));
-                        return PatternIr::Wildcard;
-                    };
-                    self.record_enum_variant_ref(eid, &def, &var, path.base.span, member.span);
-                    let firs = self.check_struct_pattern_fields(
-                        &format!("{}::{}", def.name, member.node),
-                        &vfields,
-                        &args,
-                        fields,
-                        *rest,
-                        mutable,
-                        bindings,
-                        reuse_ids,
-                        pat.span,
-                    );
-                    PatternIr::EnumVariant {
-                        enum_id: eid,
-                        variant: member.node.clone(),
-                        kind: EnumVariantPatternIr::Struct(firs),
-                    }
-                } else {
-                    let Some(TypeEntry::Struct(sid)) = self.type_ns.get(&path.base.node).copied() else {
-                        self.error(path.base.span, format!("unknown struct `{}`", path.base.node));
-                        return PatternIr::Wildcard;
-                    };
+                if let Some(TypeEntry::Struct(sid)) = self.resolve_type_path(path) {
                     let def = self.structs[&sid].clone();
                     if let Some(sem) = &mut self.semantics {
+                        let smod = self.struct_modules.get(&sid).and_then(|m| mod_opt(m));
                         sem.record_resolution(
-                            path.base.span,
+                            path.last().span,
                             Symbol {
                                 name: def.name.clone(),
                                 kind: SymbolKind::Struct,
                                 def_span: self.struct_spans.get(&sid).copied(),
                                 owner: None,
                                 doc: def.doc.clone(),
+                                module: smod.clone(),
                             },
                         );
                         for lf in fields {
@@ -2509,6 +3214,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                             .copied(),
                                         owner: Some(def.name.clone()),
                                         doc: sf.doc.clone(),
+                                        module: smod.clone(),
                                     },
                                 );
                             }
@@ -2542,6 +3248,42 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         struct_id: sid,
                         fields: firs,
                     }
+                } else if path.segments.len() >= 2 {
+                    let prefix = &path.segments[..path.segments.len() - 1];
+                    let member = path.last();
+                    let Some((eid, def, args, enum_span)) =
+                        self.resolve_enum_for_pattern(prefix, &resolved, pat.span)
+                    else {
+                        return PatternIr::Wildcard;
+                    };
+                    let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
+                        self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
+                        return PatternIr::Wildcard;
+                    };
+                    let EnumVariantKind::Struct(vfields) = var.kind.clone() else {
+                        self.error(pat.span, format!("variant `{}::{}` is not a struct variant", def.name, member.node));
+                        return PatternIr::Wildcard;
+                    };
+                    self.record_enum_variant_ref(eid, &def, &var, enum_span, member.span);
+                    let firs = self.check_struct_pattern_fields(
+                        &format!("{}::{}", def.name, member.node),
+                        &vfields,
+                        &args,
+                        fields,
+                        *rest,
+                        mutable,
+                        bindings,
+                        reuse_ids,
+                        pat.span,
+                    );
+                    PatternIr::EnumVariant {
+                        enum_id: eid,
+                        variant: member.node.clone(),
+                        kind: EnumVariantPatternIr::Struct(firs),
+                    }
+                } else {
+                    self.error(path.span(), format!("unknown struct `{}`", path.display()));
+                    PatternIr::Wildcard
                 }
             }
         }
@@ -2549,12 +3291,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
 
     fn resolve_enum_for_pattern(
         &mut self,
-        enum_name: &Ident,
+        prefix: &[Ident],
         scrutinee_ty: &InfType,
         span: Span,
-    ) -> Option<(EnumId, EnumDef, Vec<InfType>)> {
-        let Some(TypeEntry::Enum(eid)) = self.type_ns.get(&enum_name.node).copied() else {
-            self.error(enum_name.span, format!("unknown enum `{}`", enum_name.node));
+    ) -> Option<(EnumId, EnumDef, Vec<InfType>, Span)> {
+        let Some((eid, enum_span)) = self.resolve_enum_prefix(prefix) else {
+            let label = prefix
+                .iter()
+                .map(|s| s.node.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            let pspan = prefix.first().unwrap().span.merge(prefix.last().unwrap().span);
+            self.error(pspan, format!("unknown enum `{label}`"));
             return None;
         };
         let def = self.enums[&eid].clone();
@@ -2571,7 +3319,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         if let Err(msg) = self.tctx.unify(&ety, &target) {
             self.error(span, msg);
         }
-        Some((eid, def, args))
+        Some((eid, def, args, enum_span))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2780,6 +3528,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         if let Some(sem) = &mut self.semantics {
                             let def_span =
                                 self.struct_field_spans.get(&(id, sf.name.clone())).copied();
+                            let smod = self.struct_modules.get(&id).and_then(|m| mod_opt(m));
                             sem.record_expr_type(field.span, fty.clone());
                             sem.record_resolution(
                                 field.span,
@@ -2789,6 +3538,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                     def_span,
                                     owner: Some(name),
                                     doc: sf.doc.clone(),
+                                    module: smod,
                                 },
                             );
                         }
@@ -2827,93 +3577,105 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.make_expr(ExprIrKind::Literal(lit.clone()), ty, span)
             }
             ast::ExprKind::Path(path) => {
-                if let Some(member) = &path.member {
-                    let Some(TypeEntry::Enum(eid)) = self.type_ns.get(&path.base.node).copied() else {
-                        self.error(path.base.span, format!("unknown enum `{}`", path.base.node));
-                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
-                    };
-                    let def = self.enums[&eid].clone();
-                    let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
-                        self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
-                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
-                    };
-                    let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
-                    if let Some(sem) = &mut self.semantics {
-                        sem.record_resolution(
-                            path.base.span,
-                            Symbol {
-                                name: def.name.clone(),
-                                kind: SymbolKind::Enum,
-                                def_span: self.enum_spans.get(&eid).copied(),
-                                owner: None,
-                                doc: def.doc.clone(),
-                            },
-                        );
-                        sem.record_resolution(
-                            member.span,
-                            Symbol {
-                                name: var.name.clone(),
-                                kind: SymbolKind::EnumVariant,
-                                def_span: self.enum_variant_spans.get(&(eid, var.name.clone())).copied(),
-                                owner: Some(def.name.clone()),
-                                doc: var.doc.clone(),
-                            },
-                        );
-                    }
-                    let ety = InfType::Enum {
-                        id: eid,
-                        name: def.name.clone(),
-                        args: args.clone(),
-                    };
-                    match var.kind {
-                        EnumVariantKind::Unit => self.make_expr(
-                            ExprIrKind::EnumVariant {
-                                enum_id: eid,
-                                variant: member.node.clone(),
-                                fields: EnumVariantInitIr::Unit,
-                            },
-                            ety,
-                            span,
-                        ),
-                        EnumVariantKind::Tuple(vtys) => {
-                            let ptys: Vec<InfType> = vtys
-                                .iter()
-                                .map(|t| InfType::from_core(t).substitute_params(&args))
-                                .collect();
-                            let fty = InfType::Fn {
-                                param: Box::new(pack_param_types(&ptys)),
-                                ret: Box::new(ety),
-                            };
-                            self.make_expr(
-                                ExprIrKind::EnumTupleCtor {
+                if !path.is_single() {
+                    let prefix = &path.segments[..path.segments.len() - 1];
+                    let member = path.last();
+                    if let Some((eid, enum_span)) = self.resolve_enum_prefix(prefix) {
+                        let def = self.enums[&eid].clone();
+                        let Some(var) = def.variants.iter().find(|v| v.name == member.node).cloned() else {
+                            self.error(member.span, format!("unknown variant `{}::{}`", def.name, member.node));
+                            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                        };
+                        let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                        self.record_enum_variant_ref(eid, &def, &var, enum_span, member.span);
+                        let ety = InfType::Enum {
+                            id: eid,
+                            name: def.name.clone(),
+                            args: args.clone(),
+                        };
+                        return match var.kind {
+                            EnumVariantKind::Unit => self.make_expr(
+                                ExprIrKind::EnumVariant {
                                     enum_id: eid,
                                     variant: member.node.clone(),
+                                    fields: EnumVariantInitIr::Unit,
                                 },
-                                fty,
+                                ety,
                                 span,
-                            )
-                        }
-                        EnumVariantKind::Struct(_) => {
-                            self.error(span, format!("struct variant `{}::{}` must be constructed with `{{ ... }}`", def.name, member.node));
-                            self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
-                        }
+                            ),
+                            EnumVariantKind::Tuple(vtys) => {
+                                let ptys: Vec<InfType> = vtys
+                                    .iter()
+                                    .map(|t| InfType::from_core(t).substitute_params(&args))
+                                    .collect();
+                                let fty = InfType::Fn {
+                                    param: Box::new(pack_param_types(&ptys)),
+                                    ret: Box::new(ety),
+                                };
+                                self.make_expr(
+                                    ExprIrKind::EnumTupleCtor {
+                                        enum_id: eid,
+                                        variant: member.node.clone(),
+                                    },
+                                    fty,
+                                    span,
+                                )
+                            }
+                            EnumVariantKind::Struct(_) => {
+                                self.error(span, format!("struct variant `{}::{}` must be constructed with `{{ ... }}`", def.name, member.node));
+                                self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
+                            }
+                        };
                     }
+                    if let Some(sig) = self.resolve_fn_path(path) {
+                        let args: Vec<InfType> = sig.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                        let ty = InfType::Fn {
+                            param: Box::new(sig.param_ty.substitute_params(&args)),
+                            ret: Box::new(sig.ret_ty.substitute_params(&args)),
+                        };
+                        if let Some(sem) = &mut self.semantics {
+                            let (def_span, doc) = self
+                                .fn_spans
+                                .get(&sig.id)
+                                .cloned()
+                                .map(|(s, d)| (Some(s), d))
+                                .unwrap_or((None, None));
+                            let fmod = self.fn_modules.get(&sig.id).and_then(|m| mod_opt(m));
+                            sem.record_resolution(
+                                member.span,
+                                Symbol {
+                                    name: member.node.clone(),
+                                    kind: SymbolKind::Function,
+                                    def_span,
+                                    owner: None,
+                                    doc,
+                                    module: fmod,
+                                },
+                            );
+                        }
+                        return self.make_expr(ExprIrKind::FnRef(sig.id), ty, span);
+                    }
+                    self.error(path.span(), format!("unknown path `{}`", path.display()));
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                 } else {
-                    let name = &path.base.node;
+                    let ident = path.first();
+                    let name = &ident.node;
                     if let Some((sidx, entry)) = self.lookup_value(name) {
                         match entry {
                             ValueEntry::Local { id, ty, .. } => {
                                 self.note_lambda_capture(sidx, id);
                                 if let Some(sem) = &mut self.semantics {
                                     let def_span = self.local_spans.get(&id).copied();
+                                    let cur_mod = mod_opt(&self.current_module);
                                     sem.record_resolution(
-                                        path.base.span,
+                                        ident.span,
                                         Symbol {
                                             name: name.clone(),
                                             kind: SymbolKind::Local,
                                             def_span,
                                             owner: None,
                                             doc: None,
+                                            module: cur_mod,
                                         },
                                     );
                                 }
@@ -2925,13 +3687,14 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
                                 if let Some(sem) = &mut self.semantics {
                                     sem.record_resolution(
-                                        path.base.span,
+                                        ident.span,
                                         Symbol {
                                             name: tname.clone(),
                                             kind: SymbolKind::Table,
                                             def_span: None,
                                             owner: None,
                                             doc: ts.doc.clone(),
+                                            module: None,
                                         },
                                     );
                                 }
@@ -2952,14 +3715,16 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 .cloned()
                                 .map(|(s, d)| (Some(s), d))
                                 .unwrap_or((None, None));
+                            let fmod = self.fn_modules.get(&sig.id).and_then(|m| mod_opt(m));
                             sem.record_resolution(
-                                path.base.span,
+                                ident.span,
                                 Symbol {
                                     name: name.clone(),
                                     kind: SymbolKind::Function,
                                     def_span,
                                     owner: None,
                                     doc,
+                                    module: fmod,
                                 },
                             );
                         }
@@ -2968,13 +3733,14 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     if let Some((builtin, ty)) = self.lookup_builtin(name) {
                         if let Some(sem) = &mut self.semantics {
                             sem.record_resolution(
-                                path.base.span,
+                                ident.span,
                                 Symbol {
                                     name: name.clone(),
                                     kind: SymbolKind::Builtin,
                                     def_span: None,
                                     owner: None,
                                     doc: None,
+                                    module: None,
                                 },
                             );
                         }
@@ -2986,27 +3752,79 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
                             if let Some(sem) = &mut self.semantics {
                                 sem.record_resolution(
-                                    path.base.span,
+                                    ident.span,
                                     Symbol {
                                         name: name.clone(),
                                         kind: SymbolKind::Table,
                                         def_span: None,
                                         owner: None,
                                         doc: ts.doc.clone(),
+                                        module: None,
                                     },
                                 );
                             }
                             return self.make_expr(ExprIrKind::Table(name.clone()), ty, span);
                         }
                     }
-                    self.error(path.base.span, format!("unknown identifier `{name}`"));
+                    self.error(ident.span, format!("unknown identifier `{name}`"));
                     self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
                 }
             }
             ast::ExprKind::StructLit { path, fields } => {
-                if let Some(member) = &path.member {
-                    let Some(TypeEntry::Enum(eid)) = self.type_ns.get(&path.base.node).copied() else {
-                        self.error(path.base.span, format!("unknown enum `{}`", path.base.node));
+                if let Some(TypeEntry::Struct(sid)) = self.resolve_type_path(path) {
+                    let def = self.structs[&sid].clone();
+                    if let Some(sem) = &mut self.semantics {
+                        let smod = self.struct_modules.get(&sid).and_then(|m| mod_opt(m));
+                        sem.record_resolution(
+                            path.last().span,
+                            Symbol {
+                                name: def.name.clone(),
+                                kind: SymbolKind::Struct,
+                                def_span: self.struct_spans.get(&sid).copied(),
+                                owner: None,
+                                doc: def.doc.clone(),
+                                module: smod.clone(),
+                            },
+                        );
+                        for lf in fields {
+                            if let Some(sf) = def.fields.iter().find(|f| f.name == lf.name.node) {
+                                sem.record_resolution(
+                                    lf.name.span,
+                                    Symbol {
+                                        name: sf.name.clone(),
+                                        kind: SymbolKind::StructField,
+                                        def_span: self
+                                            .struct_field_spans
+                                            .get(&(sid, sf.name.clone()))
+                                            .copied(),
+                                        owner: Some(def.name.clone()),
+                                        doc: sf.doc.clone(),
+                                        module: smod.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
+                    let inits = self.check_struct_lit_fields(&def.name, &def.fields, &args, fields, span);
+                    let sty = InfType::Struct {
+                        id: sid,
+                        name: def.name.clone(),
+                        args,
+                    };
+                    self.make_expr(
+                        ExprIrKind::StructLit {
+                            struct_id: sid,
+                            fields: inits,
+                        },
+                        sty,
+                        span,
+                    )
+                } else if path.segments.len() >= 2 {
+                    let prefix = &path.segments[..path.segments.len() - 1];
+                    let member = path.last();
+                    let Some((eid, enum_span)) = self.resolve_enum_prefix(prefix) else {
+                        self.error(path.span(), format!("unknown struct or enum `{}`", path.display()));
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     };
                     let def = self.enums[&eid].clone();
@@ -3018,7 +3836,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         self.error(span, format!("variant `{}::{}` is not a struct variant", def.name, member.node));
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     };
-                    self.record_enum_variant_ref(eid, &def, &var, path.base.span, member.span);
+                    self.record_enum_variant_ref(eid, &def, &var, enum_span, member.span);
                     let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
                     let inits = self.check_struct_lit_fields(
                         &format!("{}::{}", def.name, member.node),
@@ -3042,55 +3860,8 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         span,
                     )
                 } else {
-                    let Some(TypeEntry::Struct(sid)) = self.type_ns.get(&path.base.node).copied() else {
-                        self.error(path.base.span, format!("unknown struct `{}`", path.base.node));
-                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
-                    };
-                    let def = self.structs[&sid].clone();
-                    if let Some(sem) = &mut self.semantics {
-                        sem.record_resolution(
-                            path.base.span,
-                            Symbol {
-                                name: def.name.clone(),
-                                kind: SymbolKind::Struct,
-                                def_span: self.struct_spans.get(&sid).copied(),
-                                owner: None,
-                                doc: def.doc.clone(),
-                            },
-                        );
-                        for lf in fields {
-                            if let Some(sf) = def.fields.iter().find(|f| f.name == lf.name.node) {
-                                sem.record_resolution(
-                                    lf.name.span,
-                                    Symbol {
-                                        name: sf.name.clone(),
-                                        kind: SymbolKind::StructField,
-                                        def_span: self
-                                            .struct_field_spans
-                                            .get(&(sid, sf.name.clone()))
-                                            .copied(),
-                                        owner: Some(def.name.clone()),
-                                        doc: sf.doc.clone(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    let args: Vec<InfType> = def.type_params.iter().map(|_| self.tctx.fresh_var()).collect();
-                    let inits = self.check_struct_lit_fields(&def.name, &def.fields, &args, fields, span);
-                    let sty = InfType::Struct {
-                        id: sid,
-                        name: def.name.clone(),
-                        args,
-                    };
-                    self.make_expr(
-                        ExprIrKind::StructLit {
-                            struct_id: sid,
-                            fields: inits,
-                        },
-                        sty,
-                        span,
-                    )
+                    self.error(path.span(), format!("unknown struct `{}`", path.display()));
+                    self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
                 }
             }
             ast::ExprKind::ListLit(items) => {
@@ -3633,10 +4404,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             let val_expr = match &f.value {
                 Some(v) => v.clone(),
                 None => ast::Expr {
-                    kind: ast::ExprKind::Path(ast::TypePath {
-                        base: f.name.clone(),
-                        member: None,
-                    }),
+                    kind: ast::ExprKind::Path(ast::TypePath::single(f.name.clone())),
                     span: f.name.span,
                 },
             };
@@ -3975,6 +4743,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     def_span: None,
                     owner: None,
                     doc: None,
+                    module: None,
                 },
             );
         }
@@ -4795,6 +5564,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: Some(ident.span),
                             owner: None,
                             doc: None,
+                            module: mod_opt(&self.current_module),
                         },
                     );
                 }
@@ -4834,6 +5604,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                         def_span: Some(ident.span),
                                         owner: None,
                                         doc: None,
+                                        module: mod_opt(&self.current_module),
                                     },
                                 );
                             }
@@ -4949,6 +5720,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             def_span: self.local_spans.get(&id).copied(),
                             owner: None,
                             doc: None,
+                            module: mod_opt(&self.current_module),
                         },
                     );
                 }
@@ -5080,6 +5852,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                 def_span: self.row_spans.get(&rid).copied(),
                                 owner: None,
                                 doc: None,
+                                module: mod_opt(&self.current_module),
                             },
                         );
                     }
@@ -5102,6 +5875,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                     def_span: self.row_spans.get(&rid).copied(),
                                     owner: None,
                                     doc: None,
+                                    module: mod_opt(&self.current_module),
                                 },
                             );
                         }
@@ -5129,6 +5903,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                                                 def_span: None,
                                                 owner: None,
                                                 doc: None,
+                                                module: None,
                                             },
                                         );
                                     }
@@ -5651,6 +6426,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
                         def_span: None,
                         owner: Some(self.dialect.name().to_string()),
                         doc: None,
+                        module: None,
                     },
                 );
             }
@@ -5690,9 +6466,19 @@ impl<'a, D: Dialect> Checker<'a, D> {
     }
 }
 
+fn contains_enum_variant(pat: &PatternIr) -> bool {
+    match pat {
+        PatternIr::EnumVariant { .. } => true,
+        PatternIr::Tuple(ps) => ps.iter().any(contains_enum_variant),
+        PatternIr::Struct { fields, .. } => fields.iter().any(|(_, p)| contains_enum_variant(p)),
+        PatternIr::Wildcard | PatternIr::Binding(_) | PatternIr::Literal(_) => false,
+        PatternIr::Or(ps) => ps.iter().any(contains_enum_variant),
+    }
+}
+
 fn try_ast_lvalue(expr: &ast::Expr) -> Option<ast::LValue> {
     match &expr.kind {
-        ast::ExprKind::Path(p) if p.member.is_none() => Some(ast::LValue::Local(p.base.clone())),
+        ast::ExprKind::Path(p) if p.is_single() => Some(ast::LValue::Local(p.first().clone())),
         ast::ExprKind::Deref(inner) => Some(ast::LValue::Deref(Box::new(try_ast_lvalue(inner)?))),
         ast::ExprKind::FieldAccess { base, field } if !field.node.is_empty() => Some(ast::LValue::Field {
             base: Box::new(try_ast_lvalue(base)?),

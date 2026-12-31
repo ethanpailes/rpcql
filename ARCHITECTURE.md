@@ -13,7 +13,8 @@ rpcql separates **offline compilation** (no database connection required) from *
   --------------------------------
   DDL (.sql) or schema.json ──► Dialect::load_schema ──► Catalog
                                                             │
-  .rpcql source ──► Lexer/Parser ──► Typechecker ◄──────────┘
+  entry .rpcql (+ imported modules via ModuleLoader)
+        ──► Lexer/Parser ──► Module Graph / Cycle Check ──► Typechecker ◄── Catalog
                                          │
                                          ▼
                                     Lowering
