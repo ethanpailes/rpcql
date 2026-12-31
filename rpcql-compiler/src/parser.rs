@@ -1574,22 +1574,17 @@ impl Parser {
         match name.node.as_str() {
             "group_by" => {
                 let mut keys = Vec::new();
-                if self.eat(&TokenKind::LParen).is_some() {
-                    if self.at(&TokenKind::RParen) {
-                        let tok = self.peek().clone();
-                        self.error(tok.span, "`group_by` requires at least one grouping key; use `aggregate` for whole-relation aggregation");
-                    }
-                    while !self.at(&TokenKind::RParen) && !self.at_eof() {
-                        keys.push(self.expect_field_selector()?);
-                        if self.eat(&TokenKind::Comma).is_none() {
-                            break;
-                        }
-                    }
-                    self.expect(&TokenKind::RParen)?;
-                } else {
+                while self.at(&TokenKind::Colon) {
                     keys.push(self.expect_field_selector()?);
+                    self.expect(&TokenKind::Comma)?;
                 }
-                self.expect(&TokenKind::Comma)?;
+                if keys.is_empty() {
+                    let tok = self.peek().clone();
+                    self.error(
+                        tok.span,
+                        "`group_by` requires at least one `:field` grouping key; use `aggregate` for whole-relation aggregation",
+                    );
+                }
                 let proj = self.parse_query_callback()?;
                 self.eat(&TokenKind::Comma);
                 let end = self.expect(&TokenKind::RParen)?.span;

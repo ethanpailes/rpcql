@@ -113,7 +113,7 @@ query summarize(f: Filter) {
         o = o.filter(\r -> r.amount >= f.min_amount);
     }
     let joined = u.left_join(o, \(u, o) -> u.user_id == o.user_id);
-    let grouped = joined.group_by((:user_id, :name), \r -> {
+    let grouped = joined.group_by(:user_id, :name, \r -> {
         user_id: r.user_id,
         name: r.name,
         order_count: count(r.order_id),

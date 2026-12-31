@@ -673,7 +673,7 @@ query summarize(f: Filter) {
         u = u.filter(\r -> r.status == "active");
     }
     let joined = u.left_join(orders, \(u, o) -> u.user_id == o.user_id);
-    let grouped = joined.group_by((:user_id, :name), \r -> {
+    let grouped = joined.group_by(:user_id, :name, \r -> {
         user_id: r.user_id,
         name: r.name,
         order_count: count(r.order_id),

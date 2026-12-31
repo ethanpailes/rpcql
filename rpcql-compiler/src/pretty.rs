@@ -676,21 +676,11 @@ impl Printer {
                 match op {
                     RelOpCall::GroupBy { keys, proj, .. } => {
                         self.out.push_str("group_by(");
-                        if keys.len() == 1 {
+                        for k in keys {
                             self.out.push(':');
-                            self.out.push_str(&keys[0].node);
-                        } else {
-                            self.out.push('(');
-                            for (i, k) in keys.iter().enumerate() {
-                                if i > 0 {
-                                    self.out.push_str(", ");
-                                }
-                                self.out.push(':');
-                                self.out.push_str(&k.node);
-                            }
-                            self.out.push(')');
+                            self.out.push_str(&k.node);
+                            self.out.push_str(", ");
                         }
-                        self.out.push_str(", ");
                         self.print_query_callback(proj);
                         self.out.push(')');
                     }

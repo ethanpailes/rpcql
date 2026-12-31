@@ -152,7 +152,8 @@ query summarize_orders(opts: OrderSummaryFilter) {
     );
 
     let grouped = joined.group_by(
-        (:user_id, :name),
+        :user_id,
+        :name,
         \row -> {
             user_id: row.user_id,
             name: row.name,
@@ -993,7 +994,7 @@ fn active_users() { users.filter(\u -> u.active) }
 
 query q1() { active_users().map(\u -> { id: u.id }).sort(:id asc).limit(5) }
 query q2() { users.map(\u -> { id: u.id }).map(\r -> r { id => uid, extra: 1 }) }
-query q3() { users.group_by((:active,), \g -> { active: g.active, n: count() }) }
+query q3() { users.group_by(:active, \g -> { active: g.active, n: count() }) }
 query q4() { users.aggregate(\_ -> { n: count() }) }
 query q5() {
     let u = users.map(\u -> { user_id: u.user_id, name: u.name });

@@ -432,8 +432,7 @@ q1.cross_join(q2, proj)
 ### 6.5 `group_by`
 
 ```text
-q.group_by(:k, \r -> proj)
-q.group_by((:k1, :k2, ...), \r -> proj)
+q.group_by(:k1, :k2, ..., \r -> proj)
 ```
 - **Type**: `q: rel R`. Every `ki` must be a distinct field in `R` (missing or duplicate key fields are compile-time errors). `proj` is checked in an **aggregate context** with grouping key set $K = \{k_1, \dots, k_m\}$ and row type `R`, and must produce a record type `S` $\implies$ `rel S`.
 - **Aggregate context typing rules** (for a callback parameter `r: R` and key set $K$):
@@ -663,7 +662,8 @@ query summarize_orders(opts: OrderSummaryFilter) -> rel OrderSummary {
     );
 
     let grouped = joined.group_by(
-        (:user_id, :name),
+        :user_id,
+        :name,
         \row -> {
             user_id: row.user_id,
             name: row.name,

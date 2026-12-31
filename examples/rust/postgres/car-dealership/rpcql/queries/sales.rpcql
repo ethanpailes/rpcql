@@ -51,7 +51,7 @@ query salesperson_leaderboard(
         },
     );
 
-    let summary = joined.group_by((:id, :full_name, :location_name), \row -> {
+    let summary = joined.group_by(:id, :full_name, :location_name, \row -> {
         id: row.id,
         full_name: row.full_name,
         location_name: row.location_name,

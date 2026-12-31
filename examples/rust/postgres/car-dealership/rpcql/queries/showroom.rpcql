@@ -23,7 +23,7 @@ query list_locations() {
     );
 
     joined
-        .group_by((:id, :name, :city, :state, :phone), \row -> {
+        .group_by(:id, :name, :city, :state, :phone, \row -> {
             id: row.id,
             name: row.name,
             city: row.city,

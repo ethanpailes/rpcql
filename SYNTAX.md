@@ -425,14 +425,11 @@ literal        = INT_LIT | FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
 ### 7.4 Relation and Modification Operations
 
 ```ebnf
-rel_op_call    = "group_by" "(" group_keys "," query_callback ","? ")"
+rel_op_call    = "group_by" "(" field_selector ( "," field_selector )* "," query_callback ","? ")"
                | "aggregate" "(" query_callback ","? ")"
                | "sort" "(" sort_key ( "," sort_key )* ","? ")"
                | "insert" "(" ( record_lit | expr ) ","? ")"
                | IDENT "(" arg_list? ")" ;
-
-group_keys     = field_selector
-               | "(" field_selector ( "," field_selector )* ","? ")" ;
 
 sort_key       = field_selector sort_dir? unknowns_pos? ;
 sort_dir       = "asc" | "desc" ;
