@@ -263,6 +263,12 @@ pub enum ExprIrKind {
         base: Box<ExprIr>,
         updater: Box<ExprIr>,
     },
+    UpdateFrom {
+        base: Box<ExprIr>,
+        source: Box<ExprIr>,
+        pred: Box<ExprIr>,
+        updater: Box<ExprIr>,
+    },
     Delete {
         base: Box<ExprIr>,
     },
@@ -748,8 +754,10 @@ pub enum ModPlanKind {
         predicates: Vec<(RowId, ScalarIr)>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exists_filters: Vec<ModExistsFilter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<Box<ModUpdateFrom>>,
         assignments: Vec<(String, ScalarIr)>,
-        /// RowId referenced by pre-update column reads inside `assignments`.
+        /// RowId referenced by pre-update column reads inside `assignments` (and `from.pred`).
         row: RowId,
     },
     Delete {
@@ -767,6 +775,14 @@ pub struct ModExistsFilter {
     pub source: RelGraph,
     pub left_row: RowId,
     pub right_row: RowId,
+    pub pred: ScalarIr,
+}
+
+/// Joined source relation attached to `UPDATE` via `.update_from_join(source, pred, updater)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModUpdateFrom {
+    pub source: RelGraph,
+    pub source_row: RowId,
     pub pred: ScalarIr,
 }
 

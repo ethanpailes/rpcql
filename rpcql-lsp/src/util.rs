@@ -179,6 +179,11 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
         "Update matching rows of the target base table.",
     ),
     (
+        "update_from_join",
+        "update_from_join(source: rel S, pred: \\(t, s) -> bool, updater: \\(t, s) -> t { ... }) -> mod int",
+        "Update rows of the target base table using values joined from `source` (`UPDATE ... FROM` on PostgreSQL/SQLite, `UPDATE ... INNER JOIN ... SET` on MySQL/MariaDB).",
+    ),
+    (
         "delete",
         "delete() -> mod int",
         "Delete matching rows of the target base table (requires at least one `.filter(...)`).",

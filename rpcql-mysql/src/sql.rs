@@ -307,6 +307,7 @@ pub fn lower_mod(
         ModPlanKind::Update {
             predicates,
             exists_filters,
+            from,
             assignments,
             row,
         } => {
@@ -319,34 +320,78 @@ pub fn lower_mod(
                 rows.insert(*pred_row, plan.table.clone());
             }
 
-            let mut set_parts = Vec::with_capacity(assignments.len());
-            for (col, expr) in assignments {
-                let rhs = emitter.emit_scalar(expr, &rows)?;
-                set_parts.push(format!("{} = {rhs}", quote_ident(col)));
-            }
+            if let Some(f) = from {
+                let src_alias = row_alias(f.source_row);
+                rows.insert(f.source_row, src_alias.clone());
+                let mut bindings = std::mem::take(&mut emitter.bindings);
+                let sub_sql = lower_graph_sql(
+                    &f.source,
+                    param_shapes,
+                    &mut bindings,
+                    &mut emitter.next_alias,
+                )?;
+                emitter.bindings = bindings;
+                let on_sql = emitter.emit_scalar(&f.pred, &rows)?;
 
-            let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
-            for (_, pred) in predicates {
-                let p = emitter.emit_scalar(pred, &rows)?;
-                pred_parts.push(format!("({p})"));
-            }
-            emit_mod_exists_filters(
-                exists_filters,
-                &plan.table,
-                param_shapes,
-                &mut emitter,
-                &mut rows,
-                &mut pred_parts,
-            )?;
-            format!(
-                "UPDATE {table_sql} SET {} WHERE {}",
-                set_parts.join(", "),
-                if pred_parts.is_empty() {
-                    "TRUE".to_string()
-                } else {
-                    pred_parts.join(" AND ")
+                let mut set_parts = Vec::with_capacity(assignments.len());
+                for (col, expr) in assignments {
+                    let rhs = emitter.emit_scalar(expr, &rows)?;
+                    set_parts.push(format!("{table_sql}.{} = {rhs}", quote_ident(col)));
                 }
-            )
+
+                let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
+                for (_, pred) in predicates {
+                    let p = emitter.emit_scalar(pred, &rows)?;
+                    pred_parts.push(format!("({p})"));
+                }
+                emit_mod_exists_filters(
+                    exists_filters,
+                    &plan.table,
+                    param_shapes,
+                    &mut emitter,
+                    &mut rows,
+                    &mut pred_parts,
+                )?;
+                let where_clause = if pred_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" WHERE {}", pred_parts.join(" AND "))
+                };
+                format!(
+                    "UPDATE {table_sql} INNER JOIN ({sub_sql}) AS {} ON ({on_sql}) SET {}{where_clause}",
+                    quote_ident(&src_alias),
+                    set_parts.join(", ")
+                )
+            } else {
+                let mut set_parts = Vec::with_capacity(assignments.len());
+                for (col, expr) in assignments {
+                    let rhs = emitter.emit_scalar(expr, &rows)?;
+                    set_parts.push(format!("{} = {rhs}", quote_ident(col)));
+                }
+
+                let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
+                for (_, pred) in predicates {
+                    let p = emitter.emit_scalar(pred, &rows)?;
+                    pred_parts.push(format!("({p})"));
+                }
+                emit_mod_exists_filters(
+                    exists_filters,
+                    &plan.table,
+                    param_shapes,
+                    &mut emitter,
+                    &mut rows,
+                    &mut pred_parts,
+                )?;
+                format!(
+                    "UPDATE {table_sql} SET {} WHERE {}",
+                    set_parts.join(", "),
+                    if pred_parts.is_empty() {
+                        "TRUE".to_string()
+                    } else {
+                        pred_parts.join(" AND ")
+                    }
+                )
+            }
         }
         ModPlanKind::Delete {
             predicates,

@@ -419,9 +419,12 @@ impl TestDbHost<PgScalar> for PgTestHost<'_> {
             .eval_modify(mod_name, args)
             .map_err(|e| e.to_string())?;
         let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
-        let lowered = PgDialect
-            .lower_mod_to_sql(&eval_out.plan, &shapes)
-            .map_err(|e| e.to_string())?;
+        let lowered = rpcql_pg::sql::lower_mod_with_catalog(
+            &eval_out.plan,
+            &shapes,
+            Some(&module.schema),
+        )
+        .map_err(|e| e.to_string())?;
         let row_type = match &eval_out.return_type {
             Type::Mod(inner) => match inner.as_ref() {
                 Type::Rel(r) => match r.as_ref() {

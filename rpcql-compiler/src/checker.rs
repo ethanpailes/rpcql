@@ -897,6 +897,17 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 self.finalize_expr(base, span);
                 self.finalize_expr(updater, span);
             }
+            ExprIrKind::UpdateFrom {
+                base,
+                source,
+                pred,
+                updater,
+            } => {
+                self.finalize_expr(base, span);
+                self.finalize_expr(source, span);
+                self.finalize_expr(pred, span);
+                self.finalize_expr(updater, span);
+            }
             ExprIrKind::Delete { base }
             | ExprIrKind::First(base)
             | ExprIrKind::One(base)
@@ -6057,51 +6068,59 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     };
                     let (uir, uty) = self.check_expr(&args[0], Some(&exp_cb));
                     self.check_callback_param(&uty, &exp_cb, args[0].span, "update");
-                    let resolved_u = self.tctx.deep_resolve(&uty);
-                    if let InfType::Callback { ret, .. } = resolved_u {
-                        let ret_r = self.tctx.deep_resolve(&ret);
-                        match ret_r {
-                            InfType::Record(ret_fields) => {
-                                for (col, actual_ty) in &ret_fields {
-                                    match row_fields.get(col) {
-                                        Some(exp_ty) => {
-                                            if let Err(msg) = self.tctx.coerce(actual_ty, exp_ty) {
-                                                self.error(
-                                                    args[0].span,
-                                                    format!("update column `{col}`: {msg}"),
-                                                );
-                                            }
-                                        }
-                                        None => {
-                                            self.error(
-                                                args[0].span,
-                                                format!("unknown column `{col}` in `update`"),
-                                            );
-                                        }
-                                    }
-                                }
-                                if ret_fields.len() != row_fields.len() {
-                                    self.error(
-                                        args[0].span,
-                                        "`update` callback must preserve all columns of the target row (use `r { col: val }`)",
-                                    );
-                                }
-                            }
-                            InfType::Error => {}
-                            other => {
-                                self.error(
-                                    args[0].span,
-                                    format!(
-                                        "`update` callback must return a record update `r {{ ... }}`, found `{}`",
-                                        self.tctx.fmt(&other)
-                                    ),
-                                );
-                            }
-                        }
-                    }
+                    self.check_updater_return_type(&uty, &row_fields, args[0].span, "update");
                     self.make_expr(
                         ExprIrKind::Update {
                             base: Box::new(bir),
+                            updater: Box::new(uir),
+                        },
+                        InfType::mod_ty(InfType::int()),
+                        span,
+                    )
+                }
+                "update_from_join" => {
+                    let Some(row_fields) = self.expect_rel_record(&bty, base.span, "update_from_join") else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    if args.len() != 3 {
+                        self.error(
+                            span,
+                            format!(
+                                "`update_from_join` expects 3 arguments (source, pred, updater), found {}",
+                                args.len()
+                            ),
+                        );
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    }
+                    let (src_ir, src_ty) = self.check_expr(&args[0], None);
+                    let Some(src_fields) = self.expect_rel_record(&src_ty, args[0].span, "update_from_join") else {
+                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                    };
+                    let pair_param = InfType::Tuple(vec![
+                        InfType::Record(row_fields.clone()),
+                        InfType::Record(src_fields),
+                    ]);
+                    let exp_pred = InfType::Callback {
+                        param: Box::new(pair_param.clone()),
+                        ret: Box::new(InfType::maybe(InfType::bool())),
+                    };
+                    let (pir, pty) = self.check_expr(&args[1], Some(&exp_pred));
+                    self.check_callback_param(&pty, &exp_pred, args[1].span, "update_from_join");
+                    self.check_callback_returns_bool3(&pty, args[1].span, "update_from_join");
+
+                    let ret_var = self.tctx.fresh_var();
+                    let exp_upd = InfType::Callback {
+                        param: Box::new(pair_param),
+                        ret: Box::new(ret_var),
+                    };
+                    let (uir, uty) = self.check_expr(&args[2], Some(&exp_upd));
+                    self.check_callback_param(&uty, &exp_upd, args[2].span, "update_from_join");
+                    self.check_updater_return_type(&uty, &row_fields, args[2].span, "update_from_join");
+                    self.make_expr(
+                        ExprIrKind::UpdateFrom {
+                            base: Box::new(bir),
+                            source: Box::new(src_ir),
+                            pred: Box::new(pir),
                             updater: Box::new(uir),
                         },
                         InfType::mod_ty(InfType::int()),
@@ -6349,10 +6368,58 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         }
     }
 
+    fn check_updater_return_type(
+        &mut self,
+        uty: &InfType,
+        row_fields: &BTreeMap<String, InfType>,
+        span: Span,
+        op_name: &str,
+    ) {
+        let resolved_u = self.tctx.deep_resolve(uty);
+        if let InfType::Callback { ret, .. } = resolved_u {
+            let ret_r = self.tctx.deep_resolve(&ret);
+            match ret_r {
+                InfType::Record(ret_fields) => {
+                    for (col, actual_ty) in &ret_fields {
+                        match row_fields.get(col) {
+                            Some(exp_ty) => {
+                                if let Err(msg) = self.tctx.coerce(actual_ty, exp_ty) {
+                                    self.error(span, format!("{op_name} column `{col}`: {msg}"));
+                                }
+                            }
+                            None => {
+                                self.error(span, format!("unknown column `{col}` in `{op_name}`"));
+                            }
+                        }
+                    }
+                    if ret_fields.len() != row_fields.len() {
+                        self.error(
+                            span,
+                            format!(
+                                "`{op_name}` callback must preserve all columns of the target row (use `r {{ col: val }}`)"
+                            ),
+                        );
+                    }
+                }
+                InfType::Error => {}
+                other => {
+                    self.error(
+                        span,
+                        format!(
+                            "`{op_name}` callback must return a record update `r {{ ... }}`, found `{}`",
+                            self.tctx.fmt(&other)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     fn mod_target_row(&mut self, expr: &ExprIr) -> Option<InfType> {
         match &expr.kind {
             ExprIrKind::Insert { base, .. }
             | ExprIrKind::Update { base, .. }
+            | ExprIrKind::UpdateFrom { base, .. }
             | ExprIrKind::Delete { base } => match &base.ty {
                 Type::Rel(inner) => Some(InfType::from_core(inner)),
                 _ => None,

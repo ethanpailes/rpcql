@@ -49,7 +49,7 @@ pub enum Value<S> {
         cardinality: RowCardinality,
         lock: RowLock,
     },
-    Mod(ModPlan),
+    Mod(Box<ModPlan>),
     Fn(FnId),
     Builtin(BuiltinFn),
     EnumTupleCtor {

@@ -419,10 +419,13 @@ where
                 .eval_modify(&modify.name, decoded)
                 .map_err(|e| format!("failed to evaluate modify `{}`: {e}", modify.name))?;
             let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
-            let Some(sql_query) = dialect
-                .lower_mod_to_sql(&eval_out.plan, &shapes)
-                .map_err(|e| format!("failed to lower modify `{}`: {e}", modify.name))?
-            else {
+            let lowered = if dialect_name == "postgres" {
+                rpcql_pg::sql::lower_mod_with_catalog(&eval_out.plan, &shapes, Some(&module.schema))
+            } else {
+                dialect.lower_mod_to_sql(&eval_out.plan, &shapes)
+            }
+            .map_err(|e| format!("failed to lower modify `{}`: {e}", modify.name))?;
+            let Some(sql_query) = lowered else {
                 return Ok(ExplainPlan::NoSql {
                     header: format!("-- modify {} ({dialect_name})", modify.name),
                     reason: "no-op (no columns assigned)",

@@ -265,7 +265,7 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
             )));
         };
         Ok(EvalModOutput {
-            plan,
+            plan: *plan,
             params: state.params,
             return_type: modify.return_type.clone(),
         })
@@ -1090,6 +1090,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             ExprIrKind::Lock { base, lock } => self.eval_lock(base, *lock),
             ExprIrKind::Insert { base, source } => self.eval_insert(base, source),
             ExprIrKind::Update { base, updater } => self.eval_update(base, updater),
+            ExprIrKind::UpdateFrom {
+                base,
+                source,
+                pred,
+                updater,
+            } => self.eval_update_from_join(base, source, pred, updater),
             ExprIrKind::Delete { base } => self.eval_delete(base),
             ExprIrKind::OnConflict {
                 base,
@@ -1745,12 +1751,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 }
             }
         };
-        Ok(Value::Mod(ModPlan {
+        Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
             kind,
             returning: None,
-        }))
+        })))
     }
 
     fn extract_mod_target(
@@ -1836,23 +1842,85 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         collect_update_assignments(&cb.body, Some(row), "update", &mut assigned)
             .map_err(Flow::Error)?;
         let assignments = assigned.into_iter().collect();
-        Ok(Value::Mod(ModPlan {
+        Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
             kind: ModPlanKind::Update {
                 predicates,
                 exists_filters,
+                from: None,
                 assignments,
                 row,
             },
             returning: None,
-        }))
+        })))
+    }
+
+    #[inline(never)]
+    fn eval_update_from_join(
+        &mut self,
+        base: &ExprIr,
+        source: &ExprIr,
+        pred: &ExprIr,
+        updater: &ExprIr,
+    ) -> EvalResult<R::Scalar> {
+        let (table, row_type, predicates, exists_filters) =
+            self.extract_mod_target(base, "update_from_join")?;
+        let sv = self.eval_expr(source)?;
+        let Value::Rel(src_id) = sv else {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`update_from_join` source was not a relation".to_string(),
+            )));
+        };
+        let pred_cb = self.expect_callback(pred)?;
+        let upd_cb = self.expect_callback(updater)?;
+        let (row, source_row) = self.pair_rows(&pred_cb.param);
+        let src_ty = self.rel_nodes[src_id.0 as usize].row_type.clone();
+        let aligned_upd = inline_callback(
+            &upd_cb,
+            vec![
+                ScalarIr {
+                    kind: ScalarIrKind::Row(row),
+                    ty: Type::Record(row_type.clone()),
+                },
+                ScalarIr {
+                    kind: ScalarIrKind::Row(source_row),
+                    ty: src_ty,
+                },
+            ],
+            &mut self.ast_budget,
+        )?;
+        let mut assigned = BTreeMap::new();
+        collect_update_assignments(&aligned_upd, Some(row), "update_from_join", &mut assigned)
+            .map_err(Flow::Error)?;
+        let assignments = assigned.into_iter().collect();
+        let from = rpcql_core::ModUpdateFrom {
+            source: RelGraph {
+                nodes: self.rel_nodes.clone(),
+                root: src_id,
+                row_lock: None,
+            },
+            source_row,
+            pred: pred_cb.body,
+        };
+        Ok(Value::Mod(Box::new(ModPlan {
+            table,
+            row_type,
+            kind: ModPlanKind::Update {
+                predicates,
+                exists_filters,
+                from: Some(Box::new(from)),
+                assignments,
+                row,
+            },
+            returning: None,
+        })))
     }
 
     fn eval_delete(&mut self, base: &ExprIr) -> EvalResult<R::Scalar> {
         let (table, row_type, predicates, exists_filters) =
             self.extract_mod_target(base, "delete")?;
-        Ok(Value::Mod(ModPlan {
+        Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
             kind: ModPlanKind::Delete {
@@ -1860,7 +1928,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 exists_filters,
             },
             returning: None,
-        }))
+        })))
     }
 
     fn eval_on_conflict(

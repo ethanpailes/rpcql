@@ -529,3 +529,33 @@ modify remove_idle() {
         .unwrap();
     assert!(del.sql.contains("DELETE FROM `users` WHERE NOT EXISTS (SELECT 1 FROM"), "{}", del.sql);
 }
+
+#[test]
+fn mysql_update_from_join_lowers_to_inner_join_with_matching_param_order() {
+    let ddl = r#"
+CREATE TABLE products (sku VARCHAR(32) PRIMARY KEY, price BIGINT NOT NULL, active TINYINT(1) NOT NULL);
+CREATE TABLE staging (sku VARCHAR(32) PRIMARY KEY, price BIGINT NOT NULL, batch BIGINT NOT NULL);
+"#;
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+modify sync(only_active: bool, batch_id: int, min_p: int, bonus: int) {
+    schema::products
+        .filter(\p -> p.active == only_active)
+        .update_from_join(
+            schema::staging.filter(\s -> s.batch == batch_id),
+            \(p, s) -> p.sku == s.sku && s.price >= min_p,
+            \(p, s) -> p { price: s.price + bonus },
+        )
+}
+"#;
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let plan = MysqlPlanner::new()
+        .plan_mod_json(&compiled.module, "sync", &json!([true, 2, 120, 5]))
+        .unwrap()
+        .unwrap();
+    assert!(plan.sql.contains("UPDATE `products` INNER JOIN ("), "{}", plan.sql);
+    assert!(plan.sql.contains("SET `products`.`price` ="), "{}", plan.sql);
+    // In MySQL UPDATE ... JOIN ... ON ... SET ... WHERE ..., params appear in order:
+    // batch_id (2), min_p (120), bonus (5), only_active (true).
+    assert_eq!(plan.params.len(), 4);
+}

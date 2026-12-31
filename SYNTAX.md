@@ -466,6 +466,7 @@ Standard `IDENT "(" arg_list? ")"` relation operations in v1 are:
 - `outer_join(other, pred)` and `outer_join(other, pred, proj)`
 - `cross_join(other)` and `cross_join(other, proj)`
 - `filter_join(other, pred)` and `exclude_join(other, pred)`
+- `update(updater)` and `update_from_join(source, pred, updater)`
 - `limit(n)`
 - `offset(n)`
 - `distinct()`

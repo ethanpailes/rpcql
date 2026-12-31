@@ -660,6 +660,20 @@ target.update(updater)
   - **Empty update**: An inline empty updater (`\r -> r` or `\r -> r {}`) is a compile-time error. If a dynamically composed updater assigns zero columns at runtime (for example, a PATCH handler where every optional field is skipped), no `UPDATE` statement is executed and the modification evaluates to `0` (for `mod int`) or an empty relation (for `mod rel S`).
 - **Type**: `mod int` (evaluates to the number of updated rows).
 
+### 7.2b `update_from_join`
+
+```text
+target.update_from_join(source, pred, updater)
+```
+
+Updates rows of `target` using values joined from another relation `source: rel S` (for example, syncing prices from a staging table or applying an aggregated summary).
+
+- **Target restriction**: `target` must statically resolve to a single imported base table `table` (of record type `R`), optionally filtered with `.filter(...)`, `.filter_join(...)`, or `.exclude_join(...)` and no other relational operations. Unlike `update`, an extra `.filter(...)` is not required because `pred` acts as the join filter (only matching rows of `target` are updated).
+- **Arguments**: `source: rel S`, `pred: \(R, S) -> Bool3`, and `updater: \(R, S) -> R`. `updater` follows the same rules as `update` (§7.2) and must update the **target** row parameter `t` (`t { col: expr, ... }`), with both `t` and `s` in scope on the right-hand side.
+- **Multi-match behavior**: If multiple rows of `source` match the same row of `target`, which source row's values take effect is unspecified (matching SQL `UPDATE ... FROM` / `UPDATE ... JOIN`).
+- **Lowering & `returning`**: Lowers to `UPDATE table SET ... FROM (source) AS _r WHERE ...` on PostgreSQL and SQLite (3.33+), and `UPDATE table INNER JOIN (source) AS _r ON (...) SET table.col = ... [WHERE ...]` on MySQL and MariaDB. Chaining `.returning(\r -> ...)` is supported on dialects with `Capabilities::returning` and exposes the updated target table row `R`.
+- **Type**: `mod int` (evaluates to the number of updated rows).
+
 ### 7.3 `delete`
 
 ```text

@@ -1521,3 +1521,74 @@ modify prune_unbanned_without_orders() {
         );
     }
 }
+
+#[test]
+fn sqlite_update_from_join_syncs_values_and_preserves_param_order() {
+    let ddl = r#"
+CREATE TABLE products (sku TEXT PRIMARY KEY, price INTEGER NOT NULL, active INTEGER NOT NULL);
+CREATE TABLE staging (sku TEXT PRIMARY KEY, price INTEGER NOT NULL, batch INTEGER NOT NULL);
+"#;
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(ddl).unwrap();
+    conn.execute_batch(
+        r#"
+INSERT INTO products VALUES ('A', 100, 1), ('B', 200, 1), ('C', 300, 0);
+INSERT INTO staging VALUES ('A', 150, 2), ('B', 250, 1), ('C', 350, 2), ('D', 400, 2);
+"#,
+    )
+    .unwrap();
+    let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+import schema::products;
+import schema::staging;
+
+modify sync_prices(only_active: int, batch_id: int, min_new_price: int, bonus: int) {
+    products
+        .filter(\p -> p.active == only_active)
+        .update_from_join(
+            staging.filter(\s -> s.batch == batch_id),
+            \(p, s) -> p.sku == s.sku && s.price >= min_new_price,
+            \(p, s) -> p { price: s.price + bonus },
+        )
+        .returning(\p -> { sku: p.sku, price: p.price })
+}
+
+modify sync_all_unfiltered() {
+    products.update_from_join(staging, \(p, s) -> p.sku == s.sku, \(p, s) -> p { price: s.price })
+}
+"#;
+    let compiled = compile(src, &cat, &SqliteDialect).unwrap();
+    let runner = SqliteRunner::new(&conn);
+
+    // Only 'A' is active=1, batch=2, price>=120; becomes 150 + 5 = 155. 'D' is not inserted.
+    let updated = runner
+        .execute_mod_rows(&compiled.module, "sync_prices", vec![int(1), int(2), int(120), int(5)])
+        .unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0]["sku"], Value::Scalar(SqliteScalar::Text("A".into())));
+    assert_eq!(updated[0]["price"], int(155));
+
+    // Unfiltered base table is allowed for `update_from_join` (pred acts as join filter); updates A, B, C.
+    let count = runner
+        .execute_mod_count(&compiled.module, "sync_all_unfiltered", vec![])
+        .unwrap();
+    assert_eq!(count, 3);
+
+    // Reject derived target and empty updater.
+    for (bad, needle) in [
+        (
+            "modify m() { schema::products.map(\\p -> { sku: p.sku, price: p.price }).update_from_join(schema::staging, \\(p, s) -> p.sku == s.sku, \\(p, s) -> p { price: s.price }) }",
+            "only target a single imported base table",
+        ),
+        (
+            "modify m() { schema::products.update_from_join(schema::staging, \\(p, s) -> p.sku == s.sku, \\(p, _s) -> p) }",
+            "assign at least one column",
+        ),
+    ] {
+        let errs = compile(bad, &cat, &SqliteDialect).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains(needle)),
+            "expected `{needle}` for `{bad}`, got: {errs:?}"
+        );
+    }
+}

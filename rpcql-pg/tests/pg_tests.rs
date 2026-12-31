@@ -906,3 +906,35 @@ modify remove_idle() {
     let dsql = rpcql_pg::sql::lower_mod(&dev.plan, &[]).unwrap().unwrap().sql;
     assert!(dsql.contains("DELETE FROM \"users\" WHERE NOT EXISTS (SELECT 1 FROM"), "{dsql}");
 }
+
+#[test]
+fn update_from_join_lowers_with_sequential_pg_placeholders() {
+    let ddl = r#"
+CREATE TABLE products (sku TEXT PRIMARY KEY, price BIGINT NOT NULL, active BOOLEAN NOT NULL);
+CREATE TABLE staging (sku TEXT PRIMARY KEY, price BIGINT NOT NULL, batch BIGINT NOT NULL);
+"#;
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+modify sync(only_active: bool, batch_id: int, min_p: int, bonus: int) {
+    schema::products
+        .filter(\p -> p.active == only_active)
+        .update_from_join(
+            schema::staging.filter(\s -> s.batch == batch_id),
+            \(p, s) -> p.sku == s.sku && s.price >= min_p,
+            \(p, s) -> p { price: s.price + bonus },
+        )
+        .returning(\p -> { sku: p.sku, price: p.price })
+}
+"#;
+    let compiled = compile(src, &cat, &PgDialect).unwrap();
+    let interp = Interpreter::new(&compiled.module, &PgRuntime);
+    let m = compiled.module.modifications.iter().find(|m| m.name == "sync").unwrap();
+    let args = rpcql_pg::decode_mod_args_json(&compiled.module, m, &json!([true, 2, 120, 5])).unwrap();
+    let ev = interp.eval_modify("sync", args).unwrap();
+    let shapes: Vec<ParamShape> = ev.params.iter().map(ParamShape::from_value).collect();
+    let lowered = rpcql_pg::sql::lower_mod(&ev.plan, &shapes).unwrap().unwrap();
+    assert!(lowered.sql.contains("UPDATE \"products\" SET \"price\" ="), "{}", lowered.sql);
+    assert!(lowered.sql.contains("FROM ("), "{}", lowered.sql);
+    assert!(lowered.sql.contains("RETURNING"), "{}", lowered.sql);
+    assert_eq!(lowered.param_bindings.len(), 4);
+}

@@ -919,6 +919,71 @@ impl<'a> Analyzer<'a> {
                     has_returning: false,
                 }
             }
+            ExprIrKind::UpdateFrom {
+                base,
+                source,
+                pred,
+                updater,
+            } => {
+                let bv = self.eval_expr(base, locals, escaped, return_val);
+                let (base_rel, table) = match bv {
+                    AbsVal::Rel(r) => {
+                        let tbl = match &r.origin {
+                            RelOrigin::Base { table, .. } => Some(table.clone()),
+                            RelOrigin::Derived => {
+                                self.errors.push(Diagnostic::error(
+                                    self.current_span,
+                                    "`update_from_join` can only target a single imported base table (optionally filtered with `.filter`, `.filter_join`, or `.exclude_join`)",
+                                ));
+                                None
+                            }
+                        };
+                        (r, tbl)
+                    }
+                    _ => (RelInfo::implicit_empty(), None),
+                };
+                let sv = self.eval_expr(source, locals, escaped, return_val);
+                let src_rel = match sv {
+                    AbsVal::Rel(r) => r,
+                    _ => RelInfo::implicit_empty(),
+                };
+                let pv = self.eval_expr(pred, locals, escaped, return_val);
+                self.apply_pair_pred(&base_rel, &src_rel, &pv, locals);
+                if let ExprIrKind::QueryCallback(cb) = &updater.kind
+                    && is_inline_empty_updater(&cb.body)
+                {
+                    self.errors.push(Diagnostic::error(
+                        self.current_span,
+                        "`update_from_join` callback must assign at least one column",
+                    ));
+                }
+                let uv = self.eval_expr(updater, locals, escaped, return_val);
+                if let Some(ref tbl_name) = table {
+                    self.mark_table(tbl_name);
+                    if let AbsVal::Callback(cb_sum) = &uv
+                        && let Some(lit) = cb_sum.literal
+                    {
+                        let rows = pair_row_map(&lit.param, &base_rel, &src_rel);
+                        self.check_and_mark_updater(&lit.body, lit, tbl_name, &rows, locals);
+                    } else if let AbsVal::Callback(cb_sum) = &uv {
+                        for f in &cb_sum.pair_fields.0 {
+                            self.mark_field(&base_rel, f);
+                        }
+                        for f in &cb_sum.pair_fields.1 {
+                            self.mark_field(&src_rel, f);
+                        }
+                    } else {
+                        self.mark_all(&base_rel);
+                        self.mark_all(&src_rel);
+                    }
+                }
+                AbsVal::Mod {
+                    table,
+                    is_insert: false,
+                    has_on_conflict: false,
+                    has_returning: false,
+                }
+            }
             ExprIrKind::Delete { base } => {
                 let bv = self.eval_expr(base, locals, escaped, return_val);
                 let table = match bv {

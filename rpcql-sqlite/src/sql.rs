@@ -261,6 +261,7 @@ pub fn lower_mod(
         ModPlanKind::Update {
             predicates,
             exists_filters,
+            from,
             assignments,
             row,
         } => {
@@ -272,6 +273,11 @@ pub fn lower_mod(
             for (pred_row, _) in predicates {
                 rows.insert(*pred_row, plan.table.clone());
             }
+            let src_alias = from.as_ref().map(|f| {
+                let alias = row_alias(f.source_row);
+                rows.insert(f.source_row, alias.clone());
+                alias
+            });
 
             let mut set_parts = Vec::with_capacity(assignments.len());
             for (col, expr) in assignments {
@@ -279,7 +285,22 @@ pub fn lower_mod(
                 set_parts.push(format!("{} = {rhs}", quote_ident(col)));
             }
 
-            let mut pred_parts = Vec::with_capacity(predicates.len() + exists_filters.len());
+            let from_clause = if let (Some(f), Some(alias)) = (from, &src_alias) {
+                let mut bindings = std::mem::take(&mut emitter.bindings);
+                let sub_sql = lower_graph_sql(
+                    &f.source,
+                    param_shapes,
+                    &mut bindings,
+                    &mut emitter.next_alias,
+                )?;
+                emitter.bindings = bindings;
+                format!(" FROM ({sub_sql}) AS {}", quote_ident(alias))
+            } else {
+                String::new()
+            };
+
+            let mut pred_parts =
+                Vec::with_capacity(predicates.len() + exists_filters.len() + usize::from(from.is_some()));
             for (_, pred) in predicates {
                 let p = emitter.emit_scalar(pred, &rows)?;
                 pred_parts.push(format!("({p})"));
@@ -292,8 +313,12 @@ pub fn lower_mod(
                 &mut rows,
                 &mut pred_parts,
             )?;
+            if let Some(f) = from {
+                let p = emitter.emit_scalar(&f.pred, &rows)?;
+                pred_parts.push(format!("({p})"));
+            }
             format!(
-                "UPDATE {table_sql} SET {} WHERE {}",
+                "UPDATE {table_sql} SET {}{from_clause} WHERE {}",
                 set_parts.join(", "),
                 if pred_parts.is_empty() {
                     "1".to_string()
