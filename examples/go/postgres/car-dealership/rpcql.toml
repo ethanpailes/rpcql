@@ -1,0 +1,12 @@
+dialect = "postgres"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[postgres]
+sql_out = "rpcql/sql"
+versioned = true
+
+[codegen]
+lang = "go"
+# driver = "pgx"        # options: pgx, database-sql
+# out = "internal/rpcql" # default for go (one subpackage per module)

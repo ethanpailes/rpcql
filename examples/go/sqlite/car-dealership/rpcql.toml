@@ -1,0 +1,8 @@
+dialect = "sqlite"
+schema = "schema.sql"
+queries = "rpcql/queries"
+
+[codegen]
+lang = "go"
+# driver = "rpcql-sqlite" # default for go + sqlite
+# out = "internal/rpcql"  # default for go (one subpackage per module)

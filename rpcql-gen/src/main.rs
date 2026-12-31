@@ -1,5 +1,6 @@
 mod backend;
 mod config;
+mod go;
 mod interface;
 mod rust;
 
@@ -17,6 +18,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, ValueEnum)]
 enum LangArg {
     Rust,
+    Go,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -83,6 +85,10 @@ struct Cli {
     /// Override the generated client struct/class name.
     #[arg(long = "client-name")]
     client_name: Option<String>,
+
+    /// Override the generated Go package name (defaults to sanitized module name).
+    #[arg(long = "package-name")]
+    package_name: Option<String>,
 
     /// Module name (defaults to source file stem; passed through to `rpcqlc --module-name`).
     #[arg(long = "module-name")]
@@ -174,6 +180,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let backend: &dyn LanguageBackend = match cli.lang {
         LangArg::Rust => &rust::RustBackend,
+        LangArg::Go => &go::GoBackend,
     };
     let driver = match &cli.driver {
         Some(d) => d.as_str(),
@@ -197,6 +204,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let ctx = GenContext {
         module_name,
         client_name_override: cli.client_name.as_deref(),
+        package_name_override: cli.package_name.as_deref(),
         interface: &interface,
         module_json: module_json.as_deref(),
         driver,

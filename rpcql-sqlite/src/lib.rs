@@ -1,4 +1,5 @@
 pub mod dialect;
+pub mod ffi;
 pub mod runtime;
 pub mod sql;
 

@@ -26,24 +26,28 @@ impl Dialect {
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
     Rust,
+    Go,
 }
 
 impl Lang {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rust => "rust",
+            Self::Go => "go",
         }
     }
 
     pub fn file_extension(self) -> &'static str {
         match self {
             Self::Rust => "rs",
+            Self::Go => "go",
         }
     }
 
     pub fn default_out_dir(self) -> &'static str {
         match self {
             Self::Rust => "src/rpcql",
+            Self::Go => "internal/rpcql",
         }
     }
 }
@@ -85,6 +89,7 @@ pub struct CodegenConfig {
     pub driver: Option<String>,
     pub out: Option<PathBuf>,
     pub rust: RustCodegenConfig,
+    pub go: GoCodegenConfig,
 }
 
 impl Default for CodegenConfig {
@@ -94,6 +99,7 @@ impl Default for CodegenConfig {
             driver: None,
             out: None,
             rust: RustCodegenConfig::default(),
+            go: GoCodegenConfig::default(),
         }
     }
 }
@@ -111,13 +117,24 @@ impl CodegenConfig {
 pub struct RustCodegenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
-    pub postgres: RustDialectConfig,
-    pub sqlite: RustDialectConfig,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct RustDialectConfig {
+pub struct GoCodegenConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DialectTypesConfig {
     pub types: BTreeMap<String, String>,
 }
 
@@ -125,12 +142,14 @@ pub struct RustDialectConfig {
 #[derive(Serialize)]
 struct GenToolConfig<'a> {
     rust: &'a RustCodegenConfig,
+    go: &'a GoCodegenConfig,
 }
 
 impl ProjectConfig {
     pub fn render_gen_config(&self) -> Result<String, String> {
         let cfg = GenToolConfig {
             rust: &self.codegen.rust,
+            go: &self.codegen.go,
         };
         toml::to_string(&cfg)
             .map_err(|e| format!("failed to serialize codegen config: {e}"))
@@ -220,6 +239,10 @@ pub fn render_init_template(
                 "# driver = \"tokio-postgres\" # options: tokio-postgres, postgres, sqlx".to_string()
             }
             (Lang::Rust, Dialect::Sqlite) => "# driver = \"rusqlite\"".to_string(),
+            (Lang::Go, Dialect::Postgres) => {
+                "# driver = \"pgx\" # options: pgx, database-sql".to_string()
+            }
+            (Lang::Go, Dialect::Sqlite) => "# driver = \"rpcql-sqlite\"".to_string(),
         },
     };
     let postgres_section = match dialect {
@@ -232,9 +255,11 @@ versioned = true
         Dialect::Sqlite => "",
     };
 
-    let example_type = match dialect {
-        Dialect::Postgres => "uuid = \"uuid::Uuid\"",
-        Dialect::Sqlite => "blob = \"bytes::Bytes\"",
+    let example_type = match (lang, dialect) {
+        (Lang::Rust, Dialect::Postgres) => "uuid = \"uuid::Uuid\"",
+        (Lang::Rust, Dialect::Sqlite) => "blob = \"bytes::Bytes\"",
+        (Lang::Go, Dialect::Postgres) => "uuid = \"github.com/google/uuid.UUID\"",
+        (Lang::Go, Dialect::Sqlite) => "text = \"string\"",
     };
 
     format!(
@@ -248,10 +273,10 @@ lang = \"{lang}\"
 {driver_line}
 # out = \"{default_out}\"
 
-# Optional Rust-specific settings (forwarded to rpcql-gen):
-# [codegen.rust]
+# Optional language-specific settings (forwarded to rpcql-gen):
+# [codegen.{lang}]
 # client_name = \"MyClient\"
-# [codegen.rust.{dialect}.types]
+# [codegen.{lang}.{dialect}.types]
 # {example_type}
 ",
         dialect = dialect.as_str(),

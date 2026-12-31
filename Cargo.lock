@@ -522,6 +522,7 @@ dependencies = [
  "rpcql-core",
  "rpcql-interp",
  "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

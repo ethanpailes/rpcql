@@ -4,6 +4,7 @@ use crate::interface::InterfaceSchema;
 pub struct GenContext<'a> {
     pub module_name: &'a str,
     pub client_name_override: Option<&'a str>,
+    pub package_name_override: Option<&'a str>,
     pub interface: &'a InterfaceSchema,
     /// Raw `.rpcqlc` JSON (used by embedded backends like SQLite).
     pub module_json: Option<&'a str>,

@@ -237,6 +237,10 @@ impl<'a> SqliteRunner<'a> {
         }
     }
 
+    pub(crate) fn mark_verified_hash(&self, hash: &str) {
+        self.verified_hashes.borrow_mut().insert(hash.to_string());
+    }
+
     fn ensure_verified(&self, module: &CompiledModule) -> Result<(), SqliteError> {
         check_module_header(module)?;
         let hash = module

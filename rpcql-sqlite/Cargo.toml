@@ -3,10 +3,14 @@ name = "rpcql-sqlite"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
 [dependencies]
 rpcql-core = { path = "../rpcql-core" }
 rpcql-interp = { path = "../rpcql-interp" }
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 rpcql-compiler = { path = "../rpcql-compiler" }

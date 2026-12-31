@@ -7,6 +7,23 @@ use std::path::Path;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub rust: RustConfig,
+    pub go: GoConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoConfig {
+    pub client_name: Option<String>,
+    pub package_name: Option<String>,
+    pub postgres: DialectTypesConfig,
+    pub sqlite: DialectTypesConfig,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DialectTypesConfig {
+    /// Overrides mapping lowercase `rpcql` scalar names to target-language type paths.
+    pub types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -82,6 +99,45 @@ impl Config {
             "real" => Ok("f64"),
             "text" => Ok("String"),
             "blob" => Ok("Vec<u8>"),
+            other => Err(format!("unsupported SQLite scalar type `{other}`")),
+        }
+    }
+
+    /// Resolves a PostgreSQL `rpcql` scalar type to its configured Go type path.
+    pub fn go_pg_scalar<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some(custom) = self.go.postgres.types.get(name) {
+            return custom.as_str();
+        }
+        match name {
+            "bool" => "bool",
+            "int" => "int64",
+            "float8" => "float64",
+            "text" => "string",
+            "bytea" => "[]byte",
+            "uuid" => "string",
+            "numeric" => "string",
+            "timestamp" => "string",
+            "timestamptz" => "string",
+            "date" => "string",
+            "time" => "string",
+            "interval" => "string",
+            "json" | "jsonb" => "encoding/json.RawMessage",
+            "inet" => "string",
+            _ => "string",
+        }
+    }
+
+    /// Resolves a SQLite `rpcql` scalar type to its configured Go type path.
+    pub fn go_sqlite_scalar<'a>(&'a self, name: &'a str) -> Result<&'a str, String> {
+        if let Some(custom) = self.go.sqlite.types.get(name) {
+            return Ok(custom.as_str());
+        }
+        match name {
+            "bool" => Ok("bool"),
+            "int" => Ok("int64"),
+            "real" => Ok("float64"),
+            "text" => Ok("string"),
+            "blob" => Ok("[]byte"),
             other => Err(format!("unsupported SQLite scalar type `{other}`")),
         }
     }
