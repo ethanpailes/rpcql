@@ -183,6 +183,7 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
                 .get(&p.text_document_position.text_document.uri)
                 .and_then(|d| {
                     features::references(
+                        state,
                         d,
                         p.text_document_position.position,
                         p.context.include_declaration,
@@ -226,7 +227,12 @@ fn dispatch_request(state: &WorldState, req: Request) -> Response {
             let Some(doc) = state.get(&p.text_document_position.text_document.uri) else {
                 return ok_resp(id, Option::<lsp_types::WorkspaceEdit>::None);
             };
-            return match features::rename(doc, p.text_document_position.position, &p.new_name) {
+            return match features::rename(
+                state,
+                doc,
+                p.text_document_position.position,
+                &p.new_name,
+            ) {
                 Ok(edit) => ok_resp(id, edit),
                 Err(msg) => err_resp(id, ErrorCode::InvalidParams, msg),
             };

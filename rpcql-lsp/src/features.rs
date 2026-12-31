@@ -1,4 +1,4 @@
-use crate::state::Document;
+use crate::state::{DocRef, Document, WorldState};
 use crate::util::{
     BUILTINS, KEYWORDS, MOD_OPS, REL_OPS, builtin_info, is_valid_ident, path_to_uri, pos_to_offset,
     ranges_overlap, rel_op_info, span_to_range,
@@ -468,23 +468,79 @@ fn imported_table_names(doc: &Document) -> Vec<String> {
     }
 }
 
-pub fn references(doc: &Document, pos: Position, include_declaration: bool) -> Option<Vec<Location>> {
-    let (_, sym) = lookup_symbol_at_pos(doc, pos)?;
+fn is_file_local(kind: SymbolKind) -> bool {
+    matches!(
+        kind,
+        SymbolKind::Local | SymbolKind::RowParam | SymbolKind::TypeParam
+    )
+}
+
+fn shorthand_matches_field(doc: &Document, sh: &ShorthandSite, sym: &Symbol) -> bool {
+    if sym.kind != SymbolKind::StructField || sh.field_name != sym.name {
+        return false;
+    }
+    let Some(owner) = sym.owner.as_deref() else {
+        return false;
+    };
+    if let Some(resolved) = doc.analysis.semantics.resolutions.get(&sh.path_last_span) {
+        resolved.kind == SymbolKind::Struct
+            && resolved.name == owner
+            && resolved.module == sym.module
+    } else {
+        sh.owner_name == owner && doc.is_defining_module(sym)
+    }
+}
+
+fn spans_for_symbol(doc: &Document, sym: &Symbol, shorthands: &[ShorthandSite]) -> Vec<Span> {
     let mut spans = doc.analysis.semantics.references_to(sym);
-    if !include_declaration {
-        if let Some(def_span) = sym.def_span {
-            spans.retain(|s| *s != def_span);
+    // Include struct-literal / struct-pattern shorthand sites when referencing a `StructField`
+    // (because `check_expr` / `check_pattern` may overwrite `resolutions[span]` with the `Local`).
+    if sym.kind == SymbolKind::StructField {
+        for sh in shorthands {
+            if shorthand_matches_field(doc, sh, sym) && !spans.contains(&sh.field_span) {
+                spans.push(sh.field_span);
+            }
         }
     }
-    Some(
-        spans
-            .into_iter()
-            .map(|span| Location {
-                uri: doc.uri.clone(),
-                range: span_to_range(&doc.line_index, &doc.text, span),
-            })
-            .collect(),
-    )
+    spans.sort_by_key(|s| (s.start, s.end));
+    spans.dedup();
+    spans
+}
+
+pub fn references(
+    state: &WorldState,
+    doc: &Document,
+    pos: Position,
+    include_declaration: bool,
+) -> Option<Vec<Location>> {
+    let (_, sym) = lookup_symbol_at_pos(doc, pos)?;
+    let docs = if is_file_local(sym.kind) {
+        vec![DocRef::Open(doc)]
+    } else {
+        state.project_documents(doc, Some(sym))
+    };
+
+    let mut locations = Vec::new();
+    for candidate in &docs {
+        let mut shorthands = Vec::new();
+        if sym.kind == SymbolKind::StructField {
+            collect_shorthands_program(&candidate.analysis.program, &mut shorthands);
+        }
+        let mut spans = spans_for_symbol(candidate, sym, &shorthands);
+        if !include_declaration
+            && candidate.is_defining_module(sym)
+            && let Some(def_span) = sym.def_span
+        {
+            spans.retain(|s| *s != def_span);
+        }
+        for span in spans {
+            locations.push(Location {
+                uri: candidate.uri.clone(),
+                range: span_to_range(&candidate.line_index, &candidate.text, span),
+            });
+        }
+    }
+    Some(locations)
 }
 
 pub fn document_highlight(doc: &Document, pos: Position) -> Option<Vec<DocumentHighlight>> {
@@ -528,72 +584,94 @@ pub fn prepare_rename(doc: &Document, pos: Position) -> Option<PrepareRenameResp
     if !is_renameable(sym) {
         return None;
     }
+    if doc.text.get(span.start..span.end) != Some(sym.name.as_str()) {
+        return None;
+    }
     Some(PrepareRenameResponse::RangeWithPlaceholder {
         range: span_to_range(&doc.line_index, &doc.text, span),
         placeholder: sym.name.clone(),
     })
 }
 
-pub fn rename(doc: &Document, pos: Position, new_name: &str) -> Result<Option<WorkspaceEdit>, String> {
+pub fn rename(
+    state: &WorldState,
+    doc: &Document,
+    pos: Position,
+    new_name: &str,
+) -> Result<Option<WorkspaceEdit>, String> {
     if !is_valid_ident(new_name) {
         return Err(format!("`{new_name}` is not a valid rpcql identifier"));
     }
-    let Some((_, sym)) = lookup_symbol_at_pos(doc, pos) else {
+    let Some((span, sym)) = lookup_symbol_at_pos(doc, pos) else {
         return Ok(None);
     };
     if !is_renameable(sym) {
         return Err(format!("cannot rename `{}` ({:?})", sym.name, sym.kind));
     }
-
-    let mut shorthands: Vec<(Span, Option<String>, String)> = Vec::new();
-    collect_shorthands_program(&doc.analysis.program, &mut shorthands);
-
-    let mut spans = doc.analysis.semantics.references_to(sym);
-    // Include struct-literal / struct-pattern shorthand sites when renaming a `StructField`
-    // (because `check_expr` / `check_pattern` may overwrite `resolutions[span]` with the `Local`).
-    if sym.kind == SymbolKind::StructField {
-        if let Some(owner) = &sym.owner {
-            for (sh_span, sh_owner, sh_name) in &shorthands {
-                if sh_name == &sym.name && sh_owner.as_deref() == Some(owner.as_str()) {
-                    if !spans.contains(sh_span) {
-                        spans.push(*sh_span);
-                    }
-                }
-            }
-        }
+    if doc.text.get(span.start..span.end) != Some(sym.name.as_str()) {
+        return Err(format!(
+            "cannot rename `{}` through an import alias; rename the original symbol instead",
+            sym.name
+        ));
     }
 
-    let shorthand_spans: BTreeSet<(usize, usize)> =
-        shorthands.iter().map(|(s, _, _)| (s.start, s.end)).collect();
-
-    let mut edits = Vec::with_capacity(spans.len());
-    for span in spans {
-        let is_sh = shorthand_spans.contains(&(span.start, span.end));
-        let new_text = if is_sh && sym.kind == SymbolKind::Local {
-            format!("{}: {new_name}", sym.name)
-        } else if is_sh && sym.kind == SymbolKind::StructField {
-            format!("{new_name}: {}", sym.name)
-        } else {
-            new_name.to_string()
-        };
-        edits.push(TextEdit {
-            range: span_to_range(&doc.line_index, &doc.text, span),
-            new_text,
-        });
-    }
+    let docs = if is_file_local(sym.kind) {
+        vec![DocRef::Open(doc)]
+    } else {
+        state.project_documents(doc, Some(sym))
+    };
 
     let mut changes = HashMap::new();
-    changes.insert(doc.uri.clone(), edits);
+    for candidate in &docs {
+        let mut shorthands = Vec::new();
+        if matches!(sym.kind, SymbolKind::Local | SymbolKind::StructField) {
+            collect_shorthands_program(&candidate.analysis.program, &mut shorthands);
+        }
+        let mut spans = spans_for_symbol(candidate, sym, &shorthands);
+        // Skip local import-alias uses (e.g. `Alias` from `import m::Foo as Alias;`); the
+        // original symbol span `Foo` in the import itself still matches and is renamed.
+        spans.retain(|s| candidate.text.get(s.start..s.end) == Some(sym.name.as_str()));
+        if spans.is_empty() {
+            continue;
+        }
+
+        let shorthand_spans: BTreeSet<(usize, usize)> = shorthands
+            .iter()
+            .map(|sh| (sh.field_span.start, sh.field_span.end))
+            .collect();
+
+        let mut edits = Vec::with_capacity(spans.len());
+        for span in spans {
+            let is_sh = shorthand_spans.contains(&(span.start, span.end));
+            let new_text = if is_sh && sym.kind == SymbolKind::Local {
+                format!("{}: {new_name}", sym.name)
+            } else if is_sh && sym.kind == SymbolKind::StructField {
+                format!("{new_name}: {}", sym.name)
+            } else {
+                new_name.to_string()
+            };
+            edits.push(TextEdit {
+                range: span_to_range(&candidate.line_index, &candidate.text, span),
+                new_text,
+            });
+        }
+        changes.insert(candidate.uri.clone(), edits);
+    }
+
     Ok(Some(WorkspaceEdit {
         changes: Some(changes),
         ..WorkspaceEdit::default()
     }))
 }
 
-fn collect_shorthands_program(
-    program: &ast::Program,
-    out: &mut Vec<(Span, Option<String>, String)>,
-) {
+struct ShorthandSite {
+    field_span: Span,
+    path_last_span: Span,
+    owner_name: String,
+    field_name: String,
+}
+
+fn collect_shorthands_program(program: &ast::Program, out: &mut Vec<ShorthandSite>) {
     for item in &program.items {
         match item {
             Item::Fn(fd) => collect_shorthands_block(&fd.body, out),
@@ -604,7 +682,7 @@ fn collect_shorthands_program(
     }
 }
 
-fn collect_shorthands_block(block: &Block, out: &mut Vec<(Span, Option<String>, String)>) {
+fn collect_shorthands_block(block: &Block, out: &mut Vec<ShorthandSite>) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Let { pattern, value, .. } => {
@@ -632,15 +710,20 @@ fn collect_shorthands_block(block: &Block, out: &mut Vec<(Span, Option<String>, 
     }
 }
 
-fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<(Span, Option<String>, String)>) {
+fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<ShorthandSite>) {
     match &expr.kind {
         ExprKind::StructLit { path, fields } => {
-            let owner = Some(path.last().node.clone());
+            let last = path.last();
             for f in fields {
                 if let Some(val) = &f.value {
                     collect_shorthands_expr(val, out);
                 } else {
-                    out.push((f.name.span, owner.clone(), f.name.node.clone()));
+                    out.push(ShorthandSite {
+                        field_span: f.name.span,
+                        path_last_span: last.span,
+                        owner_name: last.node.clone(),
+                        field_name: f.name.node.clone(),
+                    });
                 }
             }
         }
@@ -724,15 +807,20 @@ fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<(Span, Option<String>, Str
     }
 }
 
-fn collect_shorthands_pattern(pat: &Pattern, out: &mut Vec<(Span, Option<String>, String)>) {
+fn collect_shorthands_pattern(pat: &Pattern, out: &mut Vec<ShorthandSite>) {
     match &pat.kind {
         PatternKind::StructOrVariant { path, fields, .. } => {
-            let owner = Some(path.last().node.clone());
+            let last = path.last();
             for f in fields {
                 if let Some(sub) = &f.pattern {
                     collect_shorthands_pattern(sub, out);
                 } else {
-                    out.push((f.name.span, owner.clone(), f.name.node.clone()));
+                    out.push(ShorthandSite {
+                        field_span: f.name.span,
+                        path_last_span: last.span,
+                        owner_name: last.node.clone(),
+                        field_name: f.name.node.clone(),
+                    });
                 }
             }
         }

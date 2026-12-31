@@ -1,13 +1,15 @@
-use crate::util::{span_to_range, uri_to_path};
+use crate::util::{path_to_uri, span_to_range, uri_to_path};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Uri};
 use rpcql::config::{Dialect as ConfigDialect, discover_config_from, load_project_file};
+use rpcql_compiler::semantics::Symbol;
 use rpcql_compiler::{AnalysisOutput, FsModuleLoader, ModuleLoader};
 use rpcql_core::{Catalog, Dialect, LineIndex, MockDialect, load_catalog_from_ddl_files};
 use rpcql_mysql::MysqlDialect;
 use rpcql_pg::PgDialect;
 use rpcql_sqlite::SqliteDialect;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -116,9 +118,32 @@ pub struct Document {
     pub catalog: Catalog,
     pub schema_path: Option<PathBuf>,
     pub schema_text: Option<String>,
+    pub entry_path: Option<PathBuf>,
     pub module_root: Option<PathBuf>,
     pub module_path: Vec<String>,
     pub project_error: Option<String>,
+}
+
+impl Document {
+    pub fn is_defining_module(&self, sym: &Symbol) -> bool {
+        self.module_path.as_slice() == sym.module.as_deref().unwrap_or(&[])
+    }
+}
+
+pub enum DocRef<'a> {
+    Open(&'a Document),
+    Loaded(Box<Document>),
+}
+
+impl Deref for DocRef<'_> {
+    type Target = Document;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Open(doc) => doc,
+            Self::Loaded(doc) => doc,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -134,6 +159,112 @@ impl WorldState {
 
     pub fn get(&self, uri: &Uri) -> Option<&Document> {
         self.documents.get(uri)
+    }
+
+    /// Returns all `.rpcql` documents in the same project (`module_root`) as `anchor`,
+    /// combining already-open in-memory buffers with closed `.rpcql` files on disk.
+    /// When `target` is provided, closed files that neither define `target` nor contain
+    /// its leaf identifier are skipped as a fast pre-filter.
+    pub fn project_documents<'a>(
+        &'a self,
+        anchor: &'a Document,
+        target: Option<&Symbol>,
+    ) -> Vec<DocRef<'a>> {
+        let Some(root) = anchor.module_root.as_deref() else {
+            return vec![DocRef::Open(anchor)];
+        };
+
+        let mut open_by_path: HashMap<PathBuf, &'a Document> = HashMap::new();
+        let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for doc in self.documents.values() {
+            if doc.module_root.as_deref() == Some(root)
+                && let Some(path) = uri_to_path(&doc.uri)
+            {
+                paths.insert(path.clone());
+                open_by_path.insert(path, doc);
+            }
+        }
+        if let Some(anchor_path) = uri_to_path(&anchor.uri) {
+            paths.insert(anchor_path.clone());
+            open_by_path.entry(anchor_path).or_insert(anchor);
+        }
+        collect_rpcql_files(root, &mut paths);
+
+        let loader = self.build_overlay_loader(Some(root), None);
+        let needle = target.map(|sym| sym.name.rsplit("::").next().unwrap_or(&sym.name));
+        let target_mod = target.map(|sym| sym.module.as_deref().unwrap_or(&[]));
+
+        let mut out = Vec::with_capacity(paths.len());
+        let mut saw_anchor = false;
+        for path in paths {
+            if let Some(&open_doc) = open_by_path.get(&path) {
+                if open_doc.uri == anchor.uri {
+                    saw_anchor = true;
+                }
+                out.push(DocRef::Open(open_doc));
+                continue;
+            }
+            let module_path =
+                compute_module_path(Some(&path), anchor.entry_path.as_deref(), Some(root));
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(needle) = needle {
+                let is_def_mod = target_mod.is_some_and(|tm| tm == module_path.as_slice());
+                if !is_def_mod && !text.contains(needle) {
+                    continue;
+                }
+            }
+            let Some(uri) = path_to_uri(&path) else {
+                continue;
+            };
+            let line_index = LineIndex::new(&text);
+            let analysis = anchor.dialect.analyze_with_loader(
+                module_path.clone(),
+                &text,
+                &loader,
+                &anchor.catalog,
+            );
+            out.push(DocRef::Loaded(Box::new(Document {
+                uri,
+                version: 0,
+                text,
+                line_index,
+                analysis,
+                dialect: anchor.dialect,
+                catalog: anchor.catalog.clone(),
+                schema_path: anchor.schema_path.clone(),
+                schema_text: anchor.schema_text.clone(),
+                entry_path: anchor.entry_path.clone(),
+                module_root: anchor.module_root.clone(),
+                module_path,
+                project_error: None,
+            })));
+        }
+        if !saw_anchor {
+            out.insert(0, DocRef::Open(anchor));
+        }
+        out
+    }
+
+    fn build_overlay_loader(
+        &self,
+        module_root: Option<&Path>,
+        extra: Option<(&Path, &str)>,
+    ) -> OverlayModuleLoader {
+        let mut open_by_path = HashMap::new();
+        for d in self.documents.values() {
+            if let Some(p) = uri_to_path(&d.uri) {
+                open_by_path.insert(p, d.text.clone());
+            }
+        }
+        if let Some((fp, text)) = extra {
+            open_by_path.insert(fp.to_path_buf(), text.to_string());
+        }
+        OverlayModuleLoader {
+            fs: module_root.map(FsModuleLoader::new),
+            open_by_path,
+        }
     }
 
     pub fn open_doc(&mut self, uri: Uri, version: i32, text: String) -> Vec<(Uri, Vec<Diagnostic>)> {
@@ -257,19 +388,10 @@ impl WorldState {
             entry_path.as_deref(),
             module_root.as_deref(),
         );
-        let mut open_by_path = HashMap::new();
-        for d in self.documents.values() {
-            if let Some(p) = uri_to_path(&d.uri) {
-                open_by_path.insert(p, d.text.clone());
-            }
-        }
-        if let Some(fp) = &file_path {
-            open_by_path.insert(fp.clone(), text.clone());
-        }
-        let loader = OverlayModuleLoader {
-            fs: module_root.as_ref().map(FsModuleLoader::new),
-            open_by_path,
-        };
+        let loader = self.build_overlay_loader(
+            module_root.as_deref(),
+            file_path.as_deref().map(|fp| (fp, text.as_str())),
+        );
         let line_index = LineIndex::new(&text);
         let analysis =
             dialect.analyze_with_loader(module_path.clone(), &text, &loader, &catalog);
@@ -283,6 +405,7 @@ impl WorldState {
             catalog,
             schema_path,
             schema_text,
+            entry_path,
             module_root,
             module_path,
             project_error,
@@ -408,6 +531,26 @@ fn load_project_entry(config_path: &Path, prev: Option<&ProjectEntry>) -> Projec
                     load_error: Some(err),
                 },
             }
+        }
+    }
+}
+
+fn collect_rpcql_files(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || matches!(name, "target" | "node_modules") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_rpcql_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rpcql") {
+            out.insert(path);
         }
     }
 }

@@ -1650,7 +1650,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         for (_, qd) in &query_decls {
             let sig = self.queries[&qd.name.node].clone();
             let (sq, ret_ty) = self.check_query(qd, &sig);
-            query_spans.insert(qd.name.node.clone(), qd.span);
+            query_spans.insert(qd.name.node.clone(), qd.name.span);
             queries.push(sq);
             query_ret_tys.push((ret_ty, qd.span));
         }
@@ -1661,7 +1661,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
         for (_, md) in &modify_decls {
             let sig = self.modifications[&md.name.node].clone();
             let (sm, ret_ty) = self.check_modify(md, &sig);
-            mod_spans.insert(md.name.node.clone(), md.span);
+            mod_spans.insert(md.name.node.clone(), md.name.span);
             modifications.push(sm);
             mod_ret_tys.push((ret_ty, md.span));
         }

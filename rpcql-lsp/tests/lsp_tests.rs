@@ -509,3 +509,214 @@ query list_users(min_id: int) {
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn cross_file_references_and_rename_include_closed_files_and_respect_aliases() {
+    let proj = TempProject::new("cross_file");
+    proj.write(
+        "rpcql.toml",
+        "dialect = \"sqlite\"\nschema = \"schema.sql\"\nentry = \"rpcql/queries.rpcql\"\n",
+    );
+    proj.write(
+        "schema.sql",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n",
+    );
+
+    let common_src = "\
+struct Filter {
+    min_id: int,
+}
+
+fn bump(n: int) {
+    n + 1
+}
+
+query list_filtered(filter: Filter) {
+    let cut = bump(filter.min_id);
+    schema::users.filter(\\u -> u.id >= cut).map(\\u -> { id: u.id })
+}
+";
+    // Kept closed on disk during the test to verify disk scanning + overlay loading.
+    let queries_src = "\
+import common::Filter as UserFilter;
+import common::list_filtered;
+
+query wrapped(min_id: int) {
+    let f = UserFilter { min_id };
+    let cut = common::bump(f.min_id);
+    schema::users.filter(\\u -> u.id >= cut).map(\\u -> { id: u.id, name: u.name })
+}
+";
+    // Separate module with an identically named struct `Filter` (must NOT be touched).
+    let other_src = "\
+struct Filter {
+    min_id: int,
+}
+
+fn make_other(min_id: int) {
+    Filter { min_id }
+}
+";
+
+    let common_path = proj.write("rpcql/common.rpcql", common_src);
+    let queries_path = proj.write("rpcql/queries.rpcql", queries_src);
+    let other_path = proj.write("rpcql/sub/other.rpcql", other_src);
+
+    let common_uri = path_to_uri(&common_path).unwrap();
+    let queries_uri = path_to_uri(&queries_path).unwrap();
+    let other_uri = path_to_uri(&other_path).unwrap();
+
+    let (server_conn, client_conn) = Connection::memory();
+    let handle = thread::spawn(move || rpcql_lsp::run_loop(&server_conn).unwrap());
+
+    // Open only `common.rpcql`.
+    client_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            DidOpenTextDocument::METHOD.to_string(),
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: common_uri.clone(),
+                    language_id: "rpcql".to_string(),
+                    version: 1,
+                    text: common_src.to_string(),
+                },
+            },
+        )))
+        .unwrap();
+    let diags = recv_diagnostics(&client_conn);
+    assert!(diags.diagnostics.is_empty(), "diags: {:?}", diags.diagnostics);
+
+    // References to `bump` include `common.rpcql` (def + call) and closed `queries.rpcql` (call).
+    let bump_refs: Vec<Location> = send_req::<References>(
+        &client_conn,
+        1,
+        ReferenceParams {
+            text_document_position: td_pos(&common_uri, pos_of(common_src, "fn bump", 4)),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: ReferenceContext {
+                include_declaration: true,
+            },
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bump_refs.iter().filter(|l| l.uri == common_uri).count(),
+        2,
+        "{bump_refs:?}"
+    );
+    assert_eq!(
+        bump_refs.iter().filter(|l| l.uri == queries_uri).count(),
+        1,
+        "{bump_refs:?}"
+    );
+
+    // Excluding declaration drops only the def in `common.rpcql`.
+    let bump_refs_no_decl: Vec<Location> = send_req::<References>(
+        &client_conn,
+        2,
+        ReferenceParams {
+            text_document_position: td_pos(&common_uri, pos_of(common_src, "fn bump", 4)),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: ReferenceContext {
+                include_declaration: false,
+            },
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bump_refs_no_decl.len(), 2, "{bump_refs_no_decl:?}");
+
+    // Rename `common::Filter` -> `Criteria`: updates `common.rpcql` (def + param type)
+    // and `import common::Filter as UserFilter;` in `queries.rpcql`, while leaving the local
+    // alias `UserFilter` and unrelated `sub::other::Filter` untouched.
+    let filter_edit: WorkspaceEdit = send_req::<Rename>(
+        &client_conn,
+        3,
+        RenameParams {
+            text_document_position: td_pos(&common_uri, pos_of(common_src, "struct Filter", 8)),
+            new_name: "Criteria".to_string(),
+            work_done_progress_params: Default::default(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let changes = filter_edit.changes.unwrap();
+    assert_eq!(changes.get(&common_uri).map(Vec::len), Some(2), "{changes:?}");
+    assert_eq!(changes.get(&queries_uri).map(Vec::len), Some(1), "{changes:?}");
+    assert!(!changes.contains_key(&other_uri), "{changes:?}");
+
+    // Rename `common::Filter.min_id` -> `lower_bound`: updates `common.rpcql`, expands
+    // `UserFilter { min_id }` -> `UserFilter { lower_bound: min_id }` and updates `f.min_id`
+    // in `queries.rpcql`, and leaves `sub::other::Filter.min_id` untouched.
+    let field_edit: WorkspaceEdit = send_req::<Rename>(
+        &client_conn,
+        4,
+        RenameParams {
+            text_document_position: td_pos(&common_uri, pos_of(common_src, "min_id: int", 2)),
+            new_name: "lower_bound".to_string(),
+            work_done_progress_params: Default::default(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let fchanges = field_edit.changes.unwrap();
+    assert_eq!(fchanges.get(&common_uri).map(Vec::len), Some(2), "{fchanges:?}");
+    let q_edits = fchanges.get(&queries_uri).expect("expected edits in queries.rpcql");
+    assert_eq!(q_edits.len(), 2, "{q_edits:?}");
+    assert!(
+        q_edits.iter().any(|e| e.new_text == "lower_bound: min_id"),
+        "expected shorthand expansion, got {q_edits:?}"
+    );
+    assert!(
+        q_edits.iter().any(|e| e.new_text == "lower_bound"),
+        "expected field access rename, got {q_edits:?}"
+    );
+    assert!(!fchanges.contains_key(&other_uri), "{fchanges:?}");
+
+    // Rename `list_filtered` (exported query) also updates `import common::list_filtered;`.
+    let q_edit: WorkspaceEdit = send_req::<Rename>(
+        &client_conn,
+        5,
+        RenameParams {
+            text_document_position: td_pos(&common_uri, pos_of(common_src, "query list_filtered", 7)),
+            new_name: "fetch_filtered".to_string(),
+            work_done_progress_params: Default::default(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let qchanges = q_edit.changes.unwrap();
+    assert_eq!(qchanges.get(&common_uri).map(Vec::len), Some(1), "{qchanges:?}");
+    assert_eq!(qchanges.get(&queries_uri).map(Vec::len), Some(1), "{qchanges:?}");
+
+    // References on `schema::users` span both `common.rpcql` and closed `queries.rpcql`.
+    let table_refs: Vec<Location> = send_req::<References>(
+        &client_conn,
+        6,
+        ReferenceParams {
+            text_document_position: td_pos(&common_uri, pos_of(common_src, "schema::users", 9)),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: ReferenceContext {
+                include_declaration: true,
+            },
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(table_refs.len(), 2, "{table_refs:?}");
+
+    let _: () = send_req::<Shutdown>(&client_conn, 99, ()).unwrap();
+    client_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            Exit::METHOD.to_string(),
+            (),
+        )))
+        .unwrap();
+    handle.join().unwrap();
+}
