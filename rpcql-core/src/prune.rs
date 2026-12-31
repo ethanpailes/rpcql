@@ -139,6 +139,26 @@ pub fn compute_needed_cols(
                     }
                 }
             }
+            RelNodeKind::Window {
+                input,
+                row,
+                partition_by,
+                order_by,
+                proj,
+                ..
+            } => {
+                let fields = expand_record(proj)?;
+                let req = needed.entry(*input).or_default();
+                req.extend(partition_by.iter().cloned());
+                for sk in order_by {
+                    req.insert(sk.field.clone());
+                }
+                for (k, expr) in &fields {
+                    if out.contains(k) {
+                        collect_scalar_cols(expr, *row, req);
+                    }
+                }
+            }
             RelNodeKind::Join {
                 left,
                 right,
@@ -237,7 +257,9 @@ fn collect_scalar_cols(s: &ScalarIr, target_row: RowId, out: &mut BTreeSet<Strin
             collect_scalar_cols(then_expr, target_row, out);
             collect_scalar_cols(else_expr, target_row, out);
         }
-        ScalarIrKind::HostCall { args, .. } | ScalarIrKind::CallbackCall { args, .. } => {
+        ScalarIrKind::HostCall { args, .. }
+        | ScalarIrKind::CallbackCall { args, .. }
+        | ScalarIrKind::WindowCall { args, .. } => {
             for a in args {
                 collect_scalar_cols(a, target_row, out);
             }

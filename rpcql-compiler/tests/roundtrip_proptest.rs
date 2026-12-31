@@ -686,7 +686,8 @@ fn arb_rel_op(depth: usize) -> BoxedStrategy<RelOpCall> {
             dir,
             unknowns,
             span: z(),
-        });
+        })
+        .boxed();
     prop_oneof![
         (prop::collection::vec(arb_ident(), 1..=2), arb_cb()).prop_map(|(keys, proj)| {
             RelOpCall::GroupBy {
@@ -696,6 +697,38 @@ fn arb_rel_op(depth: usize) -> BoxedStrategy<RelOpCall> {
             }
         }),
         arb_cb().prop_map(|proj| RelOpCall::Aggregate { proj, span: z() }),
+        (
+            prop::collection::vec(arb_ident(), 0..=2),
+            prop::collection::vec(sort_key.clone(), 0..=2),
+            prop::option::of((
+                prop_oneof![
+                    Just(rpcql_core::WindowFrameMode::Rows),
+                    Just(rpcql_core::WindowFrameMode::Range),
+                ],
+                prop_oneof![
+                    Just(rpcql_core::WindowFrameBound::UnboundedPreceding),
+                    (1u64..=10).prop_map(rpcql_core::WindowFrameBound::Preceding),
+                    Just(rpcql_core::WindowFrameBound::CurrentRow),
+                    (1u64..=10).prop_map(rpcql_core::WindowFrameBound::Following),
+                ],
+                prop_oneof![
+                    (1u64..=10).prop_map(rpcql_core::WindowFrameBound::Preceding),
+                    Just(rpcql_core::WindowFrameBound::CurrentRow),
+                    (1u64..=10).prop_map(rpcql_core::WindowFrameBound::Following),
+                    Just(rpcql_core::WindowFrameBound::UnboundedFollowing),
+                ],
+            )),
+            arb_cb(),
+        )
+            .prop_map(|(partition_by, order_by, frame, proj)| RelOpCall::Window {
+                partition_by,
+                order_by,
+                frame: frame.map(|(mode, start, end)| {
+                    rpcql_core::Spanned::new(rpcql_core::WindowFrame { mode, start, end }, z())
+                }),
+                proj,
+                span: z(),
+            }),
         prop::collection::vec(sort_key, 1..=2).prop_map(|keys| RelOpCall::Sort { keys, span: z() }),
         (
             prop::collection::vec(arb_ident(), 0..=2),

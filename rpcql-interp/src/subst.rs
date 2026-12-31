@@ -50,7 +50,9 @@ impl AstBudget {
                 self.count_scalar(then_expr)?;
                 self.count_scalar(else_expr)
             }
-            ScalarIrKind::HostCall { args, .. } | ScalarIrKind::CallbackCall { args, .. } => {
+            ScalarIrKind::HostCall { args, .. }
+            | ScalarIrKind::CallbackCall { args, .. }
+            | ScalarIrKind::WindowCall { args, .. } => {
                 for a in args {
                     self.count_scalar(a)?;
                 }
@@ -170,6 +172,13 @@ pub fn subst_scalar(
         },
         ScalarIrKind::HostCall { name, args } => ScalarIrKind::HostCall {
             name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_scalar(a, subst, budget))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+        ScalarIrKind::WindowCall { kind, args } => ScalarIrKind::WindowCall {
+            kind: *kind,
             args: args
                 .iter()
                 .map(|a| subst_scalar(a, subst, budget))

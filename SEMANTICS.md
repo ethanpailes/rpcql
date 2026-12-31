@@ -500,6 +500,28 @@ q.aggregate(\r -> proj)
   - **Empty input**: If `q` is empty, produces **1 row** (e.g. `count()` yields `0`; `sum`/`avg`/`min`/`max` yield `unknown`), matching SQL `SELECT agg(...) FROM empty`.
 - **Order**: Reset to **unordered** (trivially 1 row).
 
+### 6.6b `window`
+
+```text
+q.window(partition(:k1, ...), sort(:s1 desc, ...), rows(..=@), \r -> proj)
+```
+Each of `partition(...)`, `sort(...)`, and `rows(...)` / `range(...)` is optional (at most one of each, in any order) before the inline `query_callback` literal `\r -> proj`. `partition`, `sort`, `rows`, and `range` are contextual identifiers inside `window(...)`.
+
+- **Type**: `q: rel R`. `proj` must produce a record type `S` $\implies$ `rel S`. Unlike `group_by`, all columns of `r` remain directly accessible. Returning a record update `r { ... }` preserves the input's `Implicit`/`Explicit` projection shape; returning a record literal `{ ... }` produces an `Explicit` shape.
+- **Window frame bounds** (`rows` / `range` with `@`-relative inclusive `..=`):
+  - Omitted start $\implies$ `UNBOUNDED PRECEDING`; omitted end $\implies$ `UNBOUNDED FOLLOWING`.
+  - `@` $\implies$ `CURRENT ROW`; `@-N` $\implies$ `N PRECEDING`; `@+N` $\implies$ `N FOLLOWING` (non-negative integer literal; `@-0` and `@+0` normalize to `CURRENT ROW`).
+  - Examples: `rows(..=@)` (running up to current row), `rows(..=@-1)` (strictly prior rows), `rows(@..=)` (current row to end), `rows(@-2..=@+2)` (5-row sliding window), `rows(..=)` (entire partition).
+  - Reversed frames where start follows end (e.g. `rows(@-1..=@-3)` or `rows(@..=@-1)`) are a compile-time error.
+  - `range` frames with an explicit offset (`@-N` / `@+N`) require a single numeric `sort(...)` key.
+  - When omitted, SQL's default frame applies: the entire partition when `sort(...)` is absent, or `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` when `sort(...)` is present.
+- **Allowed functions**:
+  - Standard aggregates (`count`, `sum`, `avg`, `min`, `max`) and dialect custom aggregates work without requiring `sort(...)`. (`count_distinct` is rejected inside `window`.)
+  - Order-sensitive window functions **require** a `sort(...)` clause: `row_number() -> int`, `rank() -> int`, `dense_rank() -> int`, `ntile(n: int) -> int`, `percent_rank() -> float`, `cume_dist() -> float`, `lag(x [, offset [, default]])`, `lead(x [, offset [, default]])`, `first_value(x) -> Maybe<T>`, `last_value(x) -> Maybe<T>`, `nth_value(x, n: int) -> Maybe<T>`.
+  - `lag` and `lead` return `Maybe<T>` unless both `x` and `default` are non-`Maybe`, in which case they return `T`.
+  - Nesting window or aggregate calls inside another window or aggregate call (e.g. `sum(row_number())`, `lag(sum(x), 1)`) is a compile-time error; chain `.window(...).window(...)` instead.
+- **Order**: Preserves no guaranteed output order; follow with `.sort(...)` if a specific final row order is needed.
+
 ### 6.7 `sort`
 
 ```text

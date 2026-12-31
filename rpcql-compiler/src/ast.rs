@@ -479,6 +479,13 @@ pub enum RelOpCall {
         proj: QueryCallback,
         span: Span,
     },
+    Window {
+        partition_by: Vec<Ident>,
+        order_by: Vec<SortKey>,
+        frame: Option<Spanned<rpcql_core::WindowFrame>>,
+        proj: QueryCallback,
+        span: Span,
+    },
     Sort {
         keys: Vec<SortKey>,
         span: Span,

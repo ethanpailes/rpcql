@@ -414,3 +414,36 @@ query maybe_none(flag: bool) {
     assert!(empty_plan.queries.is_empty());
     assert_eq!(empty_plan.materialize("maybe_none", vec![]).unwrap(), serde_json::Value::Null);
 }
+
+#[test]
+fn lowers_window_functions_and_range_offset_order_by_for_mysql() {
+    let ddl = "CREATE TABLE sales (id BIGINT PRIMARY KEY, grp VARCHAR(32) NOT NULL, day BIGINT NOT NULL, amount BIGINT NOT NULL);";
+    let catalog = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+query q() {
+    schema::sales
+        .window(partition(:grp), sort(:day desc unknowns_last), rows(..=@-1), \s -> s {
+            rn: row_number(),
+            prior: sum(s.amount),
+        })
+        .window(sort(:day asc), range(@-7..=@), \s -> {
+            id: s.id,
+            rn: s.rn,
+            prior: s.prior,
+            rolling: sum(s.amount),
+        })
+}
+"#;
+    let compiled = rpcql_compiler::compile(src, &catalog, &MysqlDialect).unwrap();
+    let plan = MysqlPlanner::new()
+        .plan_query_json(&compiled.module, "q", &json!([]))
+        .unwrap();
+    assert!(plan.sql.contains("IS NULL) ASC"), "{}", plan.sql);
+    assert!(plan.sql.contains("ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"), "{}", plan.sql);
+    assert!(plan.sql.contains("ASC RANGE BETWEEN 7 PRECEDING AND CURRENT ROW"), "{}", plan.sql);
+    // Offset RANGE frame must not include a second `(col IS NULL)` sort expression.
+    let range_idx = plan.sql.find("RANGE BETWEEN").unwrap();
+    let before_range = &plan.sql[..range_idx];
+    let last_order = before_range.rfind("ORDER BY ").unwrap();
+    assert!(!before_range[last_order..].contains("IS NULL"), "{}", &before_range[last_order..]);
+}

@@ -942,3 +942,113 @@ query dashboard(id: int, tag_kind: int) -> Dashboard {
         serde_json::json!({ "Pair": [1, "hi"] })
     );
 }
+
+#[test]
+fn sqlite_window_functions_and_frames_end_to_end() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let ddl = r#"
+CREATE TABLE sales (
+    id INTEGER PRIMARY KEY,
+    grp TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    amount INTEGER NOT NULL
+);
+"#;
+    conn.execute_batch(ddl).unwrap();
+    conn.execute_batch(
+        r#"
+INSERT INTO sales (id, grp, day, amount) VALUES
+    (1, 'a', 1, 10),
+    (2, 'a', 1, 20),
+    (3, 'a', 2, 30),
+    (4, 'b', 1, 100),
+    (5, 'b', 2, 50);
+"#,
+    )
+    .unwrap();
+    let cat = SqliteDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+query top_per_group() {
+    schema::sales
+        .window(partition(:grp), sort(:amount desc, :id asc), \s -> s { rn: row_number() })
+        .filter(\s -> s.rn == 1)
+        .sort(:grp asc)
+        .map(\s -> { id: s.id, grp: s.grp, amount: s.amount })
+}
+
+query rows_vs_range_on_ties() {
+    schema::sales
+        .filter(\s -> s.grp == "a")
+        .window(sort(:day asc), rows(..=@), \s -> s { rows_sum: sum(s.amount) })
+        .window(sort(:day asc), range(..=@), \s -> s { range_sum: sum(s.amount) })
+        .window(sort(:day asc, :id asc), rows(..=@-1), \s -> s { prior_sum: sum(s.amount) })
+        .window(sort(:day asc, :id asc), rows(@-1..=@+1), \s -> s { slide_sum: sum(s.amount) })
+        .sort(:id asc)
+        .map(\s -> {
+            id: s.id,
+            rows_sum: s.rows_sum,
+            range_sum: s.range_sum,
+            prior_sum: s.prior_sum,
+            slide_sum: s.slide_sum,
+        })
+}
+
+query navigation_and_ranking() {
+    schema::sales
+        .filter(\s -> s.grp == "a")
+        .window(sort(:day asc, :id asc), rows(@..=), \s -> {
+            id: s.id,
+            prev: lag(s.amount, 1, 0),
+            next: lead(s.amount, 1),
+            last_amt: last_value(s.amount),
+            first_amt: first_value(s.amount),
+        })
+        .sort(:id asc)
+}
+
+query grand_total_no_sort() {
+    schema::sales
+        .window(\s -> { id: s.id, total: sum(s.amount) })
+        .sort(:id asc)
+        .limit(1)
+}
+"#;
+    let compiled = compile(src, &cat, &SqliteDialect).unwrap_or_else(|errs| {
+        panic!(
+            "compile failed:\n{}",
+            errs.iter().map(|e| e.format(src)).collect::<Vec<_>>().join("\n")
+        )
+    });
+    let runner = SqliteRunner::new(&conn);
+
+    assert_eq!(
+        runner.execute_value(&compiled.module, "top_per_group", vec![]).unwrap(),
+        serde_json::json!([
+            { "id": 3, "grp": "a", "amount": 30 },
+            { "id": 4, "grp": "b", "amount": 100 }
+        ])
+    );
+
+    assert_eq!(
+        runner.execute_value(&compiled.module, "rows_vs_range_on_ties", vec![]).unwrap(),
+        serde_json::json!([
+            { "id": 1, "rows_sum": 10, "range_sum": 30, "prior_sum": null, "slide_sum": 30 },
+            { "id": 2, "rows_sum": 30, "range_sum": 30, "prior_sum": 10, "slide_sum": 60 },
+            { "id": 3, "rows_sum": 60, "range_sum": 60, "prior_sum": 30, "slide_sum": 50 }
+        ])
+    );
+
+    assert_eq!(
+        runner.execute_value(&compiled.module, "navigation_and_ranking", vec![]).unwrap(),
+        serde_json::json!([
+            { "id": 1, "prev": 0, "next": 20, "last_amt": 30, "first_amt": 10 },
+            { "id": 2, "prev": 10, "next": 30, "last_amt": 30, "first_amt": 20 },
+            { "id": 3, "prev": 20, "next": null, "last_amt": 30, "first_amt": 30 }
+        ])
+    );
+
+    assert_eq!(
+        runner.execute_value(&compiled.module, "grand_total_no_sort", vec![]).unwrap(),
+        serde_json::json!([{ "id": 1, "total": 210 }])
+    );
+}

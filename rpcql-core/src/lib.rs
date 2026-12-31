@@ -28,7 +28,7 @@ pub use ir::{
     ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamValue, PathStep, PatternIr,
     QueryCallbackIr, QueryParamIr, RelGraph,
     RelNode, RelNodeKind, RelOpIr, ReturningClause, ScalarIr, ScalarIrKind, ScriptFn, ScriptMod,
-    ScriptQuery, SortKeyIr, StmtIr,
+    ScriptQuery, SortKeyIr, StmtIr, WindowFnKind, WindowFrame, WindowFrameBound, WindowFrameMode,
 };
 pub use ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
 pub use prune::{compute_needed_cols, expand_record};

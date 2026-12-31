@@ -39,6 +39,7 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
         needed_cols,
         bindings: Vec::new(),
         next_alias: 0,
+        window_over: None,
         excluded_row: None,
     };
 
@@ -93,6 +94,7 @@ pub fn lower_mod(
         needed_cols: HashMap::new(),
         bindings: Vec::new(),
         next_alias: 0,
+        window_over: None,
         excluded_row: None,
     };
 
@@ -292,6 +294,7 @@ fn count_refs(
         | RelNodeKind::Map { input, .. }
         | RelNodeKind::GroupBy { input, .. }
         | RelNodeKind::Aggregate { input, .. }
+        | RelNodeKind::Window { input, .. }
         | RelNodeKind::Sort { input, .. }
         | RelNodeKind::Limit { input, .. }
         | RelNodeKind::Offset { input, .. }
@@ -311,6 +314,7 @@ struct Emitter<'a> {
     needed_cols: HashMap<RelId, BTreeSet<String>>,
     bindings: Vec<ParamBinding>,
     next_alias: u32,
+    window_over: Option<String>,
     excluded_row: Option<RowId>,
 }
 
@@ -504,6 +508,66 @@ impl<'a> Emitter<'a> {
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
                 let select = self.emit_select_map(&fields, &col_set, &rows)?;
+                Ok(format!(
+                    "SELECT {select} FROM ({sub}) AS {}",
+                    quote_ident(&alias)
+                ))
+            }
+            RelNodeKind::Window {
+                input,
+                row,
+                partition_by,
+                order_by,
+                frame,
+                proj,
+            } => {
+                let alias = row_alias(*row);
+                let sub = self.emit_node_ref(*input, None)?;
+                let mut parts = Vec::new();
+                if !partition_by.is_empty() {
+                    let pb: Vec<String> = partition_by
+                        .iter()
+                        .map(|k| format!("{}.{}", quote_ident(&alias), quote_ident(k)))
+                        .collect();
+                    parts.push(format!("PARTITION BY {}", pb.join(", ")));
+                }
+                if !order_by.is_empty() {
+                    // MySQL requires a single ORDER BY expression when `RANGE` uses an explicit
+                    // offset, so omit the `(col IS NULL)` prefix in that case.
+                    let single_range_offset = frame.is_some_and(|f| {
+                        f.mode == rpcql_core::WindowFrameMode::Range && f.has_offset()
+                    });
+                    let ob: Vec<String> = order_by
+                        .iter()
+                        .map(|k| {
+                            let col_ref = format!("{}.{}", quote_ident(&alias), quote_ident(&k.field));
+                            let dir = match k.dir {
+                                SortDir::Asc => "ASC",
+                                SortDir::Desc => "DESC",
+                            };
+                            if single_range_offset {
+                                format!("{col_ref} {dir}")
+                            } else {
+                                let null_dir = match k.unknowns {
+                                    UnknownsOrder::First => "DESC",
+                                    UnknownsOrder::Last => "ASC",
+                                };
+                                format!("({col_ref} IS NULL) {null_dir}, {col_ref} {dir}")
+                            }
+                        })
+                        .collect();
+                    parts.push(format!("ORDER BY {}", ob.join(", ")));
+                }
+                if let Some(f) = frame {
+                    parts.push(f.to_sql());
+                }
+                let mut rows = HashMap::new();
+                rows.insert(*row, alias.clone());
+                let fields = expand_record(proj)?;
+                let prev_over = self.window_over.replace(parts.join(" "));
+                let select_res = self.emit_select_map(&fields, &col_set, &rows);
+                self.window_over = prev_over;
+                let select = select_res?;
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
@@ -802,27 +866,58 @@ impl<'a> Emitter<'a> {
                     Ok(format!("{name}({})", parts.join(", ")))
                 }
             }
-            ScalarIrKind::Agg { kind, arg } => Ok(match kind {
-                AggKind::CountAll => "COUNT(*)".to_string(),
-                AggKind::Count => {
-                    format!("COUNT({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
-                }
-                AggKind::CountDistinct => format!(
-                    "COUNT(DISTINCT {})",
-                    self.emit_scalar(arg.as_ref().unwrap(), rows)?
-                ),
-                AggKind::Sum => format!("SUM({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
-                AggKind::Avg => format!("AVG({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
-                AggKind::Min => format!("MIN({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
-                AggKind::Max => format!("MAX({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?),
-                AggKind::Custom(name) => {
-                    if let Some(a) = arg {
-                        format!("{name}({})", self.emit_scalar(a, rows)?)
-                    } else {
-                        format!("{name}()")
+            ScalarIrKind::Agg { kind, arg } => {
+                let call = match kind {
+                    AggKind::CountAll => "COUNT(*)".to_string(),
+                    AggKind::Count => {
+                        format!("COUNT({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
                     }
+                    AggKind::CountDistinct => format!(
+                        "COUNT(DISTINCT {})",
+                        self.emit_scalar(arg.as_ref().unwrap(), rows)?
+                    ),
+                    AggKind::Sum => {
+                        format!("SUM({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
+                    }
+                    AggKind::Avg => {
+                        format!("AVG({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
+                    }
+                    AggKind::Min => {
+                        format!("MIN({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
+                    }
+                    AggKind::Max => {
+                        format!("MAX({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
+                    }
+                    AggKind::Custom(name) => {
+                        if let Some(a) = arg {
+                            format!("{name}({})", self.emit_scalar(a, rows)?)
+                        } else {
+                            format!("{name}()")
+                        }
+                    }
+                };
+                if let Some(over) = &self.window_over {
+                    Ok(format!("{call} OVER ({over})"))
+                } else {
+                    Ok(call)
                 }
-            }),
+            }
+            ScalarIrKind::WindowCall { kind, args } => {
+                let Some(over) = self.window_over.clone() else {
+                    return Err(DialectError(format!(
+                        "window function `{}` outside window context",
+                        kind.sql_name()
+                    )));
+                };
+                let prev = self.window_over.take();
+                let parts_res = args
+                    .iter()
+                    .map(|a| self.emit_scalar(a, rows))
+                    .collect::<Result<Vec<_>, _>>();
+                self.window_over = prev;
+                let parts = parts_res?;
+                Ok(format!("{}({}) OVER ({over})", kind.sql_name(), parts.join(", ")))
+            }
             other => Err(DialectError(format!(
                 "unsupported ScalarIr node in scalar SQL context: {other:?}"
             ))),

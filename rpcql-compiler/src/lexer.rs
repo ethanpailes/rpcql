@@ -368,6 +368,7 @@ impl<'a> Lexer<'a> {
             ',' => TokenKind::Comma,
             ';' => TokenKind::Semi,
             '\\' => TokenKind::Backslash,
+            '@' => TokenKind::At,
             '+' => TokenKind::Plus,
             '*' => TokenKind::Star,
             '/' => TokenKind::Slash,
@@ -383,7 +384,12 @@ impl<'a> Lexer<'a> {
             '.' => {
                 if self.peek() == Some('.') {
                     self.bump();
-                    TokenKind::DotDot
+                    if self.peek() == Some('=') {
+                        self.bump();
+                        TokenKind::DotDotEq
+                    } else {
+                        TokenKind::DotDot
+                    }
                 } else {
                     TokenKind::Dot
                 }

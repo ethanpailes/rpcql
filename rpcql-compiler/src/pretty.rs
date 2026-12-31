@@ -745,25 +745,48 @@ impl Printer<'_> {
                         self.print_query_callback(proj);
                         self.out.push(')');
                     }
+                    RelOpCall::Window {
+                        partition_by,
+                        order_by,
+                        frame,
+                        proj,
+                        ..
+                    } => {
+                        self.out.push_str("window(");
+                        if !partition_by.is_empty() {
+                            self.out.push_str("partition(");
+                            for (i, k) in partition_by.iter().enumerate() {
+                                if i > 0 {
+                                    self.out.push_str(", ");
+                                }
+                                self.out.push(':');
+                                self.out.push_str(&k.node);
+                            }
+                            self.out.push_str("), ");
+                        }
+                        if !order_by.is_empty() {
+                            self.out.push_str("sort(");
+                            self.print_sort_keys(order_by);
+                            self.out.push_str("), ");
+                        }
+                        if let Some(f) = frame {
+                            let mode = match f.node.mode {
+                                rpcql_core::WindowFrameMode::Rows => "rows",
+                                rpcql_core::WindowFrameMode::Range => "range",
+                            };
+                            self.out.push_str(mode);
+                            self.out.push('(');
+                            self.print_window_bound(f.node.start);
+                            self.out.push_str("..=");
+                            self.print_window_bound(f.node.end);
+                            self.out.push_str("), ");
+                        }
+                        self.print_query_callback(proj);
+                        self.out.push(')');
+                    }
                     RelOpCall::Sort { keys, .. } => {
                         self.out.push_str("sort(");
-                        for (i, k) in keys.iter().enumerate() {
-                            if i > 0 {
-                                self.out.push_str(", ");
-                            }
-                            self.out.push(':');
-                            self.out.push_str(&k.node());
-                            self.out.push(' ');
-                            self.out.push_str(match k.dir {
-                                SortDir::Asc => "asc",
-                                SortDir::Desc => "desc",
-                            });
-                            self.out.push(' ');
-                            self.out.push_str(match k.unknowns {
-                                UnknownsOrder::First => "unknowns_first",
-                                UnknownsOrder::Last => "unknowns_last",
-                            });
-                        }
+                        self.print_sort_keys(keys);
                         self.out.push(')');
                     }
                     RelOpCall::Insert { source, .. } => {
@@ -1037,6 +1060,43 @@ impl Printer<'_> {
             self.out.push(')');
         } else {
             self.print_expr(base, no_brace);
+        }
+    }
+
+    fn print_sort_keys(&mut self, keys: &[SortKey]) {
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push(':');
+            self.out.push_str(&k.node());
+            self.out.push(' ');
+            self.out.push_str(match k.dir {
+                SortDir::Asc => "asc",
+                SortDir::Desc => "desc",
+            });
+            self.out.push(' ');
+            self.out.push_str(match k.unknowns {
+                UnknownsOrder::First => "unknowns_first",
+                UnknownsOrder::Last => "unknowns_last",
+            });
+        }
+    }
+
+    fn print_window_bound(&mut self, bound: rpcql_core::WindowFrameBound) {
+        use std::fmt::Write;
+        match bound {
+            rpcql_core::WindowFrameBound::UnboundedPreceding
+            | rpcql_core::WindowFrameBound::UnboundedFollowing => {}
+            rpcql_core::WindowFrameBound::CurrentRow => self.out.push('@'),
+            rpcql_core::WindowFrameBound::Preceding(0)
+            | rpcql_core::WindowFrameBound::Following(0) => self.out.push('@'),
+            rpcql_core::WindowFrameBound::Preceding(n) => {
+                let _ = write!(self.out, "@-{n}");
+            }
+            rpcql_core::WindowFrameBound::Following(n) => {
+                let _ = write!(self.out, "@+{n}");
+            }
         }
     }
 
@@ -1630,6 +1690,24 @@ fn zero_expr(e: &mut Expr) {
                     *span = z();
                 }
                 RelOpCall::Aggregate { proj, span } => {
+                    zero_cb(proj);
+                    *span = z();
+                }
+                RelOpCall::Window {
+                    partition_by,
+                    order_by,
+                    frame,
+                    proj,
+                    span,
+                } => {
+                    partition_by.iter_mut().for_each(zero_ident);
+                    for k in order_by {
+                        zero_ident(&mut k.field);
+                        k.span = z();
+                    }
+                    if let Some(f) = frame {
+                        f.span = z();
+                    }
                     zero_cb(proj);
                     *span = z();
                 }

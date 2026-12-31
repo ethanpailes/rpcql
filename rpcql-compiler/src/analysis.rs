@@ -1131,6 +1131,23 @@ impl<'a> Analyzer<'a> {
                 out.origin = RelOrigin::Derived;
                 out
             }
+            RelOpIr::Window {
+                partition_by,
+                order_by,
+                proj,
+                ..
+            } => {
+                for k in partition_by {
+                    self.mark_field(&base, k);
+                }
+                for sk in order_by {
+                    self.mark_field(&base, &sk.field);
+                }
+                let cb = summarize_callback(proj, locals);
+                let mut out = self.apply_single_proj(&base, &AbsVal::Callback(cb), locals);
+                out.origin = RelOrigin::Derived;
+                out
+            }
             RelOpIr::Join {
                 right,
                 pred,
@@ -1409,7 +1426,7 @@ impl<'a> Analyzer<'a> {
                 self.mark_scalar(then_expr, cb, rows, locals);
                 self.mark_scalar(else_expr, cb, rows, locals);
             }
-            ScalarIrKind::HostCall { args, .. } => {
+            ScalarIrKind::HostCall { args, .. } | ScalarIrKind::WindowCall { args, .. } => {
                 for a in args {
                     self.mark_scalar(a, cb, rows, locals);
                 }
@@ -1682,7 +1699,7 @@ fn collect_cb_fields<'a>(
             collect_cb_fields(then_expr, cb, locals, out);
             collect_cb_fields(else_expr, cb, locals, out);
         }
-        ScalarIrKind::HostCall { args, .. } => {
+        ScalarIrKind::HostCall { args, .. } | ScalarIrKind::WindowCall { args, .. } => {
             for a in args {
                 collect_cb_fields(a, cb, locals, out);
             }

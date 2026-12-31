@@ -727,3 +727,26 @@ query user_summary(id: int) -> Summary {
     let exec_value_count = sql.matches("rpcql._exec_value(").count();
     assert_eq!(exec_value_count, 2, "{sql}");
 }
+
+#[test]
+fn lowers_window_functions_to_valid_postgres_sql() {
+    let ddl = "CREATE TABLE sales (id BIGINT PRIMARY KEY, grp TEXT NOT NULL, day BIGINT NOT NULL, amount BIGINT NOT NULL);";
+    let cat = PgDialect.load_schema_ddl(ddl).unwrap();
+    let src = r#"
+query q() {
+    schema::sales
+        .window(partition(:grp), sort(:day desc unknowns_last), rows(..=@-1), \s -> s {
+            rn: row_number(),
+            prior: sum(s.amount),
+            prev: lag(s.amount, 1, 0),
+        })
+        .window(sort(:day asc), range(@-7..=@), \s -> s { rolling: sum(s.amount) })
+        .window(\s -> { id: s.id, rn: s.rn, prior: s.prior, prev: s.prev, rolling: s.rolling, total: sum(s.amount) })
+}
+"#;
+    let lowered = lower_query(&cat, src, "q", vec![]);
+    assert!(lowered.sql.contains("ROW_NUMBER() OVER (PARTITION BY"), "{}", lowered.sql);
+    assert!(lowered.sql.contains("DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"), "{}", lowered.sql);
+    assert!(lowered.sql.contains("RANGE BETWEEN 7 PRECEDING AND CURRENT ROW"), "{}", lowered.sql);
+    assert!(lowered.sql.contains("OVER ()"), "{}", lowered.sql);
+}

@@ -211,7 +211,9 @@ struct ModSigInfo {
 enum AggCtx {
     /// Inside `group_by` / `aggregate` projection, outside any aggregate call.
     GroupLevel { keys: BTreeSet<String> },
-    /// Inside an aggregate call argument (nested aggregates forbidden).
+    /// Inside `window` projection, outside any aggregate or window call.
+    WindowLevel { has_sort: bool },
+    /// Inside an aggregate or window call argument (nesting forbidden).
     RowLevel,
 }
 
@@ -784,7 +786,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
                             self.finalize_type(t, span);
                         }
                     }
-                    RelOpIr::GroupBy { proj, .. } | RelOpIr::Aggregate { proj } => {
+                    RelOpIr::GroupBy { proj, .. }
+                    | RelOpIr::Aggregate { proj }
+                    | RelOpIr::Window { proj, .. } => {
                         self.finalize_callback(proj, span);
                     }
                     RelOpIr::Sort { .. } | RelOpIr::Distinct => {}
@@ -868,7 +872,9 @@ impl<'a, D: Dialect> Checker<'a, D> {
                 self.finalize_scalar(then_expr, span);
                 self.finalize_scalar(else_expr, span);
             }
-            ScalarIrKind::HostCall { args, .. } | ScalarIrKind::CallbackCall { args, .. } => {
+            ScalarIrKind::HostCall { args, .. }
+            | ScalarIrKind::CallbackCall { args, .. }
+            | ScalarIrKind::WindowCall { args, .. } => {
                 for a in args {
                     self.finalize_scalar(a, span);
                 }
@@ -4881,6 +4887,7 @@ impl<'a, D: Dialect> Checker<'a, D> {
             let (op_name, op_span) = match op {
                 ast::RelOpCall::GroupBy { span, .. } => ("group_by", Span::new(span.start, span.start + 8)),
                 ast::RelOpCall::Aggregate { span, .. } => ("aggregate", Span::new(span.start, span.start + 9)),
+                ast::RelOpCall::Window { span, .. } => ("window", Span::new(span.start, span.start + 6)),
                 ast::RelOpCall::Sort { span, .. } => ("sort", Span::new(span.start, span.start + 4)),
                 ast::RelOpCall::Insert { span, .. } => ("insert", Span::new(span.start, span.start + 6)),
                 ast::RelOpCall::OnConflict { span, .. } => ("on_conflict", Span::new(span.start, span.start + 11)),
@@ -4954,6 +4961,117 @@ impl<'a, D: Dialect> Checker<'a, D> {
                     ExprIrKind::RelOp {
                         base: Box::new(bir),
                         op: RelOpIr::Aggregate { proj: cb_ir },
+                    },
+                    InfType::rel(out_row),
+                    span,
+                )
+            }
+            ast::RelOpCall::Window {
+                partition_by,
+                order_by,
+                frame,
+                proj,
+                ..
+            } => {
+                let Some(row_fields) = self.expect_rel_record(&bty, base.span, "window") else {
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                };
+                let mut part_set = BTreeSet::new();
+                let mut part_names = Vec::with_capacity(partition_by.len());
+                for k in partition_by {
+                    if !row_fields.contains_key(&k.node) {
+                        self.error(k.span, format!("unknown partition key field `{}`", k.node));
+                    }
+                    if !part_set.insert(k.node.clone()) {
+                        self.error(k.span, format!("duplicate partition key `{}`", k.node));
+                    }
+                    part_names.push(k.node.clone());
+                }
+                let mut sort_irs = Vec::with_capacity(order_by.len());
+                for k in order_by {
+                    if let Some(fty) = row_fields.get(&k.field.node) {
+                        let (_, inner) = unwrap_inf_maybe(&mut self.tctx, fty);
+                        if let InfType::Scalar(sc) = &inner
+                            && !self.dialect.is_orderable(sc)
+                        {
+                            self.error(
+                                k.field.span,
+                                format!("cannot sort by non-orderable field `{}` of type `{sc}`", k.field.node),
+                            );
+                        }
+                    } else {
+                        self.error(k.field.span, format!("unknown sort field `{}`", k.field.node));
+                    }
+                    sort_irs.push(SortKeyIr {
+                        field: k.field.node.clone(),
+                        dir: k.dir,
+                        unknowns: k.unknowns,
+                    });
+                }
+                if let Some(f) = frame {
+                    let bound_rank = |b: rpcql_core::WindowFrameBound| -> Option<i128> {
+                        match b {
+                            rpcql_core::WindowFrameBound::UnboundedPreceding
+                            | rpcql_core::WindowFrameBound::UnboundedFollowing => None,
+                            rpcql_core::WindowFrameBound::Preceding(n) => Some(-(n as i128)),
+                            rpcql_core::WindowFrameBound::CurrentRow => Some(0),
+                            rpcql_core::WindowFrameBound::Following(n) => Some(n as i128),
+                        }
+                    };
+                    if let (Some(s), Some(e)) = (bound_rank(f.node.start), bound_rank(f.node.end))
+                        && s > e
+                    {
+                        self.error(f.span, "window frame start cannot follow frame end");
+                    }
+                    let has_offset = matches!(
+                        f.node.start,
+                        rpcql_core::WindowFrameBound::Preceding(_)
+                            | rpcql_core::WindowFrameBound::Following(_)
+                    ) || matches!(
+                        f.node.end,
+                        rpcql_core::WindowFrameBound::Preceding(_)
+                            | rpcql_core::WindowFrameBound::Following(_)
+                    );
+                    if f.node.mode == rpcql_core::WindowFrameMode::Range && has_offset {
+                        if order_by.len() != 1 {
+                            self.error(
+                                f.span,
+                                "`range` frame with an explicit offset requires a single `sort(...)` key",
+                            );
+                        } else if let Some(fty) = row_fields.get(&order_by[0].field.node) {
+                            let (_, inner) = unwrap_inf_maybe(&mut self.tctx, fty);
+                            if let InfType::Scalar(sc) = &inner
+                                && !self.dialect.is_numeric(sc)
+                            {
+                                self.error(
+                                    f.span,
+                                    format!(
+                                        "`range` frame with a numeric offset requires a numeric `sort` key, found `{}` of type `{sc}`",
+                                        order_by[0].field.node
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                let has_sort = !order_by.is_empty();
+                let row_ty = InfType::Record(row_fields);
+                let (cb_ir, cb_ty) = self.check_query_callback(
+                    proj,
+                    Some(row_ty),
+                    None,
+                    Some(AggCtx::WindowLevel { has_sort }),
+                );
+                let out_row = self.extract_callback_record_ret(&cb_ty, proj.span, "window");
+                self.make_expr(
+                    ExprIrKind::RelOp {
+                        base: Box::new(bir),
+                        op: RelOpIr::Window {
+                            partition_by: part_names,
+                            order_by: sort_irs,
+                            frame: frame.as_ref().map(|f| f.node),
+                            proj: cb_ir,
+                        },
                     },
                     InfType::rel(out_row),
                     span,
@@ -6637,14 +6755,18 @@ impl<'a, D: Dialect> Checker<'a, D> {
         if is_std_agg || self.dialect.agg_fn_sig(fname).is_some() {
             match &qctx.agg_ctx {
                 None => {
-                    self.error(name.span, format!("aggregate function `{fname}` is only allowed inside `group_by` or `aggregate`"));
+                    self.error(name.span, format!("aggregate function `{fname}` is only allowed inside `group_by`, `aggregate`, or `window`"));
                     return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
                 }
                 Some(AggCtx::RowLevel) => {
-                    self.error(name.span, format!("nested aggregate call `{fname}` is not allowed"));
+                    self.error(name.span, format!("nested aggregate or window call `{fname}` is not allowed"));
                     return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
                 }
-                Some(AggCtx::GroupLevel { .. }) => {}
+                Some(AggCtx::WindowLevel { .. }) if fname == "count_distinct" => {
+                    self.error(name.span, "`count_distinct` is not supported in `window` functions (use `group_by` or `aggregate`)");
+                    return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
+                Some(AggCtx::GroupLevel { .. } | AggCtx::WindowLevel { .. }) => {}
             }
             let saved = qctx.agg_ctx.replace(AggCtx::RowLevel);
             let res = match fname {
@@ -6759,6 +6881,143 @@ impl<'a, D: Dialect> Checker<'a, D> {
             };
             qctx.agg_ctx = saved;
             return self.make_scalar(res.0, res.1, span);
+        }
+
+        // Window-only functions (all require `sort(...)` inside `window(...)`).
+        if let Some(wkind) = match fname {
+            "row_number" => Some(rpcql_core::WindowFnKind::RowNumber),
+            "rank" => Some(rpcql_core::WindowFnKind::Rank),
+            "dense_rank" => Some(rpcql_core::WindowFnKind::DenseRank),
+            "ntile" => Some(rpcql_core::WindowFnKind::Ntile),
+            "percent_rank" => Some(rpcql_core::WindowFnKind::PercentRank),
+            "cume_dist" => Some(rpcql_core::WindowFnKind::CumeDist),
+            "lag" => Some(rpcql_core::WindowFnKind::Lag),
+            "lead" => Some(rpcql_core::WindowFnKind::Lead),
+            "first_value" => Some(rpcql_core::WindowFnKind::FirstValue),
+            "last_value" => Some(rpcql_core::WindowFnKind::LastValue),
+            "nth_value" => Some(rpcql_core::WindowFnKind::NthValue),
+            _ => None,
+        } {
+            match &qctx.agg_ctx {
+                Some(AggCtx::WindowLevel { has_sort }) => {
+                    if !has_sort {
+                        self.error(
+                            name.span,
+                            format!("window function `{fname}` requires a `sort(...)` clause in `window`"),
+                        );
+                    }
+                }
+                Some(AggCtx::RowLevel) => {
+                    self.error(
+                        name.span,
+                        format!("nested window or aggregate call `{fname}` is not allowed"),
+                    );
+                    return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
+                None | Some(AggCtx::GroupLevel { .. }) => {
+                    self.error(
+                        name.span,
+                        format!("window function `{fname}` is only allowed inside `window`"),
+                    );
+                    return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
+            }
+            let saved = qctx.agg_ctx.replace(AggCtx::RowLevel);
+            let res = match wkind {
+                rpcql_core::WindowFnKind::RowNumber
+                | rpcql_core::WindowFnKind::Rank
+                | rpcql_core::WindowFnKind::DenseRank => {
+                    if !args.is_empty() {
+                        self.error(span, format!("`{fname}` expects 0 arguments, found {}", args.len()));
+                    }
+                    (Vec::new(), InfType::int())
+                }
+                rpcql_core::WindowFnKind::PercentRank | rpcql_core::WindowFnKind::CumeDist => {
+                    if !args.is_empty() {
+                        self.error(span, format!("`{fname}` expects 0 arguments, found {}", args.len()));
+                    }
+                    (Vec::new(), InfType::Scalar(self.dialect.float_literal_type()))
+                }
+                rpcql_core::WindowFnKind::Ntile => {
+                    if args.len() != 1 {
+                        self.error(span, format!("`ntile` expects 1 argument, found {}", args.len()));
+                        (Vec::new(), InfType::Error)
+                    } else {
+                        let (nir, _) = self.check_qexpr(&args[0], qctx, Some(&InfType::int()));
+                        if matches!(nir.kind, ScalarIrKind::Literal(Literal::Int(n)) if n <= 0) {
+                            self.error(args[0].span, "`ntile` bucket count must be positive");
+                        }
+                        (vec![nir], InfType::int())
+                    }
+                }
+                rpcql_core::WindowFnKind::Lag | rpcql_core::WindowFnKind::Lead => {
+                    if args.is_empty() || args.len() > 3 {
+                        self.error(
+                            span,
+                            format!("`{fname}` expects 1 to 3 arguments, found {}", args.len()),
+                        );
+                        (Vec::new(), InfType::Error)
+                    } else {
+                        let (eir, ety) = self.check_qexpr(&args[0], qctx, None);
+                        let (expr_maybe, expr_inner) = unwrap_inf_maybe(&mut self.tctx, &ety);
+                        let mut ir_args = vec![eir];
+                        let mut def_non_maybe = false;
+                        if args.len() >= 2 {
+                            let (oir, _) = self.check_qexpr(&args[1], qctx, Some(&InfType::int()));
+                            if matches!(oir.kind, ScalarIrKind::Literal(Literal::Int(n)) if n < 0) {
+                                self.error(args[1].span, format!("`{fname}` offset must be non-negative"));
+                            }
+                            ir_args.push(oir);
+                        }
+                        if args.len() == 3 {
+                            let (dir, dty) = self.check_qexpr(&args[2], qctx, Some(&ety));
+                            let (d_maybe, d_inner) = unwrap_inf_maybe(&mut self.tctx, &dty);
+                            if let Err(msg) = self.tctx.unify(&expr_inner, &d_inner) {
+                                self.error(args[2].span, msg);
+                            }
+                            def_non_maybe = !d_maybe;
+                            ir_args.push(dir);
+                        }
+                        let ret = if !expr_maybe && def_non_maybe {
+                            expr_inner
+                        } else {
+                            InfType::maybe(expr_inner)
+                        };
+                        (ir_args, ret)
+                    }
+                }
+                rpcql_core::WindowFnKind::FirstValue | rpcql_core::WindowFnKind::LastValue => {
+                    if args.len() != 1 {
+                        self.error(span, format!("`{fname}` expects 1 argument, found {}", args.len()));
+                        (Vec::new(), InfType::Error)
+                    } else {
+                        let (eir, ety) = self.check_qexpr(&args[0], qctx, None);
+                        (vec![eir], InfType::maybe(ety))
+                    }
+                }
+                rpcql_core::WindowFnKind::NthValue => {
+                    if args.len() != 2 {
+                        self.error(span, format!("`nth_value` expects 2 arguments, found {}", args.len()));
+                        (Vec::new(), InfType::Error)
+                    } else {
+                        let (eir, ety) = self.check_qexpr(&args[0], qctx, None);
+                        let (nir, _) = self.check_qexpr(&args[1], qctx, Some(&InfType::int()));
+                        if matches!(nir.kind, ScalarIrKind::Literal(Literal::Int(n)) if n <= 0) {
+                            self.error(args[1].span, "`nth_value` index must be positive");
+                        }
+                        (vec![eir, nir], InfType::maybe(ety))
+                    }
+                }
+            };
+            qctx.agg_ctx = saved;
+            return self.make_scalar(
+                ScalarIrKind::WindowCall {
+                    kind: wkind,
+                    args: res.0,
+                },
+                res.1,
+                span,
+            );
         }
 
         // Built-in `is_unknown`.

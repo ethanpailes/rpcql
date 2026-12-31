@@ -436,10 +436,17 @@ literal        = INT_LIT | FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
 ```ebnf
 rel_op_call    = "group_by" "(" field_selector ( "," field_selector )* "," query_callback ","? ")"
                | "aggregate" "(" query_callback ","? ")"
+               | "window" "(" ( window_clause "," )* query_callback ","? ")"
                | "sort" "(" sort_key ( "," sort_key )* ","? ")"
                | "insert" "(" ( record_lit | expr ) ","? ")"
                | "on_conflict" "(" on_conflict_args? ")"
                | IDENT "(" arg_list? ")" ;
+
+window_clause  = "partition" "(" field_selector ( "," field_selector )* ","? ")"
+               | "sort" "(" sort_key ( "," sort_key )* ","? ")"
+               | ( "rows" | "range" ) "(" window_bound? "..=" window_bound? ")" ;
+
+window_bound   = "@" ( ( "-" | "+" ) INT_LIT )? ;
 
 on_conflict_args
                = field_selector ( "," field_selector )* ( "," expr )? ","?

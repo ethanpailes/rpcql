@@ -1563,6 +1563,7 @@ impl Parser {
                             let op_span = match &op {
                                 RelOpCall::GroupBy { span, .. }
                                 | RelOpCall::Aggregate { span, .. }
+                                | RelOpCall::Window { span, .. }
                                 | RelOpCall::Sort { span, .. }
                                 | RelOpCall::Insert { span, .. }
                                 | RelOpCall::OnConflict { span, .. }
@@ -1650,48 +1651,105 @@ impl Parser {
                     span: start.merge(end),
                 })
             }
-            "sort" => {
-                let mut keys = Vec::new();
-                if self.at(&TokenKind::RParen) {
-                    let tok = self.peek().clone();
-                    self.error(tok.span, "`sort` requires at least one sort key");
-                }
+            "window" => {
+                let mut partition_by: Option<Vec<Ident>> = None;
+                let mut order_by: Option<Vec<SortKey>> = None;
+                let mut frame: Option<Spanned<rpcql_core::WindowFrame>> = None;
+                let mut proj: Option<QueryCallback> = None;
+
                 while !self.at(&TokenKind::RParen) && !self.at_eof() {
-                    let field = self.expect_field_selector()?;
-                    let mut end = field.span;
-                    let dir = match self.peek_kind() {
-                        TokenKind::Ident(s) if s == "asc" => {
-                            end = self.bump().span;
-                            SortDir::Asc
+                    if self.at(&TokenKind::Backslash) {
+                        proj = Some(self.parse_query_callback()?);
+                        self.eat(&TokenKind::Comma);
+                        break;
+                    }
+                    let clause_name = match self.peek_kind().clone() {
+                        TokenKind::Ident(s)
+                            if matches!(self.peek_at(1).kind, TokenKind::LParen) =>
+                        {
+                            s
                         }
-                        TokenKind::Ident(s) if s == "desc" => {
-                            end = self.bump().span;
-                            SortDir::Desc
+                        _ => {
+                            let tok = self.peek().clone();
+                            self.error(
+                                tok.span,
+                                format!(
+                                    "expected `partition(...)`, `sort(...)`, `rows(...)`, `range(...)`, or query callback `\\row -> ...`, found {}",
+                                    tok.kind.describe()
+                                ),
+                            );
+                            return None;
                         }
-                        _ => SortDir::Asc,
                     };
-                    let unknowns = match self.peek_kind() {
-                        TokenKind::Ident(s) if s == "unknowns_first" => {
-                            end = self.bump().span;
-                            UnknownsOrder::First
+                    let clause_start = self.bump().span;
+                    self.expect(&TokenKind::LParen)?;
+                    match clause_name.as_str() {
+                        "partition" => {
+                            if partition_by.is_some() {
+                                self.error(clause_start, "duplicate `partition(...)` clause in `window`");
+                            }
+                            let mut keys = Vec::new();
+                            if self.at(&TokenKind::RParen) {
+                                let tok = self.peek().clone();
+                                self.error(tok.span, "`partition` requires at least one field selector");
+                            }
+                            while !self.at(&TokenKind::RParen) && !self.at_eof() {
+                                keys.push(self.expect_field_selector()?);
+                                if self.eat(&TokenKind::Comma).is_none() {
+                                    break;
+                                }
+                            }
+                            self.expect(&TokenKind::RParen)?;
+                            partition_by = Some(keys);
                         }
-                        TokenKind::Ident(s) if s == "unknowns_last" => {
-                            end = self.bump().span;
-                            UnknownsOrder::Last
+                        "sort" => {
+                            if order_by.is_some() {
+                                self.error(clause_start, "duplicate `sort(...)` clause in `window`");
+                            }
+                            let keys = self.parse_sort_keys_inner()?;
+                            self.expect(&TokenKind::RParen)?;
+                            order_by = Some(keys);
                         }
-                        _ => UnknownsOrder::default_for(dir),
-                    };
-                    let span = field.span.merge(end);
-                    keys.push(SortKey {
-                        field,
-                        dir,
-                        unknowns,
-                        span,
-                    });
+                        "rows" | "range" => {
+                            if frame.is_some() {
+                                self.error(clause_start, "duplicate frame clause (`rows`/`range`) in `window`");
+                            }
+                            let mode = if clause_name == "rows" {
+                                rpcql_core::WindowFrameMode::Rows
+                            } else {
+                                rpcql_core::WindowFrameMode::Range
+                            };
+                            let parsed_frame = self.parse_window_frame(mode)?;
+                            let clause_end = self.expect(&TokenKind::RParen)?.span;
+                            frame = Some(Spanned::new(parsed_frame, clause_start.merge(clause_end)));
+                        }
+                        other => {
+                            self.error(
+                                clause_start,
+                                format!("unknown `window` clause `{other}`; expected `partition`, `sort`, `rows`, or `range`"),
+                            );
+                            return None;
+                        }
+                    }
                     if self.eat(&TokenKind::Comma).is_none() {
                         break;
                     }
                 }
+                let end = self.expect(&TokenKind::RParen)?.span;
+                let Some(proj) = proj else {
+                    self.error(start.merge(end), "`window` requires a trailing query callback `\\row -> ...`");
+                    return None;
+                };
+                Some(RelOpCall::Window {
+                    partition_by: partition_by.unwrap_or_default(),
+                    order_by: order_by.unwrap_or_default(),
+                    frame,
+                    proj,
+                    span: start.merge(end),
+                })
+            }
+            "sort" => {
+                let keys = self.parse_sort_keys_inner()?;
                 let end = self.expect(&TokenKind::RParen)?.span;
                 Some(RelOpCall::Sort {
                     keys,
@@ -2405,6 +2463,111 @@ impl Parser {
         }
         let end = self.expect(&TokenKind::RBrace)?.span;
         Some((clauses, end))
+    }
+
+    fn parse_sort_keys_inner(&mut self) -> Option<Vec<SortKey>> {
+        let mut keys = Vec::new();
+        if self.at(&TokenKind::RParen) {
+            let tok = self.peek().clone();
+            self.error(tok.span, "`sort` requires at least one sort key");
+        }
+        while !self.at(&TokenKind::RParen) && !self.at_eof() {
+            let field = self.expect_field_selector()?;
+            let mut end = field.span;
+            let dir = match self.peek_kind() {
+                TokenKind::Ident(s) if s == "asc" => {
+                    end = self.bump().span;
+                    SortDir::Asc
+                }
+                TokenKind::Ident(s) if s == "desc" => {
+                    end = self.bump().span;
+                    SortDir::Desc
+                }
+                _ => SortDir::Asc,
+            };
+            let unknowns = match self.peek_kind() {
+                TokenKind::Ident(s) if s == "unknowns_first" => {
+                    end = self.bump().span;
+                    UnknownsOrder::First
+                }
+                TokenKind::Ident(s) if s == "unknowns_last" => {
+                    end = self.bump().span;
+                    UnknownsOrder::Last
+                }
+                _ => UnknownsOrder::default_for(dir),
+            };
+            let span = field.span.merge(end);
+            keys.push(SortKey {
+                field,
+                dir,
+                unknowns,
+                span,
+            });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Some(keys)
+    }
+
+    fn parse_window_frame(
+        &mut self,
+        mode: rpcql_core::WindowFrameMode,
+    ) -> Option<rpcql_core::WindowFrame> {
+        let start = if self.eat(&TokenKind::DotDotEq).is_some() {
+            rpcql_core::WindowFrameBound::UnboundedPreceding
+        } else {
+            let bound = self.parse_window_bound()?;
+            self.expect(&TokenKind::DotDotEq)?;
+            bound
+        };
+        let end = if self.at(&TokenKind::RParen) {
+            rpcql_core::WindowFrameBound::UnboundedFollowing
+        } else {
+            self.parse_window_bound()?
+        };
+        Some(rpcql_core::WindowFrame { mode, start, end })
+    }
+
+    fn parse_window_bound(&mut self) -> Option<rpcql_core::WindowFrameBound> {
+        self.expect(&TokenKind::At)?;
+        if self.eat(&TokenKind::Minus).is_some() {
+            let n = self.expect_nonneg_int()?;
+            Some(if n == 0 {
+                rpcql_core::WindowFrameBound::CurrentRow
+            } else {
+                rpcql_core::WindowFrameBound::Preceding(n)
+            })
+        } else if self.eat(&TokenKind::Plus).is_some() {
+            let n = self.expect_nonneg_int()?;
+            Some(if n == 0 {
+                rpcql_core::WindowFrameBound::CurrentRow
+            } else {
+                rpcql_core::WindowFrameBound::Following(n)
+            })
+        } else {
+            Some(rpcql_core::WindowFrameBound::CurrentRow)
+        }
+    }
+
+    fn expect_nonneg_int(&mut self) -> Option<u64> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::IntLit(n) if n >= 0 => {
+                self.bump();
+                Some(n as u64)
+            }
+            _ => {
+                self.error(
+                    tok.span,
+                    format!(
+                        "expected non-negative integer offset, found {}",
+                        tok.kind.describe()
+                    ),
+                );
+                None
+            }
+        }
     }
 }
 

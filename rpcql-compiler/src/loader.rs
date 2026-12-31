@@ -622,7 +622,9 @@ fn collect_expr_paths<'a>(expr: &'a Expr, out: &mut Vec<&'a TypePath>) {
         ExprKind::RelOp { base, op } => {
             collect_expr_paths(base, out);
             match op {
-                RelOpCall::GroupBy { proj, .. } | RelOpCall::Aggregate { proj, .. } => {
+                RelOpCall::GroupBy { proj, .. }
+                | RelOpCall::Aggregate { proj, .. }
+                | RelOpCall::Window { proj, .. } => {
                     collect_qcb_paths(proj, out);
                 }
                 RelOpCall::Sort { .. } => {}

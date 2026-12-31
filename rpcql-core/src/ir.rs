@@ -322,6 +322,94 @@ pub struct SortKeyIr {
     pub unknowns: UnknownsOrder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowFrameMode {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub mode: WindowFrameMode,
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
+}
+
+impl WindowFrame {
+    pub fn has_offset(&self) -> bool {
+        matches!(
+            self.start,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        ) || matches!(
+            self.end,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        )
+    }
+
+    pub fn to_sql(&self) -> String {
+        let mode = match self.mode {
+            WindowFrameMode::Rows => "ROWS",
+            WindowFrameMode::Range => "RANGE",
+        };
+        fn fmt_bound(b: WindowFrameBound) -> String {
+            match b {
+                WindowFrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
+                WindowFrameBound::Preceding(n) => format!("{n} PRECEDING"),
+                WindowFrameBound::CurrentRow => "CURRENT ROW".to_string(),
+                WindowFrameBound::Following(n) => format!("{n} FOLLOWING"),
+                WindowFrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_string(),
+            }
+        }
+        format!(
+            "{mode} BETWEEN {} AND {}",
+            fmt_bound(self.start),
+            fmt_bound(self.end)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowFnKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Ntile,
+    PercentRank,
+    CumeDist,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+}
+
+impl WindowFnKind {
+    pub fn sql_name(self) -> &'static str {
+        match self {
+            Self::RowNumber => "ROW_NUMBER",
+            Self::Rank => "RANK",
+            Self::DenseRank => "DENSE_RANK",
+            Self::Ntile => "NTILE",
+            Self::PercentRank => "PERCENT_RANK",
+            Self::CumeDist => "CUME_DIST",
+            Self::Lag => "LAG",
+            Self::Lead => "LEAD",
+            Self::FirstValue => "FIRST_VALUE",
+            Self::LastValue => "LAST_VALUE",
+            Self::NthValue => "NTH_VALUE",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RelOpIr {
     Filter {
@@ -343,6 +431,13 @@ pub enum RelOpIr {
         proj: QueryCallbackIr,
     },
     Aggregate {
+        proj: QueryCallbackIr,
+    },
+    Window {
+        partition_by: Vec<String>,
+        order_by: Vec<SortKeyIr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<WindowFrame>,
         proj: QueryCallbackIr,
     },
     Sort {
@@ -453,6 +548,10 @@ pub enum ScalarIrKind {
         kind: AggKind,
         arg: Option<Box<ScalarIr>>,
     },
+    WindowCall {
+        kind: WindowFnKind,
+        args: Vec<ScalarIr>,
+    },
     /// Invocation of a captured `\T -> U` callback (beta-reduced in script phase).
     CallbackCall {
         capture: u32,
@@ -515,6 +614,15 @@ pub enum RelNodeKind {
     Aggregate {
         input: RelId,
         row: RowId,
+        proj: ScalarIr,
+    },
+    Window {
+        input: RelId,
+        row: RowId,
+        partition_by: Vec<String>,
+        order_by: Vec<SortKeyIr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<WindowFrame>,
         proj: ScalarIr,
     },
     Sort {

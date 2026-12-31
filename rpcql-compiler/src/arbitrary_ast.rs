@@ -725,7 +725,7 @@ fn gen_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
             }
             9 => {
                 let base = Box::new(gen_expr(u, d)?);
-                let op = match u.int_in_range(0..=4)? {
+                let op = match u.int_in_range(0..=5)? {
                     0 => {
                         let nk = u.int_in_range(1..=3)?;
                         RelOpCall::GroupBy {
@@ -772,6 +772,62 @@ fn gen_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
                         RelOpCall::OnConflict {
                             target,
                             updater,
+                            span: z(),
+                        }
+                    }
+                    4 => {
+                        let np = u.int_in_range(0..=2)?;
+                        let partition_by = (0..np).map(|_| gen_ident(u)).collect::<Result<_>>()?;
+                        let ns = u.int_in_range(0..=2)?;
+                        let mut order_by = Vec::with_capacity(ns);
+                        for _ in 0..ns {
+                            let dir = if u.arbitrary()? {
+                                SortDir::Asc
+                            } else {
+                                SortDir::Desc
+                            };
+                            let unknowns = if u.arbitrary()? {
+                                UnknownsOrder::First
+                            } else {
+                                UnknownsOrder::Last
+                            };
+                            order_by.push(SortKey {
+                                field: gen_ident(u)?,
+                                dir,
+                                unknowns,
+                                span: z(),
+                            });
+                        }
+                        let frame = if u.arbitrary()? {
+                            let mode = if u.arbitrary()? {
+                                rpcql_core::WindowFrameMode::Rows
+                            } else {
+                                rpcql_core::WindowFrameMode::Range
+                            };
+                            let start = match u.int_in_range(0..=3)? {
+                                0 => rpcql_core::WindowFrameBound::UnboundedPreceding,
+                                1 => rpcql_core::WindowFrameBound::Preceding(u.int_in_range(1..=10)?),
+                                2 => rpcql_core::WindowFrameBound::CurrentRow,
+                                _ => rpcql_core::WindowFrameBound::Following(u.int_in_range(1..=10)?),
+                            };
+                            let end = match u.int_in_range(0..=3)? {
+                                0 => rpcql_core::WindowFrameBound::Preceding(u.int_in_range(1..=10)?),
+                                1 => rpcql_core::WindowFrameBound::CurrentRow,
+                                2 => rpcql_core::WindowFrameBound::Following(u.int_in_range(1..=10)?),
+                                _ => rpcql_core::WindowFrameBound::UnboundedFollowing,
+                            };
+                            Some(Spanned::new(
+                                rpcql_core::WindowFrame { mode, start, end },
+                                z(),
+                            ))
+                        } else {
+                            None
+                        };
+                        RelOpCall::Window {
+                            partition_by,
+                            order_by,
+                            frame,
+                            proj: gen_query_callback(u, d)?,
                             span: z(),
                         }
                     }

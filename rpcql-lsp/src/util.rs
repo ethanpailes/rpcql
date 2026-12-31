@@ -130,6 +130,11 @@ pub const REL_OPS: &[(&str, &str, &str)] = &[
         "Aggregate the entire relation into a single row.",
     ),
     (
+        "window",
+        "window([partition(:k, ...)], [sort(:s, ...)], [rows(frame) | range(frame)], proj: \\row -> S) -> rel S",
+        "Evaluate window functions over each row without collapsing rows. Frame uses `@`-relative `..=` bounds (e.g. `..=@`, `..=@-1`, `@-2..=@+2`).",
+    ),
+    (
         "sort",
         "sort(:field [asc|desc] [unknowns_first|unknowns_last], ...) -> rel R",
         "Order rows by one or more sort keys.",
@@ -182,6 +187,17 @@ pub const BUILTINS: &[(&str, &str, &str)] = &[
     ("avg", "avg(expr: T) -> Maybe<U>", "Aggregate average of numeric values."),
     ("min", "min(expr: T) -> Maybe<T>", "Aggregate minimum value."),
     ("max", "max(expr: T) -> Maybe<T>", "Aggregate maximum value."),
+    ("row_number", "row_number() -> int", "Window: 1-based sequential row index within the partition (requires `sort`)."),
+    ("rank", "rank() -> int", "Window: 1-based rank with gaps for ties (requires `sort`)."),
+    ("dense_rank", "dense_rank() -> int", "Window: 1-based rank without gaps for ties (requires `sort`)."),
+    ("ntile", "ntile(n: int) -> int", "Window: divide partition into `n` roughly equal buckets `1..=n` (requires `sort`)."),
+    ("percent_rank", "percent_rank() -> float", "Window: relative rank `(rank - 1) / (total_rows - 1)` in `[0, 1]` (requires `sort`)."),
+    ("cume_dist", "cume_dist() -> float", "Window: cumulative distribution `peers_and_preceding / total_rows` in `(0, 1]` (requires `sort`)."),
+    ("lag", "lag(expr: T, [offset: int, [default: T]]) -> T | Maybe<T>", "Window: value of `expr` `offset` rows earlier (default 1); returns `T` when both `expr` and `default` are non-`Maybe` (requires `sort`)."),
+    ("lead", "lead(expr: T, [offset: int, [default: T]]) -> T | Maybe<T>", "Window: value of `expr` `offset` rows later (default 1); returns `T` when both `expr` and `default` are non-`Maybe` (requires `sort`)."),
+    ("first_value", "first_value(expr: T) -> Maybe<T>", "Window: value of `expr` at the first row of the current frame (requires `sort`)."),
+    ("last_value", "last_value(expr: T) -> Maybe<T>", "Window: value of `expr` at the last row of the current frame (requires `sort`)."),
+    ("nth_value", "nth_value(expr: T, n: int) -> Maybe<T>", "Window: value of `expr` at the 1-based `n`-th row of the current frame (requires `sort`)."),
 ];
 
 pub fn rel_op_info(name: &str) -> Option<(&'static str, &'static str)> {

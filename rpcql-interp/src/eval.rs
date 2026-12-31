@@ -1805,6 +1805,23 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     proj: cb.body,
                 }
             }
+            RelOpIr::Window {
+                partition_by,
+                order_by,
+                frame,
+                proj,
+            } => {
+                let cb = self.eval_callback(proj)?;
+                let row = self.single_row(&cb.param);
+                RelNodeKind::Window {
+                    input,
+                    row,
+                    partition_by: partition_by.clone(),
+                    order_by: order_by.clone(),
+                    frame: *frame,
+                    proj: cb.body,
+                }
+            }
             RelOpIr::Sort { keys } => RelNodeKind::Sort {
                 input,
                 keys: keys.clone(),
@@ -1962,6 +1979,13 @@ fn materialize_scalar(
         },
         ScalarIrKind::HostCall { name, args } => ScalarIrKind::HostCall {
             name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| materialize_scalar(a, caps, row_map, budget))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+        ScalarIrKind::WindowCall { kind, args } => ScalarIrKind::WindowCall {
+            kind: *kind,
             args: args
                 .iter()
                 .map(|a| materialize_scalar(a, caps, row_map, budget))

@@ -792,7 +792,7 @@ query bad() {
     orders.filter(\o -> count() > 1)
 }
 "#,
-        "only allowed inside `group_by` or `aggregate`",
+        "only allowed inside `group_by`, `aggregate`, or `window`",
     );
 }
 
@@ -1402,5 +1402,141 @@ modify delete_user(id: int) {
     assert_err_contains(
         "query bad() { schema::* }",
         "",
+    );
+}
+
+#[test]
+fn window_functions_typing_frames_and_validation() {
+    let out = ok(r#"
+query ranked() -> rel {
+    order_id: int,
+    rn: int,
+    r: int,
+    dr: int,
+    bucket: int,
+    pr: float64,
+    cd: float64,
+    prev_opt: Maybe<int>,
+    prev_nonnull: int,
+    prev_note: Maybe<string>,
+    running: Maybe<int>,
+    first_amt: Maybe<int>,
+    last_amt: Maybe<int>,
+    second_amt: Maybe<int>,
+} {
+    schema::orders.window(
+        partition(:user_id),
+        sort(:amount desc unknowns_last, :order_id asc),
+        rows(..=@),
+        \o -> {
+            order_id: o.order_id,
+            rn: row_number(),
+            r: rank(),
+            dr: dense_rank(),
+            bucket: ntile(4),
+            pr: percent_rank(),
+            cd: cume_dist(),
+            prev_opt: lag(o.amount, 1),
+            prev_nonnull: lag(o.amount, 1, 0),
+            prev_note: lag(o.note, 1, "none"),
+            running: sum(o.amount),
+            first_amt: first_value(o.amount),
+            last_amt: last_value(o.amount),
+            second_amt: nth_value(o.amount, 2),
+        },
+    )
+}
+
+query top_per_user() {
+    schema::orders
+        .window(sort(:amount desc), partition(:user_id), \o -> o { rn: row_number() })
+        .filter(\o -> o.rn == 1)
+        .map(\o -> { order_id: o.order_id })
+}
+
+query all_rows_agg() {
+    schema::orders.window(rows(..=), \o -> { order_id: o.order_id, total: sum(o.amount) })
+}
+
+query range_offset() {
+    schema::orders.window(sort(:amount asc), range(@-10..=@+5), \o -> { order_id: o.order_id, s: sum(o.amount) })
+}
+"#);
+
+    let ref_orders = out.module.referenced_schema.get("orders").unwrap();
+    assert!(ref_orders.columns.contains_key("user_id"));
+    assert!(ref_orders.columns.contains_key("amount"));
+    assert!(ref_orders.columns.contains_key("order_id"));
+    assert!(ref_orders.columns.contains_key("note"));
+    assert!(!ref_orders.columns.contains_key("status"));
+
+    // Order-sensitive window functions require `sort(...)`.
+    assert_err_contains(
+        "query bad() { schema::orders.window(partition(:user_id), \\o -> { rn: row_number() }) }",
+        "requires a `sort(...)` clause",
+    );
+    assert_err_contains(
+        "query bad() { schema::orders.window(\\o -> { p: lag(o.amount) }) }",
+        "requires a `sort(...)` clause",
+    );
+    assert_err_contains(
+        "query bad() { schema::orders.window(\\o -> { l: last_value(o.amount) }) }",
+        "requires a `sort(...)` clause",
+    );
+
+    // `count_distinct` rejected in `window`.
+    assert_err_contains(
+        "query bad() { schema::orders.window(\\o -> { c: count_distinct(o.user_id) }) }",
+        "count_distinct",
+    );
+
+    // Window functions outside `window` or inside `group_by`.
+    assert_err_contains(
+        "query bad() { schema::orders.map(\\o -> { rn: row_number() }) }",
+        "only allowed inside `window`",
+    );
+    assert_err_contains(
+        "query bad() { schema::orders.group_by(:user_id, \\o -> { rn: row_number() }) }",
+        "only allowed inside `window`",
+    );
+
+    // Nested window / aggregate calls forbidden.
+    assert_err_contains(
+        "query bad() { schema::orders.window(sort(:amount asc), \\o -> { x: sum(row_number()) }) }",
+        "nested",
+    );
+    assert_err_contains(
+        "query bad() { schema::orders.window(sort(:amount asc), \\o -> { x: lag(sum(o.amount), 1) }) }",
+        "nested",
+    );
+
+    // Reversed frames rejected.
+    assert_err_contains(
+        "query bad() { schema::orders.window(sort(:amount asc), rows(@-1..=@-3), \\o -> { s: sum(o.amount) }) }",
+        "frame start cannot follow frame end",
+    );
+    assert_err_contains(
+        "query bad() { schema::orders.window(sort(:amount asc), rows(@..=@-1), \\o -> { s: sum(o.amount) }) }",
+        "frame start cannot follow frame end",
+    );
+
+    // `range` with explicit offset requires a single numeric `sort` key.
+    assert_err_contains(
+        "query bad() { schema::orders.window(range(@-5..=@), \\o -> { s: sum(o.amount) }) }",
+        "single `sort(...)` key",
+    );
+    assert_err_contains(
+        "query bad() { schema::orders.window(sort(:amount asc, :order_id asc), range(@-5..=@), \\o -> { s: sum(o.amount) }) }",
+        "single `sort(...)` key",
+    );
+    assert_err_contains(
+        "query bad() { schema::orders.window(sort(:status asc), range(@-5..=@), \\o -> { s: sum(o.amount) }) }",
+        "numeric `sort` key",
+    );
+
+    // Record update on implicit base table stays implicit at top level.
+    assert_err_contains(
+        "query bad() { schema::orders.window(sort(:amount asc), \\o -> o { rn: row_number() }) }",
+        "explicit",
     );
 }
