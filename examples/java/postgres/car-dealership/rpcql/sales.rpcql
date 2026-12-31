@@ -1,10 +1,4 @@
-import schema::sales;
-import schema::salespeople;
-import schema::vehicles;
-import schema::models;
-import schema::makes;
-import schema::customers;
-import schema::locations;
+// Tables in this module are referenced inline via `schema::<table>` rather than `import schema::...`.
 
 /// Ordering options for the staff sales leaderboard.
 enum LeaderboardSort {
@@ -22,7 +16,7 @@ query salesperson_leaderboard(
     active_only: bool,
     sort: LeaderboardSort,
 ) {
-    var filtered_salespeople = salespeople;
+    var filtered_salespeople = schema::salespeople;
     if active_only {
         filtered_salespeople = filtered_salespeople.filter(\row -> row.active);
     }
@@ -31,7 +25,7 @@ query salesperson_leaderboard(
     }
 
     let with_loc = filtered_salespeople.inner_join(
-        locations,
+        schema::locations,
         \(person, loc) -> person.location_id == loc.id,
         \(person, loc) -> {
             id: person.id,
@@ -41,7 +35,7 @@ query salesperson_leaderboard(
     );
 
     let joined = with_loc.left_join(
-        sales,
+        schema::sales,
         \(person, sale) -> person.id == sale.salesperson_id,
         \(person, sale) -> {
             id: person.id,
@@ -70,9 +64,9 @@ query salesperson_leaderboard(
 
 /// Returns the most recently completed vehicle sales.
 query recent_sales(limit: int) {
-    sales
+    schema::sales
         .inner_join(
-            vehicles,
+            schema::vehicles,
             \(sale, veh) -> sale.vehicle_id == veh.id,
             \(sale, veh) -> {
                 sale_id: sale.id,
@@ -86,7 +80,7 @@ query recent_sales(limit: int) {
             },
         )
         .inner_join(
-            models,
+            schema::models,
             \(row, model) -> row.model_id == model.id,
             \(row, model) -> {
                 sale_id: row.sale_id,
@@ -101,7 +95,7 @@ query recent_sales(limit: int) {
             },
         )
         .inner_join(
-            makes,
+            schema::makes,
             \(row, make) -> row.make_id == make.id,
             \(row, make) -> {
                 sale_id: row.sale_id,
@@ -116,7 +110,7 @@ query recent_sales(limit: int) {
             },
         )
         .inner_join(
-            customers,
+            schema::customers,
             \(row, cust) -> row.customer_id == cust.id,
             \(row, cust) -> {
                 sale_id: row.sale_id,
@@ -131,7 +125,7 @@ query recent_sales(limit: int) {
             },
         )
         .inner_join(
-            salespeople,
+            schema::salespeople,
             \(row, sp) -> row.salesperson_id == sp.id,
             \(row, sp) -> {
                 sale_id: row.sale_id,
@@ -157,7 +151,7 @@ modify record_sale(
     salesperson_id: int,
     sale_price_cents: int,
 ) {
-    sales
+    schema::sales
         .insert({
             id: id,
             vehicle_id: vehicle_id,

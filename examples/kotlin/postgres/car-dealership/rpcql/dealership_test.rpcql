@@ -1,0 +1,70 @@
+import inventory::NewMake;
+import inventory::import_makes;
+import showroom::list_locations;
+import showroom::require_location;
+
+// Note: PostgreSQL `uuid` literals are not yet constructible in `suite` scripts,
+// so this suite seeds and verifies integer/text-keyed tables and queries.
+suite dealership_suite {
+    db base {
+        locations {
+            { id: 1, name: "Downtown Showroom", city: "Portland", state: "OR", phone: "503-555-0100" },
+            { id: 2, name: "Eastside Auto Mall", city: "Beaverton", state: "OR", phone: "503-555-0142" },
+        }
+        makes {
+            { id: 1, name: "Toyota", country: "Japan" },
+        }
+    }
+
+    db with_northside from base {
+        locations {
+            { id: 3, name: "Northside EV Center", city: "Vancouver", state: "WA", phone: "360-555-0188" },
+        }
+    }
+
+    test require_location_found(location_id: int, expected_name: text) using with_northside {
+        let loc = require_location(location_id);
+        assert_eq(loc.name, expected_name);
+    } params {
+        "downtown": (1, "Downtown Showroom"),
+        "northside inherited": (3, "Northside EV Center"),
+    }
+
+    test require_location_missing_errors() using base {
+        assert_err(require_location(999));
+    }
+
+    test list_locations_empty_lots() using base {
+        assert_eq(list_locations(), [
+            {
+                id: 1,
+                name: "Downtown Showroom",
+                city: "Portland",
+                state: "OR",
+                phone: "503-555-0100",
+                available_vehicles: 0,
+            },
+            {
+                id: 2,
+                name: "Eastside Auto Mall",
+                city: "Beaverton",
+                state: "OR",
+                phone: "503-555-0142",
+                available_vehicles: 0,
+            },
+        ]);
+    }
+
+    test bulk_import_makes_is_idempotent_and_isolated() using base {
+        let inserted = import_makes([
+            NewMake { id: 1, name: "Toyota", country: "Japan" },
+            NewMake { id: 2, name: "Honda", country: "Japan" },
+        ]);
+        assert_eq(inserted, 1);
+    }
+
+    test base_remains_unmodified() using base {
+        assert_eq(len(list_locations()), 2);
+        assert_eq(import_makes([NewMake { id: 2, name: "Honda", country: "Japan" }]), 1);
+    }
+}

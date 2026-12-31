@@ -1,0 +1,183 @@
+import inventory::InventoryFilter;
+import inventory::InventorySort;
+import inventory::NewMake;
+import inventory::counts_by_make;
+import inventory::get_vehicle;
+import inventory::import_makes;
+import inventory::mark_vehicle_sold;
+import inventory::price_ranked_inventory;
+import inventory::search_inventory;
+import showroom::require_location;
+
+suite dealership_suite {
+    db base {
+        locations {
+            { id: 1, name: "Downtown Showroom", city: "Portland", state: "OR", phone: "503-555-0100" },
+            { id: 2, name: "Eastside Auto Mall", city: "Beaverton", state: "OR", phone: "503-555-0142" },
+        }
+        makes {
+            { id: 1, name: "Toyota", country: "Japan" },
+            { id: 2, name: "Honda", country: "Japan" },
+        }
+        models {
+            { id: 1, make_id: 1, name: "Camry", body_style: "sedan" },
+            { id: 2, make_id: 1, name: "RAV4", body_style: "suv" },
+            { id: 3, make_id: 2, name: "Civic", body_style: "sedan" },
+        }
+        vehicles {
+            {
+                id: "00000000-0000-4000-8000-000000000101",
+                vin: "4T1G11AK5PU100001",
+                model_id: 1,
+                location_id: 1,
+                year: 2024,
+                color: "Silver",
+                mileage: 1200,
+                price_cents: 3150000,
+                condition: "new",
+                fuel: "hybrid",
+                status: "available",
+                featured: true,
+                listed_at: "2026-01-10T10:00:00Z",
+            },
+            {
+                id: "00000000-0000-4000-8000-000000000102",
+                vin: "2T3P1RFV8NW200002",
+                model_id: 2,
+                location_id: 1,
+                year: 2022,
+                color: "Blue",
+                mileage: 28400,
+                price_cents: 2990000,
+                condition: "certified",
+                fuel: "hybrid",
+                status: "available",
+                featured: false,
+                listed_at: "2026-01-12T14:30:00Z",
+            },
+            {
+                id: "00000000-0000-4000-8000-000000000103",
+                vin: "2HGFE2F59NH300003",
+                model_id: 3,
+                location_id: 2,
+                year: 2021,
+                color: "Gray",
+                mileage: 41200,
+                price_cents: 2190000,
+                condition: "used",
+                fuel: "gasoline",
+                status: "available",
+                featured: false,
+                listed_at: "2026-01-14T09:15:00Z",
+            },
+        }
+    }
+
+    db with_sold from base {
+        vehicles {
+            {
+                id: "00000000-0000-4000-8000-000000000106",
+                vin: "4T1B11HK2LU600006",
+                model_id: 1,
+                location_id: 1,
+                year: 2020,
+                color: "Black",
+                mileage: 52100,
+                price_cents: 1980000,
+                condition: "used",
+                fuel: "gasoline",
+                status: "sold",
+                featured: false,
+                listed_at: "2025-12-01T08:00:00Z",
+            },
+        }
+    }
+
+    test get_vehicle_present_and_missing(vehicle_id: text, should_exist: bool) using base {
+        let found = get_vehicle(vehicle_id);
+        if should_exist {
+            assert_ne(found, unknown);
+        } else {
+            assert_eq(found, unknown);
+        }
+    } params {
+        "existing camry": ("00000000-0000-4000-8000-000000000101", true),
+        "missing id": ("00000000-0000-4000-8000-000000000999", false),
+    }
+
+    test require_location_found_and_error() using base {
+        let loc = require_location(1);
+        assert_eq(loc.name, "Downtown Showroom");
+        assert_err(require_location(999));
+    }
+
+    test counts_by_make_excludes_sold() using with_sold {
+        assert_eq(counts_by_make(1), [
+            {
+                make: "Toyota",
+                vehicle_count: 2,
+                min_price_cents: 2990000,
+                max_price_cents: 3150000,
+            },
+        ]);
+    }
+
+    test price_ranked_inventory_windows() using base {
+        let ranked = price_ranked_inventory(1);
+        assert_eq(ranked, [
+            {
+                id: "00000000-0000-4000-8000-000000000102",
+                make: "Toyota",
+                model: "RAV4",
+                year: 2022,
+                price_cents: 2990000,
+                rank_in_make: 1,
+                running_make_total_cents: 2990000,
+                prev_price_cents: unknown,
+            },
+            {
+                id: "00000000-0000-4000-8000-000000000101",
+                make: "Toyota",
+                model: "Camry",
+                year: 2024,
+                price_cents: 3150000,
+                rank_in_make: 2,
+                running_make_total_cents: 6140000,
+                prev_price_cents: 2990000,
+            },
+        ]);
+    }
+
+    test mutation_is_isolated() using base {
+        assert_eq(mark_vehicle_sold("00000000-0000-4000-8000-000000000101"), 1);
+        assert_eq(import_makes([NewMake { id: 10, name: "Mazda", country: "Japan" }]), 1);
+        let filter = InventoryFilter {
+            makes: ["Toyota"],
+            body_styles: [],
+            conditions: [],
+            fuel_types: [],
+            location_id: unknown,
+            min_year: unknown,
+            max_year: unknown,
+            min_price_cents: unknown,
+            max_price_cents: unknown,
+            max_mileage: unknown,
+            include_unavailable: false,
+            sort: InventorySort::PriceAsc,
+            limit: unknown,
+            offset: 0,
+        };
+        assert_eq(len(search_inventory(filter)), 1);
+    }
+
+    test base_remains_unmodified() using base {
+        assert_eq(counts_by_make(1), [
+            {
+                make: "Toyota",
+                vehicle_count: 2,
+                min_price_cents: 2990000,
+                max_price_cents: 3150000,
+            },
+        ]);
+    }
+}

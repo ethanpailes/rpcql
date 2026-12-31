@@ -34,6 +34,20 @@ query list_locations() {
         .sort(:name asc)
 }
 
+/// Loads a single dealership location, failing at runtime if the ID does not exist.
+query require_location(location_id: int) {
+    locations
+        .filter(\loc -> loc.id == location_id)
+        .map(\loc -> {
+            id: loc.id,
+            name: loc.name,
+            city: loc.city,
+            state: loc.state,
+            phone: loc.phone,
+        })
+        .one()
+}
+
 /// Lists test drives, optionally filtered by dealership location and appointment status.
 query list_test_drives(location_id: Maybe<int>, status: Maybe<text>) {
     var filtered_drives = test_drives;
@@ -153,11 +167,12 @@ query list_test_drives(location_id: Maybe<int>, status: Maybe<text>) {
         .sort(:scheduled_for asc)
 }
 
-/// Looks up a customer ID by unique email address (0 or 1 rows).
+/// Looks up a customer ID by unique email address, or `unknown` if not found.
 query get_customer_by_email(email: text) {
     customers
         .filter(\customer -> customer.email == email)
         .map(\customer -> { id: customer.id })
+        .first()
 }
 
 /// Inserts a customer or updates their name and phone on a duplicate key.

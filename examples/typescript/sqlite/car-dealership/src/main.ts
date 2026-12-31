@@ -1,574 +1,570 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { open, type Database } from "../../../../../node/rpcqlsqlite/index.mjs";
+import { invokeRpc, RpcError, type RpcContext, type RpcResult } from "./rpc.ts";
 import {
   InventoryClient,
   InventorySort,
+  type CatalogOverview,
+  type GetVehicleRow,
   type InventoryFilter,
   type NewMake,
-  type Patch,
+  type PriceRankedInventoryRow,
+  type SearchInventoryRow,
+  type UpdateVehicleRow,
+  type VehiclePatch,
 } from "./rpcql/inventory.ts";
-import { LeaderboardSort, SalesClient } from "./rpcql/sales.ts";
-import { ShowroomClient } from "./rpcql/showroom.ts";
+import {
+  LeaderboardSort,
+  SalesClient,
+  type RecentSalesRow,
+  type SalespersonLeaderboardRow,
+} from "./rpcql/sales.ts";
+import {
+  ShowroomClient,
+  type ListLocationsRow,
+  type RequireLocationRow,
+} from "./rpcql/showroom.ts";
 
 const BASE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const FUELS = ["gasoline", "hybrid", "electric", "diesel"] as const;
 
-const PAGE_STYLE =
-  "body { font-family: system-ui, sans-serif; max-width: 960px; margin: 1.5rem auto; " +
-  "padding: 0 1rem; line-height: 1.4; }" +
-  "nav { margin-bottom: 1.5rem; border-bottom: 1px solid #ccc; padding-bottom: 0.5rem; }" +
-  "nav a { margin-right: 1rem; }" +
-  "table { border-collapse: collapse; width: 100%; margin: 1rem 0; }" +
-  "th, td { border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; }" +
-  "form.inline > * { margin-right: 0.5rem; margin-bottom: 0.5rem; }" +
-  "fieldset { margin: 1rem 0; }" +
-  "label { display: inline-block; margin-right: 0.75rem; margin-bottom: 0.4rem; }";
-
-function formatDollars(cents: number): string {
-  const whole = Math.trunc(cents / 100);
-  const frac = Math.abs(cents % 100)
-    .toString()
-    .padStart(2, "0");
-  return `$${whole}.${frac}`;
+export interface SearchInventoryRequest {
+  readonly filter: InventoryFilter;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+export interface SearchInventoryResponse {
+  readonly vehicles: readonly SearchInventoryRow[];
 }
 
-function renderPage(title: string, body: string): string {
+export interface GetCatalogOverviewRequest {
+  readonly locationId: number | null;
+}
+
+export interface GetCatalogOverviewResponse {
+  readonly overview: CatalogOverview;
+}
+
+export interface GetPriceRankedInventoryRequest {
+  readonly locationId: number | null;
+}
+
+export interface GetPriceRankedInventoryResponse {
+  readonly entries: readonly PriceRankedInventoryRow[];
+}
+
+export interface GetVehicleRequest {
+  readonly vehicleId: string;
+}
+
+export interface GetVehicleResponse {
+  readonly vehicle: GetVehicleRow;
+}
+
+export interface GetLocationRequest {
+  readonly locationId: number;
+}
+
+export interface GetLocationResponse {
+  readonly location: RequireLocationRow;
+}
+
+export type ListLocationsRequest = Record<string, never>;
+
+export interface ListLocationsResponse {
+  readonly locations: readonly ListLocationsRow[];
+}
+
+export interface UpdateVehicleRequest {
+  readonly vehicleId: string;
+  readonly patch: VehiclePatch;
+}
+
+export interface UpdateVehicleResponse {
+  readonly vehicle: UpdateVehicleRow;
+}
+
+export interface ImportMakesRequest {
+  readonly makes: readonly NewMake[];
+}
+
+export interface ImportMakesResponse {
+  readonly insertedCount: number;
+}
+
+export interface BookTestDriveRequest {
+  readonly vehicleId: string;
+  readonly customerName: string;
+  readonly customerEmail: string;
+  readonly customerPhone: string | null;
+  readonly salespersonId: number | null;
+  readonly scheduledFor: string;
+}
+
+export interface BookTestDriveResponse {
+  readonly testDriveId: string;
+  readonly customerId: string;
+}
+
+export interface CancelTestDriveRequest {
+  readonly testDriveId: string;
+}
+
+export interface CancelTestDriveResponse {
+  readonly deletedCount: number;
+}
+
+export interface RecordSaleRequest {
+  readonly vehicleId: string;
+  readonly buyerName: string;
+  readonly buyerEmail: string;
+  readonly salespersonId: number;
+  readonly salePriceCents: number;
+}
+
+export interface RecordSaleResponse {
+  readonly saleId: string;
+  readonly customerId: string;
+  readonly cancelledTestDrives: number;
+}
+
+export interface GetSalesDashboardRequest {
+  readonly locationId: number | null;
+  readonly activeOnly: boolean;
+  readonly sort: LeaderboardSort;
+  readonly recentLimit: number;
+}
+
+export interface GetSalesDashboardResponse {
+  readonly leaderboard: readonly SalespersonLeaderboardRow[];
+  readonly recentSales: readonly RecentSalesRow[];
+}
+
+function isMissingRowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
   return (
-    `<!doctype html><html><head><meta charset="utf-8">` +
-    `<title>${escapeHtml(title)} — Car Dealership</title>` +
-    `<style>${PAGE_STYLE}</style></head><body>` +
-    `<nav><a href="/">Inventory</a><a href="/staff">Staff Dashboard</a></nav>` +
-    `${body}</body></html>`
+    message.includes("`one()` expected exactly 1 row, got 0") ||
+    message.includes("returned no row")
   );
 }
 
-function parseOptionalInt(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed || !/^-?\d+$/.test(trimmed)) {
-    return null;
-  }
-  const value = Number.parseInt(trimmed, 10);
-  return Number.isSafeInteger(value) ? value : null;
-}
+export class DealershipService {
+  readonly #database: Database;
 
-async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-  }
-  return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
-}
-
-function sendHtml(res: ServerResponse, status: number, htmlBody: string): void {
-  const payload = Buffer.from(htmlBody, "utf8");
-  res.writeHead(status, {
-    "Content-Type": "text/html; charset=utf-8",
-    "Content-Length": payload.length,
-  });
-  res.end(payload);
-}
-
-function sendText(res: ServerResponse, status: number, message: string): void {
-  const payload = Buffer.from(message, "utf8");
-  res.writeHead(status, {
-    "Content-Type": "text/plain; charset=utf-8",
-    "Content-Length": payload.length,
-  });
-  res.end(payload);
-}
-
-function sendRedirect(res: ServerResponse, location: string): void {
-  res.writeHead(303, { Location: location, "Content-Length": 0 });
-  res.end();
-}
-
-function handleIndex(res: ServerResponse, conn: Database, query: URLSearchParams): void {
-  const selectedMake = query.get("make") ?? "";
-  const selectedStyle = query.get("body_style") ?? "";
-  const selectedFuel = query.get("fuel") ?? "";
-  const maxPriceStr = query.get("max_price") ?? "";
-  const selectedLocation = query.get("location_id") ?? "";
-  const rawSort = query.get("sort") ?? "featured";
-
-  let sortKey = "featured";
-  let sortOrder: InventorySort = InventorySort.FeaturedFirst;
-  if (rawSort === "price_asc") {
-    sortKey = "price_asc";
-    sortOrder = InventorySort.PriceAsc;
-  } else if (rawSort === "price_desc") {
-    sortKey = "price_desc";
-    sortOrder = InventorySort.PriceDesc;
-  } else if (rawSort === "year_desc") {
-    sortKey = "year_desc";
-    sortOrder = InventorySort.YearDesc;
-  } else if (rawSort === "mileage_asc") {
-    sortKey = "mileage_asc";
-    sortOrder = InventorySort.MileageAsc;
+  constructor(database: Database) {
+    this.#database = database;
   }
 
-  const maxPriceDollars = parseOptionalInt(maxPriceStr);
-  const filter: InventoryFilter = {
-    makes: selectedMake ? [selectedMake] : [],
-    body_styles: selectedStyle ? [selectedStyle] : [],
-    conditions: [],
-    fuel_types: selectedFuel ? [selectedFuel] : [],
-    location_id: parseOptionalInt(selectedLocation),
-    min_year: null,
-    max_year: null,
-    min_price_cents: null,
-    max_price_cents: maxPriceDollars !== null ? maxPriceDollars * 100 : null,
-    max_mileage: null,
-    include_unavailable: false,
-    sort: sortOrder,
-    limit: null,
-    offset: 0,
-  };
-
-  const inventoryClient = new InventoryClient(conn);
-  const vehicles = inventoryClient.searchInventory(filter);
-  const makes = inventoryClient.countsByMake(null);
-  const styles = inventoryClient.countsByBodyStyle();
-  const locations = new ShowroomClient(conn).listLocations();
-
-  const makeOptions = makes
-    .map(
-      (item) =>
-        `<option value="${escapeHtml(item.make)}"${item.make === selectedMake ? " selected" : ""}>${escapeHtml(item.make)} (${item.vehicle_count})</option>`,
-    )
-    .join("");
-  const styleOptions = styles
-    .map(
-      (item) =>
-        `<option value="${escapeHtml(item.body_style)}"${item.body_style === selectedStyle ? " selected" : ""}>${escapeHtml(item.body_style)} (${item.vehicle_count})</option>`,
-    )
-    .join("");
-  const fuelOptions = FUELS.map(
-    (fuel) => `<option value="${fuel}"${fuel === selectedFuel ? " selected" : ""}>${fuel}</option>`,
-  ).join("");
-  const locationOptions = locations
-    .map(
-      (loc) =>
-        `<option value="${loc.id}"${String(loc.id) === selectedLocation ? " selected" : ""}>${escapeHtml(loc.name)} (${loc.available_vehicles})</option>`,
-    )
-    .join("");
-  const sortOptions = (
-    [
-      ["featured", "Featured"],
-      ["price_asc", "Price: low to high"],
-      ["price_desc", "Price: high to low"],
-      ["year_desc", "Newest"],
-      ["mileage_asc", "Lowest mileage"],
-    ] as const
-  )
-    .map(
-      ([value, label]) =>
-        `<option value="${value}"${value === sortKey ? " selected" : ""}>${label}</option>`,
-    )
-    .join("");
-
-  const vehicleRows =
-    vehicles.length === 0
-      ? `<tr><td colspan="7">No matching vehicles.</td></tr>`
-      : vehicles
-          .map(
-            (vehicle) =>
-              `<tr><td><a href="/vehicles/${escapeHtml(vehicle.id)}">${vehicle.year} ${escapeHtml(vehicle.make)} ${escapeHtml(vehicle.model)}</a>${vehicle.featured ? " ★" : ""}</td>` +
-              `<td>${escapeHtml(vehicle.body_style)}</td><td>${escapeHtml(vehicle.fuel)}</td>` +
-              `<td>${escapeHtml(vehicle.condition)}</td><td>${vehicle.mileage}</td>` +
-              `<td>${formatDollars(vehicle.price_cents)}</td><td>${escapeHtml(vehicle.location_name)}</td></tr>`,
-          )
-          .join("");
-
-  const locationItems = locations
-    .map(
-      (loc) =>
-        `<li>${escapeHtml(loc.name)} — ${escapeHtml(loc.city)}, ${escapeHtml(loc.state)} (${escapeHtml(loc.phone)}): ${loc.available_vehicles} available</li>`,
-    )
-    .join("");
-
-  const body =
-    `<h1>Inventory</h1><form class="inline" method="get" action="/">` +
-    `<select name="make"><option value="">All makes</option>${makeOptions}</select>` +
-    `<select name="body_style"><option value="">All body styles</option>${styleOptions}</select>` +
-    `<select name="fuel"><option value="">All fuels</option>${fuelOptions}</select>` +
-    `<input type="number" name="max_price" placeholder="Max price ($)" value="${escapeHtml(maxPriceStr)}" min="0">` +
-    `<select name="location_id"><option value="">All locations</option>${locationOptions}</select>` +
-    `<select name="sort">${sortOptions}</select>` +
-    `<button type="submit">Filter</button><a href="/">Reset</a></form>` +
-    `<table><tr><th>Vehicle</th><th>Style</th><th>Fuel</th><th>Condition</th><th>Mileage</th><th>Price</th><th>Location</th></tr>${vehicleRows}</table>` +
-    `<h2>Locations</h2><ul>${locationItems}</ul>`;
-  sendHtml(res, 200, renderPage("Inventory", body));
-}
-
-function handleVehicle(res: ServerResponse, conn: Database, vehicleId: string): void {
-  const vehicle = new InventoryClient(conn).getVehicle(vehicleId)[0];
-  if (!vehicle) {
-    sendText(res, 404, "not found");
-    return;
+  searchInventory(
+    _context: RpcContext,
+    request: SearchInventoryRequest,
+  ): SearchInventoryResponse {
+    const vehicles = new InventoryClient(this.#database).searchInventory(request.filter);
+    return { vehicles };
   }
-  const escapedId = escapeHtml(vehicle.id);
-  const title = `${vehicle.year} ${vehicle.make} ${vehicle.model}`;
-  const notesText = vehicle.notes !== null ? escapeHtml(vehicle.notes) : "None";
-  const actionsHtml =
-    vehicle.status === "available"
-      ? `<fieldset><legend>Book a Test Drive</legend>` +
-        `<form method="post" action="/vehicles/${escapedId}/test-drives">` +
-        `<label>Name: <input type="text" name="name" required></label>` +
-        `<label>Email: <input type="email" name="email" required></label>` +
-        `<label>Phone: <input type="text" name="phone"></label>` +
-        `<label>When (ISO): <input type="text" name="scheduled_for" value="2026-03-01T14:00:00Z" required></label>` +
-        `<button type="submit">Schedule</button></form></fieldset>` +
-        `<fieldset><legend>Record Sale</legend>` +
-        `<form method="post" action="/vehicles/${escapedId}/sell">` +
-        `<label>Buyer Name: <input type="text" name="name" required></label>` +
-        `<label>Buyer Email: <input type="email" name="email" required></label>` +
-        `<label>Salesperson ID: <input type="number" name="salesperson_id" value="1" required></label>` +
-        `<label>Sale Price ($): <input type="number" name="sale_price" value="${Math.trunc(vehicle.price_cents / 100)}" required></label>` +
-        `<button type="submit">Complete Sale</button></form></fieldset>`
-      : "";
 
-  const body =
-    `<h1>${escapeHtml(title)}</h1>` +
-    `<p><strong>Status:</strong> ${escapeHtml(vehicle.status)} | <strong>Price:</strong> ${formatDollars(vehicle.price_cents)} | <strong>Mileage:</strong> ${vehicle.mileage} mi</p>` +
-    `<p><strong>VIN:</strong> ${escapeHtml(vehicle.vin)} | <strong>Color:</strong> ${escapeHtml(vehicle.color)} | <strong>Condition:</strong> ${escapeHtml(vehicle.condition)} | <strong>Fuel:</strong> ${escapeHtml(vehicle.fuel)} | <strong>Style:</strong> ${escapeHtml(vehicle.body_style)}</p>` +
-    `<p><strong>Notes:</strong> ${notesText}</p>` +
-    `<p><strong>Location:</strong> ${escapeHtml(vehicle.location_name)}, ${escapeHtml(vehicle.location_city)}, ${escapeHtml(vehicle.location_state)} (${escapeHtml(vehicle.location_phone)})</p>` +
-    `<fieldset><legend>Update Listing</legend>` +
-    `<form method="post" action="/vehicles/${escapedId}/patch">` +
-    `<label>Price ($): <input type="number" name="price" placeholder="leave blank to keep"></label>` +
-    `<label>Notes: <input type="text" name="notes" placeholder="leave blank to keep"></label>` +
-    `<label><input type="checkbox" name="clear_notes" value="1"> Clear notes</label>` +
-    `<button type="submit">Save</button></form></fieldset>` +
-    actionsHtml;
-  sendHtml(res, 200, renderPage(title, body));
-}
+  getCatalogOverview(
+    _context: RpcContext,
+    request: GetCatalogOverviewRequest,
+  ): GetCatalogOverviewResponse {
+    const overview = new InventoryClient(this.#database).catalogOverview(request.locationId);
+    return { overview };
+  }
 
-function handlePatch(
-  res: ServerResponse,
-  conn: Database,
-  vehicleId: string,
-  form: URLSearchParams,
-): void {
-  const priceRaw = (form.get("price") ?? "").trim();
-  let pricePatch: Patch<number> = "Keep";
-  if (priceRaw) {
-    const dollars = parseOptionalInt(priceRaw);
-    if (dollars === null) {
-      sendText(res, 400, "invalid price");
-      return;
+  getPriceRankedInventory(
+    _context: RpcContext,
+    request: GetPriceRankedInventoryRequest,
+  ): GetPriceRankedInventoryResponse {
+    const entries = new InventoryClient(this.#database).priceRankedInventory(request.locationId);
+    return { entries };
+  }
+
+  getVehicle(_context: RpcContext, request: GetVehicleRequest): GetVehicleResponse {
+    const vehicle = new InventoryClient(this.#database).getVehicle(request.vehicleId);
+    if (vehicle === null) {
+      throw new RpcError("NOT_FOUND", `vehicle ${request.vehicleId} not found`);
     }
-    pricePatch = { Set: dollars * 100 };
+    return { vehicle };
   }
 
-  const notesRaw = (form.get("notes") ?? "").trim();
-  let notesPatch: Patch<string | null> = "Keep";
-  if (form.get("clear_notes") === "1") {
-    notesPatch = { Set: null };
-  } else if (notesRaw) {
-    notesPatch = { Set: notesRaw };
-  }
-
-  new InventoryClient(conn).updateVehicle(vehicleId, {
-    price_cents: pricePatch,
-    mileage: "Keep",
-    featured: "Keep",
-    notes: notesPatch,
-  });
-  sendRedirect(res, `/vehicles/${vehicleId}`);
-}
-
-function handleBookTestDrive(
-  res: ServerResponse,
-  conn: Database,
-  vehicleId: string,
-  form: URLSearchParams,
-): void {
-  const rawPhone = (form.get("phone") ?? "").trim();
-  const phone = rawPhone || null;
-
-  const booked = conn.transaction((tx) => {
-    const found = new InventoryClient(tx).getVehicle(vehicleId)[0];
-    if (!found || found.status !== "available") {
-      return false;
-    }
-    const showroomClient = new ShowroomClient(tx);
-    const [upserted] = showroomClient.upsertCustomer(
-      randomUUID(),
-      form.get("name") ?? "",
-      form.get("email") ?? "",
-      phone,
-    );
-    if (!upserted) {
-      throw new Error("upsertCustomer returned no row");
-    }
-    showroomClient.insertTestDrive(
-      randomUUID(),
-      vehicleId,
-      upserted.id,
-      null,
-      form.get("scheduled_for") ?? "",
-    );
-    return true;
-  });
-
-  if (!booked) {
-    sendText(res, 409, "vehicle is not available");
-    return;
-  }
-  sendRedirect(res, "/staff");
-}
-
-function handleSell(
-  res: ServerResponse,
-  conn: Database,
-  vehicleId: string,
-  form: URLSearchParams,
-): void {
-  const salespersonId = parseOptionalInt(form.get("salesperson_id") ?? "");
-  if (salespersonId === null) {
-    sendText(res, 400, "invalid salesperson_id");
-    return;
-  }
-  const saleDollars = parseOptionalInt(form.get("sale_price") ?? "");
-  if (saleDollars === null) {
-    sendText(res, 400, "invalid sale_price");
-    return;
-  }
-
-  const sold = conn.transaction((tx) => {
-    const updated = new InventoryClient(tx).markVehicleSold(vehicleId);
-    if (updated === 0) {
-      return false;
-    }
-    const showroomClient = new ShowroomClient(tx);
-    const [upserted] = showroomClient.upsertCustomer(
-      randomUUID(),
-      form.get("name") ?? "",
-      form.get("email") ?? "",
-      null,
-    );
-    if (!upserted) {
-      throw new Error("upsertCustomer returned no row");
-    }
-    new SalesClient(tx).recordSale(
-      randomUUID(),
-      vehicleId,
-      upserted.id,
-      salespersonId,
-      saleDollars * 100,
-    );
-    showroomClient.cancelScheduledTestDrives(vehicleId);
-    return true;
-  });
-
-  if (!sold) {
-    sendText(res, 409, "vehicle is not available");
-    return;
-  }
-  sendRedirect(res, "/staff");
-}
-
-function handleDeleteTestDrive(res: ServerResponse, conn: Database, testDriveId: string): void {
-  new ShowroomClient(conn).deleteTestDrive(testDriveId);
-  sendRedirect(res, "/staff");
-}
-
-function handleImportMakes(res: ServerResponse, conn: Database, form: URLSearchParams): void {
-  const rawRows = form.get("rows") ?? "";
-  const makes: NewMake[] = [];
-  for (const line of rawRows.split(/\r?\n/)) {
-    const trimmedLine = line.trim();
-    if (!trimmedLine) {
-      continue;
-    }
-    const fields = trimmedLine.split(",");
-    if (fields.length !== 3) {
-      sendText(res, 400, `invalid make row: ${trimmedLine}`);
-      return;
-    }
-    const makeId = parseOptionalInt(fields[0]!);
-    const makeName = fields[1]!.trim();
-    const country = fields[2]!.trim();
-    if (makeId === null || !makeName || !country) {
-      sendText(res, 400, `invalid make row: ${trimmedLine}`);
-      return;
-    }
-    makes.push({ id: makeId, name: makeName, country });
-  }
-  new InventoryClient(conn).importMakes(makes);
-  sendRedirect(res, "/staff");
-}
-
-function handleStaff(res: ServerResponse, conn: Database, query: URLSearchParams): void {
-  const showAll = query.get("all") === "1";
-  const rawSort = query.get("sort") ?? "revenue";
-  const sortKey = rawSort === "deals" || rawSort === "name" ? rawSort : "revenue";
-  const sortOrder =
-    sortKey === "deals"
-      ? LeaderboardSort.DealsDesc
-      : sortKey === "name"
-        ? LeaderboardSort.NameAsc
-        : LeaderboardSort.RevenueDesc;
-
-  const drives = new ShowroomClient(conn).listTestDrives(null, "scheduled");
-  const salesClient = new SalesClient(conn);
-  const board = salesClient.salespersonLeaderboard(null, !showAll, sortOrder);
-  const recent = salesClient.recentSales(10);
-
-  const driveRows =
-    drives.length === 0
-      ? `<tr><td colspan="6">No scheduled test drives.</td></tr>`
-      : drives
-          .map(
-            (drive) =>
-              `<tr><td>${escapeHtml(drive.scheduled_for)}</td>` +
-              `<td><a href="/vehicles/${escapeHtml(drive.vehicle_id)}">${drive.vehicle_year} ${escapeHtml(drive.make)} ${escapeHtml(drive.model)}</a></td>` +
-              `<td>${escapeHtml(drive.customer_name)} (${escapeHtml(drive.customer_email)})</td>` +
-              `<td>${escapeHtml(drive.location_name)}</td>` +
-              `<td>${escapeHtml(drive.salesperson_name ?? "unassigned")}</td>` +
-              `<td><form method="post" action="/test-drives/${escapeHtml(drive.id)}/delete"><button type="submit">Delete</button></form></td></tr>`,
-          )
-          .join("");
-
-  const toggleLink = showAll
-    ? `<a href="/staff?sort=${sortKey}">Active only</a>`
-    : `<a href="/staff?sort=${sortKey}&amp;all=1">Include inactive</a>`;
-  const boardRows = board
-    .map(
-      (entry) =>
-        `<tr><td>${escapeHtml(entry.full_name)}</td><td>${escapeHtml(entry.location_name)}</td>` +
-        `<td>${entry.deals_closed}</td><td>${entry.total_revenue_cents !== null ? formatDollars(entry.total_revenue_cents) : "$0.00"}</td></tr>`,
-    )
-    .join("");
-  const saleRows =
-    recent.length === 0
-      ? `<tr><td colspan="5">No sales yet.</td></tr>`
-      : recent
-          .map(
-            (sale) =>
-              `<tr><td>${escapeHtml(sale.sold_at)}</td>` +
-              `<td>${sale.year} ${escapeHtml(sale.make)} ${escapeHtml(sale.model)}</td>` +
-              `<td>${escapeHtml(sale.customer_name)}</td><td>${escapeHtml(sale.salesperson_name)}</td>` +
-              `<td>${formatDollars(sale.sale_price_cents)}</td></tr>`,
-          )
-          .join("");
-
-  const body =
-    `<h1>Staff Dashboard</h1><h2>Scheduled Test Drives</h2>` +
-    `<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th><th>Action</th></tr>${driveRows}</table>` +
-    `<h2>Salesperson Leaderboard</h2>` +
-    `<p>Sort: <a href="/staff?sort=revenue">Revenue</a> | <a href="/staff?sort=deals">Deals</a> | <a href="/staff?sort=name">Name</a> | ${toggleLink}</p>` +
-    `<table><tr><th>Name</th><th>Location</th><th>Deals</th><th>Revenue</th></tr>${boardRows}</table>` +
-    `<h2>Recent Sales</h2>` +
-    `<table><tr><th>Sold At</th><th>Vehicle</th><th>Buyer</th><th>Salesperson</th><th>Price</th></tr>${saleRows}</table>` +
-    `<h2>Import Makes</h2>` +
-    `<form method="post" action="/makes/import"><textarea name="rows" rows="3" cols="32" placeholder="100,Rivian,USA&#10;101,Lucid,USA"></textarea><br><button type="submit">Import</button></form>`;
-  sendHtml(res, 200, renderPage("Staff Dashboard", body));
-}
-
-export function createServer(conn: Database): Server {
-  return http.createServer(async (req, res) => {
+  getLocation(_context: RpcContext, request: GetLocationRequest): GetLocationResponse {
     try {
-      const url = new URL(req.url ?? "/", "http://localhost");
-      const path = url.pathname;
-      if (req.method === "GET") {
-        if (path === "/") {
-          handleIndex(res, conn, url.searchParams);
-        } else if (path === "/staff") {
-          handleStaff(res, conn, url.searchParams);
-        } else if (path.startsWith("/vehicles/")) {
-          const vehicleId = decodeURIComponent(path.slice("/vehicles/".length));
-          if (!vehicleId || vehicleId.includes("/")) {
-            sendText(res, 404, "not found");
-          } else {
-            handleVehicle(res, conn, vehicleId);
-          }
-        } else {
-          sendText(res, 404, "not found");
-        }
-      } else if (req.method === "POST") {
-        const form = await readForm(req);
-        const parts = path.split("/").filter((part) => part.length > 0);
-        if (parts.length === 3 && parts[0] === "vehicles") {
-          const vehicleId = decodeURIComponent(parts[1]!);
-          const action = parts[2];
-          if (action === "patch") {
-            handlePatch(res, conn, vehicleId, form);
-          } else if (action === "test-drives") {
-            handleBookTestDrive(res, conn, vehicleId, form);
-          } else if (action === "sell") {
-            handleSell(res, conn, vehicleId, form);
-          } else {
-            sendText(res, 404, "not found");
-          }
-        } else if (parts.length === 3 && parts[0] === "test-drives" && parts[2] === "delete") {
-          handleDeleteTestDrive(res, conn, decodeURIComponent(parts[1]!));
-        } else if (parts.length === 2 && parts[0] === "makes" && parts[1] === "import") {
-          handleImportMakes(res, conn, form);
-        } else {
-          sendText(res, 404, "not found");
-        }
-      } else {
-        sendText(res, 405, "method not allowed");
+      const location = new ShowroomClient(this.#database).requireLocation(request.locationId);
+      return { location };
+    } catch (error) {
+      if (isMissingRowError(error)) {
+        throw new RpcError("NOT_FOUND", `location ${request.locationId} not found`, {
+          cause: error,
+        });
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      sendText(res, 500, message);
+      throw error;
     }
-  });
+  }
+
+  listLocations(_context: RpcContext, _request: ListLocationsRequest): ListLocationsResponse {
+    const locations = new ShowroomClient(this.#database).listLocations();
+    return { locations };
+  }
+
+  updateVehicle(_context: RpcContext, request: UpdateVehicleRequest): UpdateVehicleResponse {
+    const [vehicle] = new InventoryClient(this.#database).updateVehicle(
+      request.vehicleId,
+      request.patch,
+    );
+    if (!vehicle) {
+      throw new RpcError("NOT_FOUND", `vehicle ${request.vehicleId} not found`);
+    }
+    return { vehicle };
+  }
+
+  importMakes(_context: RpcContext, request: ImportMakesRequest): ImportMakesResponse {
+    const insertedCount = new InventoryClient(this.#database).importMakes(request.makes);
+    return { insertedCount };
+  }
+
+  bookTestDrive(_context: RpcContext, request: BookTestDriveRequest): BookTestDriveResponse {
+    if (!request.customerName.trim() || !request.customerEmail.trim()) {
+      throw new RpcError("INVALID_ARGUMENT", "customerName and customerEmail are required");
+    }
+    return this.#database.transaction((transaction) => {
+      const vehicle = new InventoryClient(transaction).getVehicle(request.vehicleId);
+      if (vehicle === null) {
+        throw new RpcError("NOT_FOUND", `vehicle ${request.vehicleId} not found`);
+      }
+      if (vehicle.status !== "available") {
+        throw new RpcError("FAILED_PRECONDITION", `vehicle ${request.vehicleId} is not available`);
+      }
+      const showroomClient = new ShowroomClient(transaction);
+      const [customer] = showroomClient.upsertCustomer(
+        randomUUID(),
+        request.customerName,
+        request.customerEmail,
+        request.customerPhone,
+      );
+      if (!customer) {
+        throw new Error("upsertCustomer returned no row");
+      }
+      const testDriveId = randomUUID();
+      showroomClient.insertTestDrive(
+        testDriveId,
+        request.vehicleId,
+        customer.id,
+        request.salespersonId,
+        request.scheduledFor,
+      );
+      return { testDriveId, customerId: customer.id };
+    });
+  }
+
+  cancelTestDrive(_context: RpcContext, request: CancelTestDriveRequest): CancelTestDriveResponse {
+    const deletedCount = new ShowroomClient(this.#database).deleteTestDrive(request.testDriveId);
+    if (deletedCount === 0) {
+      throw new RpcError("NOT_FOUND", `test drive ${request.testDriveId} not found`);
+    }
+    return { deletedCount };
+  }
+
+  recordSale(_context: RpcContext, request: RecordSaleRequest): RecordSaleResponse {
+    if (!request.buyerName.trim() || !request.buyerEmail.trim()) {
+      throw new RpcError("INVALID_ARGUMENT", "buyerName and buyerEmail are required");
+    }
+    return this.#database.transaction((transaction) => {
+      const soldCount = new InventoryClient(transaction).markVehicleSold(request.vehicleId);
+      if (soldCount === 0) {
+        throw new RpcError("FAILED_PRECONDITION", `vehicle ${request.vehicleId} is not available`);
+      }
+      const showroomClient = new ShowroomClient(transaction);
+      const cancelledTestDrives = showroomClient.cancelScheduledTestDrives(request.vehicleId);
+      const [customer] = showroomClient.upsertCustomer(
+        randomUUID(),
+        request.buyerName,
+        request.buyerEmail,
+        null,
+      );
+      if (!customer) {
+        throw new Error("upsertCustomer returned no row");
+      }
+      const [sale] = new SalesClient(transaction).recordSale(
+        randomUUID(),
+        request.vehicleId,
+        customer.id,
+        request.salespersonId,
+        request.salePriceCents,
+      );
+      if (!sale) {
+        throw new Error("recordSale returned no row");
+      }
+      return { saleId: sale.id, customerId: customer.id, cancelledTestDrives };
+    });
+  }
+
+  getSalesDashboard(
+    _context: RpcContext,
+    request: GetSalesDashboardRequest,
+  ): GetSalesDashboardResponse {
+    const salesClient = new SalesClient(this.#database);
+    const leaderboard = salesClient.salespersonLeaderboard(
+      request.locationId,
+      request.activeOnly,
+      request.sort,
+    );
+    const recentSales = salesClient.recentSales(request.recentLimit);
+    return { leaderboard, recentSales };
+  }
 }
 
-function parseAddr(rawAddr: string): [string, number] {
-  const colon = rawAddr.lastIndexOf(":");
-  return [rawAddr.slice(0, colon), Number.parseInt(rawAddr.slice(colon + 1), 10)];
+function formatDollars(cents: number): string {
+  const whole = Math.trunc(cents / 100);
+  const fraction = Math.abs(cents % 100)
+    .toString()
+    .padStart(2, "0");
+  return `$${whole}.${fraction}`;
 }
 
-function main(): void {
+export async function runDemo(service: DealershipService): Promise<void> {
+  let requestCounter = 0;
+
+  async function callRpc<Request, Response>(
+    method: string,
+    request: Request,
+    handler: (context: RpcContext, request: Request) => Response | Promise<Response>,
+    summarize: (response: Response) => string,
+  ): Promise<RpcResult<Response>> {
+    requestCounter += 1;
+    const requestId = `req-${String(requestCounter).padStart(2, "0")}`;
+    const result = await invokeRpc(method, { requestId }, request, handler);
+    if (result.code === "OK") {
+      console.log(`[${requestId}] ${method} -> OK: ${summarize(result.response)}`);
+    } else {
+      console.log(`[${requestId}] ${method} -> ${result.code}: ${result.message}`);
+    }
+    return result;
+  }
+
+  const camryId = "00000000-0000-4000-8000-000000000101";
+  const civicId = "00000000-0000-4000-8000-000000000103";
+  const rivianId = "00000000-0000-4000-8000-000000000105";
+  const missingVehicleId = "00000000-0000-4000-8000-000000000999";
+
+  await callRpc(
+    "DealershipService/searchInventory",
+    {
+      filter: {
+        makes: [],
+        body_styles: [],
+        conditions: [],
+        fuel_types: [],
+        location_id: null,
+        min_year: null,
+        max_year: null,
+        min_price_cents: null,
+        max_price_cents: null,
+        max_mileage: null,
+        include_unavailable: false,
+        sort: InventorySort.FeaturedFirst,
+        limit: null,
+        offset: 0,
+      },
+    },
+    (context, request) => service.searchInventory(context, request),
+    ({ vehicles }) => {
+      const top = vehicles[0];
+      const topLabel = top ? `${top.year} ${top.make} ${top.model}` : "none";
+      return `${vehicles.length} available (top: ${topLabel})`;
+    },
+  );
+
+  await callRpc(
+    "DealershipService/getCatalogOverview",
+    { locationId: null },
+    (context, request) => service.getCatalogOverview(context, request),
+    ({ overview }) => {
+      const pick = overview.featured_pick;
+      const pickLabel = pick
+        ? `${pick.year} ${pick.make} ${pick.model} @ ${formatDollars(pick.price_cents)}`
+        : "none";
+      return `${overview.makes.length} makes, ${overview.body_styles.length} body styles, featured=${pickLabel}`;
+    },
+  );
+
+  await callRpc(
+    "DealershipService/getPriceRankedInventory",
+    { locationId: null },
+    (context, request) => service.getPriceRankedInventory(context, request),
+    ({ entries }) =>
+      entries
+        .map((entry) => {
+          const previous =
+            entry.prev_price_cents === null ? "n/a" : formatDollars(entry.prev_price_cents);
+          const running =
+            entry.running_make_total_cents === null
+              ? "n/a"
+              : formatDollars(entry.running_make_total_cents);
+          return `${entry.make}#${entry.rank_in_make} ${entry.model} ${formatDollars(entry.price_cents)} (prev=${previous}, sum=${running})`;
+        })
+        .join("; "),
+  );
+
+  await callRpc(
+    "DealershipService/getVehicle",
+    { vehicleId: camryId },
+    (context, request) => service.getVehicle(context, request),
+    ({ vehicle }) =>
+      `${vehicle.year} ${vehicle.make} ${vehicle.model} ${formatDollars(vehicle.price_cents)} [${vehicle.status}]`,
+  );
+
+  await callRpc(
+    "DealershipService/getVehicle",
+    { vehicleId: missingVehicleId },
+    (context, request) => service.getVehicle(context, request),
+    ({ vehicle }) => vehicle.id,
+  );
+
+  await callRpc(
+    "DealershipService/listLocations",
+    {},
+    (context, request) => service.listLocations(context, request),
+    ({ locations }) =>
+      locations.map((location) => `${location.name} (${location.available_vehicles})`).join(", "),
+  );
+
+  await callRpc(
+    "DealershipService/getLocation",
+    { locationId: 1 },
+    (context, request) => service.getLocation(context, request),
+    ({ location }) => `${location.name} — ${location.city}, ${location.state}`,
+  );
+
+  await callRpc(
+    "DealershipService/getLocation",
+    { locationId: 999 },
+    (context, request) => service.getLocation(context, request),
+    ({ location }) => location.name,
+  );
+
+  await callRpc(
+    "DealershipService/updateVehicle",
+    {
+      vehicleId: civicId,
+      patch: {
+        price_cents: { Set: 2140000 },
+        mileage: "Keep" as const,
+        featured: "Keep" as const,
+        notes: { Set: "Price reduced for weekend event." },
+      },
+    },
+    (context, request) => service.updateVehicle(context, request),
+    ({ vehicle }) =>
+      `${vehicle.id} price=${formatDollars(vehicle.price_cents)} notes=${JSON.stringify(vehicle.notes)}`,
+  );
+
+  await callRpc(
+    "DealershipService/importMakes",
+    {
+      makes: [
+        { id: 100, name: "Lucid", country: "USA" },
+        { id: 101, name: "Toyota", country: "Japan" },
+      ],
+    },
+    (context, request) => service.importMakes(context, request),
+    ({ insertedCount }) => `inserted=${insertedCount}`,
+  );
+
+  const booked = await callRpc(
+    "DealershipService/bookTestDrive",
+    {
+      vehicleId: camryId,
+      customerName: "Taylor Morgan",
+      customerEmail: "taylor@example.com",
+      customerPhone: "503-555-0177",
+      salespersonId: 1,
+      scheduledFor: "2026-03-10T14:00:00Z",
+    },
+    (context, request) => service.bookTestDrive(context, request),
+    ({ testDriveId, customerId }) => `testDriveId=${testDriveId} customerId=${customerId}`,
+  );
+
+  if (booked.code === "OK") {
+    await callRpc(
+      "DealershipService/cancelTestDrive",
+      { testDriveId: booked.response.testDriveId },
+      (context, request) => service.cancelTestDrive(context, request),
+      ({ deletedCount }) => `deleted=${deletedCount}`,
+    );
+  }
+
+  await callRpc(
+    "DealershipService/recordSale",
+    {
+      vehicleId: rivianId,
+      buyerName: "Casey Nguyen",
+      buyerEmail: "casey@example.com",
+      salespersonId: 2,
+      salePriceCents: 7850000,
+    },
+    (context, request) => service.recordSale(context, request),
+    ({ saleId, cancelledTestDrives }) =>
+      `saleId=${saleId} cancelledTestDrives=${cancelledTestDrives}`,
+  );
+
+  await callRpc(
+    "DealershipService/recordSale",
+    {
+      vehicleId: rivianId,
+      buyerName: "Repeat Buyer",
+      buyerEmail: "repeat@example.com",
+      salespersonId: 2,
+      salePriceCents: 7850000,
+    },
+    (context, request) => service.recordSale(context, request),
+    ({ saleId }) => saleId,
+  );
+
+  await callRpc(
+    "DealershipService/getSalesDashboard",
+    {
+      locationId: null,
+      activeOnly: true,
+      sort: LeaderboardSort.RevenueDesc,
+      recentLimit: 5,
+    },
+    (context, request) => service.getSalesDashboard(context, request),
+    ({ leaderboard, recentSales }) => {
+      const leader = leaderboard[0];
+      const leaderLabel = leader
+        ? `${leader.full_name} (${leader.deals_closed} deals, ${formatDollars(leader.total_revenue_cents ?? 0)})`
+        : "none";
+      return `${leaderboard.length} active reps (leader: ${leaderLabel}), ${recentSales.length} recent sales`;
+    },
+  );
+}
+
+async function main(): Promise<void> {
   const setupFlag = process.argv.includes("--setup");
   const envPath = process.env["DATABASE_PATH"] ?? "";
   const dbPath = envPath || ":memory:";
   const shouldSetup = setupFlag || !envPath;
 
-  const conn = open(dbPath);
-  conn.execBatch("PRAGMA foreign_keys = ON;");
-  if (shouldSetup) {
-    conn.execBatch(readFileSync(resolve(BASE_DIR, "schema.sql"), "utf8"));
-    conn.execBatch(readFileSync(resolve(BASE_DIR, "seed.sql"), "utf8"));
+  const database = open(dbPath);
+  try {
+    database.execBatch("PRAGMA foreign_keys = ON;");
+    if (shouldSetup) {
+      database.execBatch(readFileSync(resolve(BASE_DIR, "schema.sql"), "utf8"));
+      database.execBatch(readFileSync(resolve(BASE_DIR, "seed.sql"), "utf8"));
+    }
+    await runDemo(new DealershipService(database));
+  } finally {
+    database.close();
   }
-
-  const rawAddr = process.env["ADDR"] || "127.0.0.1:8080";
-  const [host, port] = parseAddr(rawAddr);
-  const server = createServer(conn);
-  const shutdown = (): void => {
-    server.close(() => {
-      conn.close();
-      process.exit(0);
-    });
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
-
-  server.listen(port, host, () => {
-    console.log(`Listening on http://${rawAddr}`);
-  });
 }
 
 const isMain =
   process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  main();
+  main().catch((error: unknown) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

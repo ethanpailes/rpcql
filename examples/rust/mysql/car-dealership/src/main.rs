@@ -1,21 +1,22 @@
-mod http;
+#[allow(dead_code)]
+mod rpc;
 mod rpcql;
 
-use http::{Request, Response, escape_html, read_request, write_response};
+use rpc::{RpcContext, RpcResult, Status, call_rpc};
 use rpcql::inventory::{
-    InventoryClient, InventoryFilter, InventorySort, NewMake, Patch, VehiclePatch,
+    CatalogOverview, GetVehicleRow, InventoryClient, InventoryFilter, InventorySort, NewMake,
+    Patch, PriceRankedInventoryRow, SearchInventoryRow, VehiclePatch,
 };
-use rpcql::sales::{LeaderboardSort, SalesClient};
-use rpcql::showroom::ShowroomClient;
+use rpcql::sales::{LeaderboardSort, RecentSalesRow, SalesClient, SalespersonLeaderboardRow};
+use rpcql::showroom::{ListLocationsRow, RequireLocationRow, ShowroomClient};
 use rpcql_mysql::MysqlScalar;
 use std::env;
-use std::fmt::Write;
-use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Minimal session interface bridging any MySQL driver (e.g. `mysql::Conn`) to this app.
+/// Minimal session interface bridging any MySQL driver (e.g. `mysql::Conn`) to this service.
+#[allow(dead_code)]
 pub trait DbSession {
     type Error: std::fmt::Display;
 
@@ -32,12 +33,12 @@ pub trait DbSession {
     fn rollback(&mut self) -> Result<(), Self::Error>;
 }
 
-struct SessionRef<'a, S>(&'a mut S);
+struct SessionRef<'session, Session>(&'session mut Session);
 
 macro_rules! impl_mysql_executor {
     ($trait_path:path) => {
-        impl<S: DbSession> $trait_path for SessionRef<'_, S> {
-            type Error = S::Error;
+        impl<Session: DbSession> $trait_path for SessionRef<'_, Session> {
+            type Error = Session::Error;
 
             fn query(
                 &mut self,
@@ -64,628 +65,845 @@ impl_mysql_executor!(rpcql::sales::MysqlExecutor);
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[allow(dead_code)]
 fn new_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|dur| dur.as_nanos())
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("id-{nanos:x}-{seq}")
 }
 
+#[allow(dead_code)]
 fn format_dollars(cents: i64) -> String {
     format!("${}.{:02}", cents / 100, (cents % 100).abs())
 }
 
-fn page(title: &str, body: &str) -> String {
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{} — Car Dealership</title>\
-<style>\
-body {{ font-family: system-ui, sans-serif; max-width: 960px; margin: 1.5rem auto; padding: 0 1rem; line-height: 1.4; }}\
-nav {{ margin-bottom: 1.5rem; border-bottom: 1px solid #ccc; padding-bottom: 0.5rem; }}\
-nav a {{ margin-right: 1rem; }}\
-table {{ border-collapse: collapse; width: 100%; margin: 1rem 0; }}\
-th, td {{ border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; }}\
-form.inline > * {{ margin-right: 0.5rem; margin-bottom: 0.5rem; }}\
-fieldset {{ margin: 1rem 0; }}\
-label {{ display: inline-block; margin-right: 0.75rem; margin-bottom: 0.4rem; }}\
-</style></head><body>\
-<nav><a href=\"/\">Inventory</a><a href=\"/staff\">Staff Dashboard</a></nav>\
-{body}</body></html>",
-        escape_html(title)
-    )
-}
-
-fn main() -> ExitCode {
-    let addr = env::var("ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
-    eprintln!(
-        "This example is driver-agnostic so it compiles without fetching an external MySQL crate.\n\
-         Implement `DbSession` for your preferred driver (e.g. `mysql::Conn`) and call `serve(&addr, session)` (see README.md).\n\
-         Configured ADDR={addr}."
-    );
-    ExitCode::FAILURE
+#[allow(dead_code)]
+pub struct SearchInventoryRequest {
+    pub filter: InventoryFilter,
 }
 
 #[allow(dead_code)]
-pub fn serve<S: DbSession>(addr: &str, session: &mut S) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind(addr)?;
-    println!("Listening on http://{addr}");
-    for incoming in listener.incoming() {
-        let mut stream = match incoming {
-            Ok(sock) => sock,
-            Err(err) => {
-                eprintln!("accept error: {err}");
-                continue;
-            }
-        };
-        let req = match read_request(&stream) {
-            Ok(Some(req)) => req,
-            Ok(None) => continue,
-            Err(err) => {
-                eprintln!("read error: {err}");
-                continue;
-            }
-        };
-        let resp = route(session, &req)
-            .unwrap_or_else(|err| Response::text(500, "Internal Server Error", err));
-        if let Err(err) = write_response(&mut stream, &resp) {
-            eprintln!("write error: {err}");
-        }
-    }
-    Ok(())
+pub struct SearchInventoryResponse {
+    pub vehicles: Vec<SearchInventoryRow>,
 }
 
-pub fn route<S: DbSession>(session: &mut S, req: &Request) -> Result<Response, String> {
-    let segments: Vec<&str> = req
-        .path
-        .trim_matches('/')
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .collect();
-
-    match (req.method.as_str(), segments.as_slice()) {
-        ("GET", []) => handle_index(session, req),
-        ("GET", ["staff"]) => handle_staff(session, req),
-        ("GET", ["vehicles", id]) => handle_vehicle(session, id),
-        ("POST", ["vehicles", id, "patch"]) => handle_patch(session, id, req),
-        ("POST", ["vehicles", id, "test-drives"]) => handle_book_test_drive(session, id, req),
-        ("POST", ["vehicles", id, "sell"]) => handle_sell(session, id, req),
-        ("POST", ["test-drives", id, "delete"]) => handle_delete_test_drive(session, id),
-        ("POST", ["makes", "import"]) => handle_import_makes(session, req),
-        _ => Ok(Response::text(404, "Not Found", "not found")),
-    }
+#[allow(dead_code)]
+pub struct GetCatalogOverviewRequest {
+    pub location_id: Option<i64>,
 }
 
-fn handle_index<S: DbSession>(session: &mut S, req: &Request) -> Result<Response, String> {
-    let selected_make = req.query.get("make").map(String::as_str).unwrap_or("");
-    let selected_style = req.query.get("body_style").map(String::as_str).unwrap_or("");
-    let selected_fuel = req.query.get("fuel").map(String::as_str).unwrap_or("");
-    let selected_max = req.query.get("max_price").map(String::as_str).unwrap_or("");
-    let selected_loc = req.query.get("location_id").map(String::as_str).unwrap_or("");
-    let sort_key = req.query.get("sort").map(String::as_str).unwrap_or("featured");
-
-    let sort = match sort_key {
-        "price_asc" => InventorySort::PriceAsc,
-        "price_desc" => InventorySort::PriceDesc,
-        "year_desc" => InventorySort::YearDesc,
-        "mileage_asc" => InventorySort::MileageAsc,
-        _ => InventorySort::FeaturedFirst,
-    };
-    let filter = InventoryFilter {
-        makes: (!selected_make.is_empty())
-            .then(|| vec![selected_make.to_string()])
-            .unwrap_or_default(),
-        body_styles: (!selected_style.is_empty())
-            .then(|| vec![selected_style.to_string()])
-            .unwrap_or_default(),
-        conditions: Vec::new(),
-        fuel_types: (!selected_fuel.is_empty())
-            .then(|| vec![selected_fuel.to_string()])
-            .unwrap_or_default(),
-        location_id: selected_loc.parse::<i64>().ok(),
-        min_year: None,
-        max_year: None,
-        min_price_cents: None,
-        max_price_cents: selected_max.parse::<i64>().ok().map(|dollars| dollars * 100),
-        max_mileage: None,
-        include_unavailable: false,
-        sort,
-        limit: None,
-        offset: 0,
-    };
-
-    let (vehicles, makes, styles) = {
-        let mut exec = SessionRef(session);
-        let mut inv_client = InventoryClient::new(&mut exec).map_err(|err| err.to_string())?;
-        let vehicles = inv_client.search_inventory(filter).map_err(|err| err.to_string())?;
-        let makes = inv_client.counts_by_make(None).map_err(|err| err.to_string())?;
-        let styles = inv_client.counts_by_body_style().map_err(|err| err.to_string())?;
-        (vehicles, makes, styles)
-    };
-    let locations = {
-        let mut exec = SessionRef(session);
-        ShowroomClient::new(&mut exec)
-            .map_err(|err| err.to_string())?
-            .list_locations()
-            .map_err(|err| err.to_string())?
-    };
-
-    let mut body = String::from("<h1>Inventory</h1><form class=\"inline\" method=\"get\" action=\"/\">");
-    body.push_str("<select name=\"make\"><option value=\"\">All makes</option>");
-    for entry in &makes {
-        let sel = if selected_make == entry.make { " selected" } else { "" };
-        let _ = write!(
-            body,
-            "<option value=\"{}\"{sel}>{} ({})</option>",
-            escape_html(&entry.make),
-            escape_html(&entry.make),
-            entry.vehicle_count
-        );
-    }
-    body.push_str("</select><select name=\"body_style\"><option value=\"\">All body styles</option>");
-    for entry in &styles {
-        let sel = if selected_style == entry.body_style { " selected" } else { "" };
-        let _ = write!(
-            body,
-            "<option value=\"{}\"{sel}>{} ({})</option>",
-            escape_html(&entry.body_style),
-            escape_html(&entry.body_style),
-            entry.vehicle_count
-        );
-    }
-    body.push_str("</select><select name=\"fuel\"><option value=\"\">All fuels</option>");
-    for fuel in ["gasoline", "hybrid", "electric", "diesel"] {
-        let sel = if selected_fuel == fuel { " selected" } else { "" };
-        let _ = write!(body, "<option value=\"{fuel}\"{sel}>{fuel}</option>");
-    }
-    let _ = write!(
-        body,
-        "</select><input type=\"number\" name=\"max_price\" placeholder=\"Max price ($)\" value=\"{}\" min=\"0\">",
-        escape_html(selected_max)
-    );
-    body.push_str("<select name=\"location_id\"><option value=\"\">All locations</option>");
-    for loc in &locations {
-        let sel = if selected_loc == loc.id.to_string() { " selected" } else { "" };
-        let _ = write!(
-            body,
-            "<option value=\"{}\"{sel}>{} ({})</option>",
-            loc.id,
-            escape_html(&loc.name),
-            loc.available_vehicles
-        );
-    }
-    body.push_str("</select><select name=\"sort\">");
-    for (value, label) in [
-        ("featured", "Featured"),
-        ("price_asc", "Price: low to high"),
-        ("price_desc", "Price: high to low"),
-        ("year_desc", "Newest"),
-        ("mileage_asc", "Lowest mileage"),
-    ] {
-        let sel = if sort_key == value { " selected" } else { "" };
-        let _ = write!(body, "<option value=\"{value}\"{sel}>{label}</option>");
-    }
-    body.push_str("</select><button type=\"submit\">Filter</button><a href=\"/\">Reset</a></form>");
-
-    body.push_str("<table><tr><th>Vehicle</th><th>Style</th><th>Fuel</th><th>Condition</th><th>Mileage</th><th>Price</th><th>Location</th></tr>");
-    if vehicles.is_empty() {
-        body.push_str("<tr><td colspan=\"7\">No matching vehicles.</td></tr>");
-    }
-    for vehicle in &vehicles {
-        let star = if vehicle.featured { " ★" } else { "" };
-        let _ = write!(
-            body,
-            "<tr><td><a href=\"/vehicles/{}\">{} {} {}</a>{star}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(&vehicle.id),
-            vehicle.year,
-            escape_html(&vehicle.make),
-            escape_html(&vehicle.model),
-            escape_html(&vehicle.body_style),
-            escape_html(&vehicle.fuel),
-            escape_html(&vehicle.condition),
-            vehicle.mileage,
-            format_dollars(vehicle.price_cents),
-            escape_html(&vehicle.location_name),
-        );
-    }
-    body.push_str("</table><h2>Locations</h2><ul>");
-    for loc in &locations {
-        let _ = write!(
-            body,
-            "<li>{} — {}, {} ({}): {} available</li>",
-            escape_html(&loc.name),
-            escape_html(&loc.city),
-            escape_html(&loc.state),
-            escape_html(&loc.phone),
-            loc.available_vehicles
-        );
-    }
-    body.push_str("</ul>");
-    Ok(Response::html(page("Inventory", &body)))
+#[allow(dead_code)]
+pub struct GetCatalogOverviewResponse {
+    pub overview: CatalogOverview,
 }
 
-fn handle_vehicle<S: DbSession>(session: &mut S, id: &str) -> Result<Response, String> {
-    let mut rows = {
-        let mut exec = SessionRef(session);
+#[allow(dead_code)]
+pub struct GetPriceRankedInventoryRequest {
+    pub location_id: Option<i64>,
+}
+
+#[allow(dead_code)]
+pub struct GetPriceRankedInventoryResponse {
+    pub rows: Vec<PriceRankedInventoryRow>,
+}
+
+#[allow(dead_code)]
+pub struct GetVehicleRequest {
+    pub vehicle_id: String,
+}
+
+#[allow(dead_code)]
+pub struct GetVehicleResponse {
+    pub vehicle: GetVehicleRow,
+}
+
+#[allow(dead_code)]
+pub struct GetLocationRequest {
+    pub location_id: i64,
+}
+
+#[allow(dead_code)]
+pub struct GetLocationResponse {
+    pub location: RequireLocationRow,
+}
+
+#[allow(dead_code)]
+pub struct ListLocationsRequest {}
+
+#[allow(dead_code)]
+pub struct ListLocationsResponse {
+    pub locations: Vec<ListLocationsRow>,
+}
+
+#[allow(dead_code)]
+pub struct UpdateVehicleRequest {
+    pub vehicle_id: String,
+    pub patch: VehiclePatch,
+}
+
+#[allow(dead_code)]
+pub struct UpdateVehicleResponse {
+    pub updated_rows: u64,
+}
+
+#[allow(dead_code)]
+pub struct ImportMakesRequest {
+    pub makes: Vec<NewMake>,
+}
+
+#[allow(dead_code)]
+pub struct ImportMakesResponse {
+    pub inserted_rows: u64,
+}
+
+#[allow(dead_code)]
+pub struct BookTestDriveRequest {
+    pub vehicle_id: String,
+    pub customer_name: String,
+    pub customer_email: String,
+    pub customer_phone: Option<String>,
+    pub salesperson_id: Option<i64>,
+    pub scheduled_for: String,
+}
+
+#[allow(dead_code)]
+pub struct BookTestDriveResponse {
+    pub test_drive_id: String,
+    pub customer_id: String,
+}
+
+#[allow(dead_code)]
+pub struct CancelTestDriveRequest {
+    pub test_drive_id: String,
+}
+
+#[allow(dead_code)]
+pub struct CancelTestDriveResponse {
+    pub deleted_rows: u64,
+}
+
+#[allow(dead_code)]
+pub struct RecordSaleRequest {
+    pub vehicle_id: String,
+    pub customer_name: String,
+    pub customer_email: String,
+    pub salesperson_id: i64,
+    pub sale_price_cents: i64,
+}
+
+#[allow(dead_code)]
+pub struct RecordSaleResponse {
+    pub sale_id: String,
+    pub customer_id: String,
+    pub cancelled_test_drives: u64,
+}
+
+#[allow(dead_code)]
+pub struct GetSalesDashboardRequest {
+    pub location_id: Option<i64>,
+    pub active_only: bool,
+    pub sort: LeaderboardSort,
+    pub recent_limit: i64,
+}
+
+#[allow(dead_code)]
+pub struct GetSalesDashboardResponse {
+    pub leaderboard: Vec<SalespersonLeaderboardRow>,
+    pub recent_sales: Vec<RecentSalesRow>,
+}
+
+#[allow(dead_code)]
+pub struct DealershipService<'session, Session> {
+    session: &'session mut Session,
+}
+
+#[allow(dead_code)]
+impl<'session, Session: DbSession> DealershipService<'session, Session> {
+    pub fn new(session: &'session mut Session) -> Self {
+        Self { session }
+    }
+
+    pub fn verify_schema(&mut self, columns: &[rpcql_mysql::MysqlColumnInfo]) -> RpcResult<()> {
+        let mut exec = SessionRef(self.session);
         InventoryClient::new(&mut exec)
-            .map_err(|err| err.to_string())?
-            .get_vehicle(id.to_string())
-            .map_err(|err| err.to_string())?
-    };
-    let Some(vehicle) = rows.pop() else {
-        return Ok(Response::text(404, "Not Found", "vehicle not found"));
-    };
-
-    let title = format!("{} {} {}", vehicle.year, vehicle.make, vehicle.model);
-    let escaped_id = escape_html(&vehicle.id);
-    let mut body = format!(
-        "<h1>{}</h1>\
-<p><strong>Status:</strong> {} | <strong>Price:</strong> {} | <strong>Mileage:</strong> {} mi</p>\
-<p><strong>VIN:</strong> {} | <strong>Color:</strong> {} | <strong>Condition:</strong> {} | <strong>Fuel:</strong> {} | <strong>Style:</strong> {}</p>\
-<p><strong>Notes:</strong> {}</p>\
-<p><strong>Location:</strong> {}, {}, {} ({})</p>\
-<fieldset><legend>Update Listing</legend>\
-<form method=\"post\" action=\"/vehicles/{escaped_id}/patch\">\
-<label>Price ($): <input type=\"number\" name=\"price\" placeholder=\"leave blank to keep\"></label>\
-<label>Notes: <input type=\"text\" name=\"notes\" placeholder=\"leave blank to keep\"></label>\
-<label><input type=\"checkbox\" name=\"clear_notes\" value=\"1\"> Clear notes</label>\
-<button type=\"submit\">Save</button></form></fieldset>",
-        escape_html(&title),
-        escape_html(&vehicle.status),
-        format_dollars(vehicle.price_cents),
-        vehicle.mileage,
-        escape_html(&vehicle.vin),
-        escape_html(&vehicle.color),
-        escape_html(&vehicle.condition),
-        escape_html(&vehicle.fuel),
-        escape_html(&vehicle.body_style),
-        escape_html(vehicle.notes.as_deref().unwrap_or("None")),
-        escape_html(&vehicle.location_name),
-        escape_html(&vehicle.location_city),
-        escape_html(&vehicle.location_state),
-        escape_html(&vehicle.location_phone),
-    );
-
-    if vehicle.status == "available" {
-        let _ = write!(
-            body,
-            "<fieldset><legend>Book a Test Drive</legend>\
-<form method=\"post\" action=\"/vehicles/{escaped_id}/test-drives\">\
-<label>Name: <input type=\"text\" name=\"name\" required></label>\
-<label>Email: <input type=\"email\" name=\"email\" required></label>\
-<label>Phone: <input type=\"text\" name=\"phone\"></label>\
-<label>When (ISO): <input type=\"text\" name=\"scheduled_for\" value=\"2026-03-01T14:00:00Z\" required></label>\
-<button type=\"submit\">Schedule</button></form></fieldset>\
-<fieldset><legend>Record Sale</legend>\
-<form method=\"post\" action=\"/vehicles/{escaped_id}/sell\">\
-<label>Buyer Name: <input type=\"text\" name=\"name\" required></label>\
-<label>Buyer Email: <input type=\"email\" name=\"email\" required></label>\
-<label>Salesperson ID: <input type=\"number\" name=\"salesperson_id\" value=\"1\" required></label>\
-<label>Sale Price ($): <input type=\"number\" name=\"sale_price\" value=\"{}\" required></label>\
-<button type=\"submit\">Complete Sale</button></form></fieldset>",
-            vehicle.price_cents / 100
-        );
+            .map_err(|err| Status::internal(err.to_string()))?
+            .verify_schema(columns)
+            .map_err(|err| Status::failed_precondition(err.to_string()))
     }
-    Ok(Response::html(page(&title, &body)))
-}
 
-fn handle_patch<S: DbSession>(session: &mut S, id: &str, req: &Request) -> Result<Response, String> {
-    let price_cents = match req.form.get("price").map(|val| val.trim()).filter(|val| !val.is_empty()) {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(dollars) => Patch::Set(dollars * 100),
-            Err(_) => return Ok(Response::text(400, "Bad Request", "invalid price")),
-        },
-        None => Patch::Keep,
-    };
-    let notes = if req.form.get("clear_notes").map(String::as_str) == Some("1") {
-        Patch::Set(None)
-    } else if let Some(text) = req.form.get("notes").map(|val| val.trim()).filter(|val| !val.is_empty()) {
-        Patch::Set(Some(text.to_string()))
-    } else {
-        Patch::Keep
-    };
-
-    let patch = VehiclePatch {
-        price_cents,
-        mileage: Patch::Keep,
-        featured: Patch::Keep,
-        notes,
-    };
-    let mut exec = SessionRef(session);
-    InventoryClient::new(&mut exec)
-        .map_err(|err| err.to_string())?
-        .update_vehicle(id.to_string(), patch)
-        .map_err(|err| err.to_string())?;
-    Ok(Response::redirect(format!("/vehicles/{id}")))
-}
-
-fn handle_book_test_drive<S: DbSession>(
-    session: &mut S,
-    id: &str,
-    req: &Request,
-) -> Result<Response, String> {
-    let name = req.form.get("name").cloned().unwrap_or_default();
-    let email = req.form.get("email").cloned().unwrap_or_default();
-    let phone = req
-        .form
-        .get("phone")
-        .map(|val| val.trim().to_string())
-        .filter(|val| !val.is_empty());
-    let scheduled_for = req.form.get("scheduled_for").cloned().unwrap_or_default();
-
-    session.begin().map_err(|err| err.to_string())?;
-    let outcome = (|| -> Result<Option<Response>, String> {
-        let locked = session
-            .query(
-                "SELECT 1 FROM vehicles WHERE id = ? AND status = 'available' FOR UPDATE",
-                &[Some(MysqlScalar::Text(id.to_string()))],
-            )
-            .map_err(|err| err.to_string())?;
-        if locked.is_empty() {
-            return Ok(Some(Response::text(409, "Conflict", "vehicle is not available")));
-        }
-
-        let mut exec = SessionRef(session);
-        let mut showroom_client = ShowroomClient::new(&mut exec).map_err(|err| err.to_string())?;
-        if let Err(err) = showroom_client.upsert_customer(new_id(), name, email.clone(), phone) {
-            return Ok(Some(Response::text(400, "Bad Request", err.to_string())));
-        }
-        let customer_id = showroom_client
-            .get_customer_by_email(email)
-            .map_err(|err| err.to_string())?
-            .pop()
-            .ok_or_else(|| "customer not found after upsert".to_string())?
-            .id;
-        showroom_client
-            .insert_test_drive(new_id(), id.to_string(), customer_id, None, scheduled_for)
-            .map_err(|err| err.to_string())?;
-        Ok(None)
-    })();
-
-    match outcome {
-        Ok(None) => {
-            session.commit().map_err(|err| err.to_string())?;
-            Ok(Response::redirect("/staff"))
-        }
-        Ok(Some(early_resp)) => {
-            let _ = session.rollback();
-            Ok(early_resp)
-        }
-        Err(err) => {
-            let _ = session.rollback();
-            Err(err)
-        }
+    pub fn search_inventory(
+        &mut self,
+        _ctx: &RpcContext,
+        request: SearchInventoryRequest,
+    ) -> RpcResult<SearchInventoryResponse> {
+        let mut exec = SessionRef(self.session);
+        let vehicles = InventoryClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .search_inventory(request.filter)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(SearchInventoryResponse { vehicles })
     }
-}
 
-fn handle_sell<S: DbSession>(session: &mut S, id: &str, req: &Request) -> Result<Response, String> {
-    let name = req.form.get("name").cloned().unwrap_or_default();
-    let email = req.form.get("email").cloned().unwrap_or_default();
-    let Ok(salesperson_id) = req
-        .form
-        .get("salesperson_id")
-        .map(String::as_str)
-        .unwrap_or("")
-        .parse::<i64>()
-    else {
-        return Ok(Response::text(400, "Bad Request", "invalid salesperson_id"));
-    };
-    let Ok(sale_dollars) = req
-        .form
-        .get("sale_price")
-        .map(String::as_str)
-        .unwrap_or("")
-        .parse::<i64>()
-    else {
-        return Ok(Response::text(400, "Bad Request", "invalid sale_price"));
-    };
+    pub fn get_catalog_overview(
+        &mut self,
+        _ctx: &RpcContext,
+        request: GetCatalogOverviewRequest,
+    ) -> RpcResult<GetCatalogOverviewResponse> {
+        let mut exec = SessionRef(self.session);
+        let overview = InventoryClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .catalog_overview(request.location_id)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(GetCatalogOverviewResponse { overview })
+    }
 
-    session.begin().map_err(|err| err.to_string())?;
-    let outcome = (|| -> Result<Option<Response>, String> {
-        let updated = {
-            let mut exec = SessionRef(session);
-            InventoryClient::new(&mut exec)
-                .map_err(|err| err.to_string())?
-                .mark_vehicle_sold(id.to_string())
-                .map_err(|err| err.to_string())?
-        };
-        if updated == 0 {
-            return Ok(Some(Response::text(409, "Conflict", "vehicle is not available")));
-        }
+    pub fn get_price_ranked_inventory(
+        &mut self,
+        _ctx: &RpcContext,
+        request: GetPriceRankedInventoryRequest,
+    ) -> RpcResult<GetPriceRankedInventoryResponse> {
+        let mut exec = SessionRef(self.session);
+        let rows = InventoryClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .price_ranked_inventory(request.location_id)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(GetPriceRankedInventoryResponse { rows })
+    }
 
-        let customer_id = {
-            let mut exec = SessionRef(session);
-            let mut showroom_client =
-                ShowroomClient::new(&mut exec).map_err(|err| err.to_string())?;
-            if let Err(err) = showroom_client.upsert_customer(new_id(), name, email.clone(), None) {
-                return Ok(Some(Response::text(400, "Bad Request", err.to_string())));
+    pub fn get_vehicle(
+        &mut self,
+        _ctx: &RpcContext,
+        request: GetVehicleRequest,
+    ) -> RpcResult<GetVehicleResponse> {
+        let mut exec = SessionRef(self.session);
+        let vehicle = InventoryClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .get_vehicle(request.vehicle_id.clone())
+            .map_err(|err| Status::internal(err.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("vehicle {} not found", request.vehicle_id)))?;
+        Ok(GetVehicleResponse { vehicle })
+    }
+
+    pub fn get_location(
+        &mut self,
+        _ctx: &RpcContext,
+        request: GetLocationRequest,
+    ) -> RpcResult<GetLocationResponse> {
+        let mut exec = SessionRef(self.session);
+        let result = ShowroomClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .require_location(request.location_id);
+        match result {
+            Ok(location) => Ok(GetLocationResponse { location }),
+            Err(rpcql::showroom::Error::Mysql(rpcql_mysql::MysqlError::Module(message)))
+                if message.contains("expected exactly 1 row, got 0") =>
+            {
+                Err(Status::not_found(format!("location {} not found", request.location_id)))
             }
-            showroom_client
-                .get_customer_by_email(email)
-                .map_err(|err| err.to_string())?
-                .pop()
-                .ok_or_else(|| "customer not found after upsert".to_string())?
-                .id
-        };
+            Err(err) => Err(Status::internal(err.to_string())),
+        }
+    }
+
+    pub fn list_locations(
+        &mut self,
+        _ctx: &RpcContext,
+        _request: ListLocationsRequest,
+    ) -> RpcResult<ListLocationsResponse> {
+        let mut exec = SessionRef(self.session);
+        let locations = ShowroomClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .list_locations()
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(ListLocationsResponse { locations })
+    }
+
+    pub fn update_vehicle(
+        &mut self,
+        _ctx: &RpcContext,
+        request: UpdateVehicleRequest,
+    ) -> RpcResult<UpdateVehicleResponse> {
+        let mut exec = SessionRef(self.session);
+        let updated_rows = InventoryClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .update_vehicle(request.vehicle_id.clone(), request.patch)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        if updated_rows == 0 {
+            return Err(Status::not_found(format!("vehicle {} not found", request.vehicle_id)));
+        }
+        Ok(UpdateVehicleResponse { updated_rows })
+    }
+
+    pub fn import_makes(
+        &mut self,
+        _ctx: &RpcContext,
+        request: ImportMakesRequest,
+    ) -> RpcResult<ImportMakesResponse> {
+        let mut exec = SessionRef(self.session);
+        let inserted_rows = InventoryClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .import_makes(request.makes)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(ImportMakesResponse { inserted_rows })
+    }
+
+    pub fn book_test_drive(
+        &mut self,
+        _ctx: &RpcContext,
+        request: BookTestDriveRequest,
+    ) -> RpcResult<BookTestDriveResponse> {
+        if request.customer_name.trim().is_empty()
+            || request.customer_email.trim().is_empty()
+            || request.scheduled_for.trim().is_empty()
         {
-            let mut exec = SessionRef(session);
-            SalesClient::new(&mut exec)
-                .map_err(|err| err.to_string())?
-                .record_sale(
-                    new_id(),
-                    id.to_string(),
-                    customer_id,
-                    salesperson_id,
-                    sale_dollars * 100,
+            return Err(Status::invalid_argument(
+                "customer_name, customer_email, and scheduled_for are required",
+            ));
+        }
+
+        self.session
+            .begin()
+            .map_err(|err| Status::internal(err.to_string()))?;
+        let outcome = (|| -> RpcResult<BookTestDriveResponse> {
+            let locked = self
+                .session
+                .query(
+                    "SELECT 1 FROM vehicles WHERE id = ? AND status = 'available' FOR UPDATE",
+                    &[Some(MysqlScalar::Text(request.vehicle_id.clone()))],
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| Status::internal(err.to_string()))?;
+            if locked.is_empty() {
+                return Err(Status::failed_precondition(format!(
+                    "vehicle {} is not available",
+                    request.vehicle_id
+                )));
+            }
+
+            let mut exec = SessionRef(self.session);
+            let mut showroom_client =
+                ShowroomClient::new(&mut exec).map_err(|err| Status::internal(err.to_string()))?;
+            showroom_client
+                .upsert_customer(
+                    new_id(),
+                    request.customer_name,
+                    request.customer_email.clone(),
+                    request.customer_phone,
+                )
+                .map_err(|err| Status::internal(err.to_string()))?;
+            let customer_id = showroom_client
+                .get_customer_by_email(request.customer_email)
+                .map_err(|err| Status::internal(err.to_string()))?
+                .ok_or_else(|| Status::internal("customer not found after upsert"))?
+                .id;
+
+            let test_drive_id = new_id();
+            showroom_client
+                .insert_test_drive(
+                    test_drive_id.clone(),
+                    request.vehicle_id,
+                    customer_id.clone(),
+                    request.salesperson_id,
+                    request.scheduled_for,
+                )
+                .map_err(|err| Status::internal(err.to_string()))?;
+            Ok(BookTestDriveResponse { test_drive_id, customer_id })
+        })();
+
+        match outcome {
+            Ok(response) => {
+                self.session
+                    .commit()
+                    .map_err(|err| Status::internal(err.to_string()))?;
+                Ok(response)
+            }
+            Err(status) => {
+                let _ = self.session.rollback();
+                Err(status)
+            }
         }
+    }
+
+    pub fn cancel_test_drive(
+        &mut self,
+        _ctx: &RpcContext,
+        request: CancelTestDriveRequest,
+    ) -> RpcResult<CancelTestDriveResponse> {
+        let mut exec = SessionRef(self.session);
+        let deleted_rows = ShowroomClient::new(&mut exec)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .delete_test_drive(request.test_drive_id.clone())
+            .map_err(|err| Status::internal(err.to_string()))?;
+        if deleted_rows == 0 {
+            return Err(Status::not_found(format!(
+                "test drive {} not found",
+                request.test_drive_id
+            )));
+        }
+        Ok(CancelTestDriveResponse { deleted_rows })
+    }
+
+    pub fn record_sale(
+        &mut self,
+        _ctx: &RpcContext,
+        request: RecordSaleRequest,
+    ) -> RpcResult<RecordSaleResponse> {
+        if request.customer_name.trim().is_empty()
+            || request.customer_email.trim().is_empty()
+            || request.sale_price_cents <= 0
         {
-            let mut exec = SessionRef(session);
-            ShowroomClient::new(&mut exec)
-                .map_err(|err| err.to_string())?
-                .cancel_scheduled_test_drives(id.to_string())
-                .map_err(|err| err.to_string())?;
+            return Err(Status::invalid_argument(
+                "customer_name, customer_email, and positive sale_price_cents are required",
+            ));
         }
-        Ok(None)
-    })();
 
-    match outcome {
-        Ok(None) => {
-            session.commit().map_err(|err| err.to_string())?;
-            Ok(Response::redirect("/staff"))
+        self.session
+            .begin()
+            .map_err(|err| Status::internal(err.to_string()))?;
+        let outcome = (|| -> RpcResult<RecordSaleResponse> {
+            let updated = {
+                let mut exec = SessionRef(self.session);
+                InventoryClient::new(&mut exec)
+                    .map_err(|err| Status::internal(err.to_string()))?
+                    .mark_vehicle_sold(request.vehicle_id.clone())
+                    .map_err(|err| Status::internal(err.to_string()))?
+            };
+            if updated == 0 {
+                return Err(Status::failed_precondition(format!(
+                    "vehicle {} is not available for sale",
+                    request.vehicle_id
+                )));
+            }
+
+            let (cancelled_test_drives, customer_id) = {
+                let mut exec = SessionRef(self.session);
+                let mut showroom_client = ShowroomClient::new(&mut exec)
+                    .map_err(|err| Status::internal(err.to_string()))?;
+                let cancelled = showroom_client
+                    .cancel_scheduled_test_drives(request.vehicle_id.clone())
+                    .map_err(|err| Status::internal(err.to_string()))?;
+                showroom_client
+                    .upsert_customer(
+                        new_id(),
+                        request.customer_name,
+                        request.customer_email.clone(),
+                        None,
+                    )
+                    .map_err(|err| Status::internal(err.to_string()))?;
+                let customer_id = showroom_client
+                    .get_customer_by_email(request.customer_email)
+                    .map_err(|err| Status::internal(err.to_string()))?
+                    .ok_or_else(|| Status::internal("customer not found after upsert"))?
+                    .id;
+                (cancelled, customer_id)
+            };
+
+            let sale_id = new_id();
+            {
+                let mut exec = SessionRef(self.session);
+                SalesClient::new(&mut exec)
+                    .map_err(|err| Status::internal(err.to_string()))?
+                    .record_sale(
+                        sale_id.clone(),
+                        request.vehicle_id,
+                        customer_id.clone(),
+                        request.salesperson_id,
+                        request.sale_price_cents,
+                    )
+                    .map_err(|err| Status::internal(err.to_string()))?;
+            }
+
+            Ok(RecordSaleResponse { sale_id, customer_id, cancelled_test_drives })
+        })();
+
+        match outcome {
+            Ok(response) => {
+                self.session
+                    .commit()
+                    .map_err(|err| Status::internal(err.to_string()))?;
+                Ok(response)
+            }
+            Err(status) => {
+                let _ = self.session.rollback();
+                Err(status)
+            }
         }
-        Ok(Some(early_resp)) => {
-            let _ = session.rollback();
-            Ok(early_resp)
+    }
+
+    pub fn get_sales_dashboard(
+        &mut self,
+        _ctx: &RpcContext,
+        request: GetSalesDashboardRequest,
+    ) -> RpcResult<GetSalesDashboardResponse> {
+        if request.recent_limit <= 0 {
+            return Err(Status::invalid_argument("recent_limit must be positive"));
         }
-        Err(err) => {
-            let _ = session.rollback();
-            Err(err)
-        }
+        let mut exec = SessionRef(self.session);
+        let mut sales_client =
+            SalesClient::new(&mut exec).map_err(|err| Status::internal(err.to_string()))?;
+        let leaderboard = sales_client
+            .salesperson_leaderboard(request.location_id, request.active_only, request.sort)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        let recent_sales = sales_client
+            .recent_sales(request.recent_limit)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(GetSalesDashboardResponse { leaderboard, recent_sales })
     }
 }
 
-fn handle_delete_test_drive<S: DbSession>(session: &mut S, id: &str) -> Result<Response, String> {
-    let mut exec = SessionRef(session);
-    ShowroomClient::new(&mut exec)
-        .map_err(|err| err.to_string())?
-        .delete_test_drive(id.to_string())
-        .map_err(|err| err.to_string())?;
-    Ok(Response::redirect("/staff"))
+#[allow(dead_code)]
+pub fn run_demo<Session: DbSession>(service: &mut DealershipService<'_, Session>) {
+    let camry_id = "00000000-0000-4000-8000-000000000101";
+    let civic_id = "00000000-0000-4000-8000-000000000103";
+    let rivian_id = "00000000-0000-4000-8000-000000000105";
+    let sold_id = "00000000-0000-4000-8000-000000000106";
+    let missing_id = "00000000-0000-4000-8000-000000000999";
+
+    call_rpc(
+        "req-01",
+        "ListLocations",
+        |ctx| service.list_locations(ctx, ListLocationsRequest {}),
+        |resp| {
+            let names: Vec<String> = resp
+                .locations
+                .iter()
+                .map(|loc| format!("{} ({} avail)", loc.name, loc.available_vehicles))
+                .collect();
+            names.join(", ")
+        },
+    );
+
+    call_rpc(
+        "req-02",
+        "GetLocation(1)",
+        |ctx| service.get_location(ctx, GetLocationRequest { location_id: 1 }),
+        |resp| format!("{} — {}, {}", resp.location.name, resp.location.city, resp.location.state),
+    );
+
+    call_rpc(
+        "req-03",
+        "GetLocation(999)",
+        |ctx| service.get_location(ctx, GetLocationRequest { location_id: 999 }),
+        |resp| resp.location.name.clone(),
+    );
+
+    call_rpc(
+        "req-04",
+        "GetCatalogOverview",
+        |ctx| service.get_catalog_overview(ctx, GetCatalogOverviewRequest { location_id: None }),
+        |resp| {
+            let featured = resp
+                .overview
+                .featured_pick
+                .as_ref()
+                .map(|pick| {
+                    format!(
+                        "{} {} {} @ {}",
+                        pick.year,
+                        pick.make,
+                        pick.model,
+                        format_dollars(pick.price_cents)
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            format!(
+                "{} makes, {} body styles, featured: {featured}",
+                resp.overview.makes.len(),
+                resp.overview.body_styles.len()
+            )
+        },
+    );
+
+    call_rpc(
+        "req-05",
+        "GetPriceRankedInventory",
+        |ctx| {
+            service.get_price_ranked_inventory(
+                ctx,
+                GetPriceRankedInventoryRequest { location_id: None },
+            )
+        },
+        |resp| {
+            let summary: Vec<String> = resp
+                .rows
+                .iter()
+                .map(|row| {
+                    let prev = row
+                        .prev_price_cents
+                        .map(format_dollars)
+                        .unwrap_or_else(|| "-".to_string());
+                    let running = row
+                        .running_make_total_cents
+                        .map(format_dollars)
+                        .unwrap_or_else(|| "-".to_string());
+                    format!(
+                        "{} #{} {} {} (prev {prev}, sum {running})",
+                        row.make,
+                        row.rank_in_make,
+                        row.model,
+                        format_dollars(row.price_cents)
+                    )
+                })
+                .collect();
+            summary.join("; ")
+        },
+    );
+
+    call_rpc(
+        "req-06",
+        "SearchInventory(hybrid)",
+        |ctx| {
+            service.search_inventory(
+                ctx,
+                SearchInventoryRequest {
+                    filter: InventoryFilter {
+                        makes: Vec::new(),
+                        body_styles: Vec::new(),
+                        conditions: Vec::new(),
+                        fuel_types: vec!["hybrid".to_string()],
+                        location_id: None,
+                        min_year: None,
+                        max_year: None,
+                        min_price_cents: None,
+                        max_price_cents: None,
+                        max_mileage: None,
+                        include_unavailable: false,
+                        sort: InventorySort::PriceAsc,
+                        limit: Some(10),
+                        offset: 0,
+                    },
+                },
+            )
+        },
+        |resp| {
+            let labels: Vec<String> = resp
+                .vehicles
+                .iter()
+                .map(|vehicle| {
+                    format!(
+                        "{} {} {} {}",
+                        vehicle.year,
+                        vehicle.make,
+                        vehicle.model,
+                        format_dollars(vehicle.price_cents)
+                    )
+                })
+                .collect();
+            format!("{} match(es): {}", resp.vehicles.len(), labels.join(", "))
+        },
+    );
+
+    call_rpc(
+        "req-07",
+        "GetVehicle(hit)",
+        |ctx| service.get_vehicle(ctx, GetVehicleRequest { vehicle_id: camry_id.to_string() }),
+        |resp| {
+            format!(
+                "{} {} {} ({}, {})",
+                resp.vehicle.year,
+                resp.vehicle.make,
+                resp.vehicle.model,
+                resp.vehicle.status,
+                format_dollars(resp.vehicle.price_cents)
+            )
+        },
+    );
+
+    call_rpc(
+        "req-08",
+        "GetVehicle(miss)",
+        |ctx| service.get_vehicle(ctx, GetVehicleRequest { vehicle_id: missing_id.to_string() }),
+        |resp| resp.vehicle.model.clone(),
+    );
+
+    call_rpc(
+        "req-09",
+        "ImportMakes",
+        |ctx| {
+            service.import_makes(
+                ctx,
+                ImportMakesRequest {
+                    makes: vec![
+                        NewMake { id: 100, name: "Lucid".to_string(), country: "USA".to_string() },
+                        NewMake { id: 101, name: "Toyota".to_string(), country: "Japan".to_string() },
+                    ],
+                },
+            )
+        },
+        |resp| format!("inserted {} row(s) (duplicate ignored)", resp.inserted_rows),
+    );
+
+    call_rpc(
+        "req-10",
+        "UpdateVehicle(hit)",
+        |ctx| {
+            service.update_vehicle(
+                ctx,
+                UpdateVehicleRequest {
+                    vehicle_id: civic_id.to_string(),
+                    patch: VehiclePatch {
+                        price_cents: Patch::Set(2_140_000),
+                        mileage: Patch::Keep,
+                        featured: Patch::Keep,
+                        notes: Patch::Set(Some("Freshly detailed.".to_string())),
+                    },
+                },
+            )
+        },
+        |resp| format!("updated {} row(s)", resp.updated_rows),
+    );
+
+    call_rpc(
+        "req-11",
+        "UpdateVehicle(miss)",
+        |ctx| {
+            service.update_vehicle(
+                ctx,
+                UpdateVehicleRequest {
+                    vehicle_id: missing_id.to_string(),
+                    patch: VehiclePatch {
+                        price_cents: Patch::Keep,
+                        mileage: Patch::Keep,
+                        featured: Patch::Keep,
+                        notes: Patch::Keep,
+                    },
+                },
+            )
+        },
+        |resp| format!("updated {} row(s)", resp.updated_rows),
+    );
+
+    let booked = call_rpc(
+        "req-12",
+        "BookTestDrive",
+        |ctx| {
+            service.book_test_drive(
+                ctx,
+                BookTestDriveRequest {
+                    vehicle_id: camry_id.to_string(),
+                    customer_name: "Samira Chen".to_string(),
+                    customer_email: "samira@example.com".to_string(),
+                    customer_phone: Some("503-555-0177".to_string()),
+                    salesperson_id: Some(1),
+                    scheduled_for: "2026-04-10T15:00:00Z".to_string(),
+                },
+            )
+        },
+        |resp| format!("test_drive_id={}, customer_id={}", resp.test_drive_id, resp.customer_id),
+    );
+
+    if let Some(booking) = booked {
+        call_rpc(
+            "req-13",
+            "CancelTestDrive(hit)",
+            |ctx| {
+                service.cancel_test_drive(
+                    ctx,
+                    CancelTestDriveRequest { test_drive_id: booking.test_drive_id.clone() },
+                )
+            },
+            |resp| format!("deleted {} row(s)", resp.deleted_rows),
+        );
+
+        call_rpc(
+            "req-14",
+            "CancelTestDrive(miss)",
+            |ctx| {
+                service.cancel_test_drive(
+                    ctx,
+                    CancelTestDriveRequest { test_drive_id: booking.test_drive_id.clone() },
+                )
+            },
+            |resp| format!("deleted {} row(s)", resp.deleted_rows),
+        );
+    }
+
+    call_rpc(
+        "req-15",
+        "RecordSale(available)",
+        |ctx| {
+            service.record_sale(
+                ctx,
+                RecordSaleRequest {
+                    vehicle_id: rivian_id.to_string(),
+                    customer_name: "Alex Rivera".to_string(),
+                    customer_email: "alex@example.com".to_string(),
+                    salesperson_id: 2,
+                    sale_price_cents: 7_850_000,
+                },
+            )
+        },
+        |resp| {
+            format!(
+                "sale_id={}, customer_id={}, cancelled_test_drives={}",
+                resp.sale_id, resp.customer_id, resp.cancelled_test_drives
+            )
+        },
+    );
+
+    call_rpc(
+        "req-16",
+        "RecordSale(already_sold)",
+        |ctx| {
+            service.record_sale(
+                ctx,
+                RecordSaleRequest {
+                    vehicle_id: sold_id.to_string(),
+                    customer_name: "Alex Rivera".to_string(),
+                    customer_email: "alex@example.com".to_string(),
+                    salesperson_id: 2,
+                    sale_price_cents: 1_950_000,
+                },
+            )
+        },
+        |resp| resp.sale_id.clone(),
+    );
+
+    call_rpc(
+        "req-17",
+        "GetSalesDashboard",
+        |ctx| {
+            service.get_sales_dashboard(
+                ctx,
+                GetSalesDashboardRequest {
+                    location_id: None,
+                    active_only: true,
+                    sort: LeaderboardSort::RevenueDesc,
+                    recent_limit: 5,
+                },
+            )
+        },
+        |resp| {
+            let leaders: Vec<String> = resp
+                .leaderboard
+                .iter()
+                .map(|row| {
+                    let revenue = row
+                        .total_revenue_cents
+                        .map(format_dollars)
+                        .unwrap_or_else(|| "$0.00".to_string());
+                    format!("{}: {} deals ({revenue})", row.full_name, row.deals_closed)
+                })
+                .collect();
+            format!(
+                "leaderboard=[{}], recent_sales={}",
+                leaders.join(", "),
+                resp.recent_sales.len()
+            )
+        },
+    );
 }
 
-fn handle_import_makes<S: DbSession>(session: &mut S, req: &Request) -> Result<Response, String> {
-    let raw_rows = req.form.get("rows").map(String::as_str).unwrap_or("");
-    let mut makes = Vec::new();
-    for line in raw_rows.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split(',');
-        let (Some(raw_id), Some(raw_name), Some(raw_country), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Ok(Response::text(400, "Bad Request", "invalid make row"));
-        };
-        let Ok(make_id) = raw_id.trim().parse::<i64>() else {
-            return Ok(Response::text(400, "Bad Request", "invalid make id"));
-        };
-        let name = raw_name.trim();
-        let country = raw_country.trim();
-        if name.is_empty() || country.is_empty() {
-            return Ok(Response::text(400, "Bad Request", "invalid make row"));
-        }
-        makes.push(NewMake {
-            id: make_id,
-            name: name.to_string(),
-            country: country.to_string(),
-        });
-    }
-    let mut exec = SessionRef(session);
-    InventoryClient::new(&mut exec)
-        .map_err(|err| err.to_string())?
-        .import_makes(makes)
-        .map_err(|err| err.to_string())?;
-    Ok(Response::redirect("/staff"))
-}
-
-fn handle_staff<S: DbSession>(session: &mut S, req: &Request) -> Result<Response, String> {
-    let show_all = req.query.get("all").map(String::as_str) == Some("1");
-    let sort_key = req.query.get("sort").map(String::as_str).unwrap_or("revenue");
-    let sort = match sort_key {
-        "deals" => LeaderboardSort::DealsDesc,
-        "name" => LeaderboardSort::NameAsc,
-        _ => LeaderboardSort::RevenueDesc,
-    };
-
-    let drives = {
-        let mut exec = SessionRef(session);
-        ShowroomClient::new(&mut exec)
-            .map_err(|err| err.to_string())?
-            .list_test_drives(None, Some("scheduled".to_string()))
-            .map_err(|err| err.to_string())?
-    };
-    let (board, recent) = {
-        let mut exec = SessionRef(session);
-        let mut sales_client = SalesClient::new(&mut exec).map_err(|err| err.to_string())?;
-        let board = sales_client
-            .salesperson_leaderboard(None, !show_all, sort)
-            .map_err(|err| err.to_string())?;
-        let recent = sales_client.recent_sales(10).map_err(|err| err.to_string())?;
-        (board, recent)
-    };
-
-    let mut body = String::from(
-        "<h1>Staff Dashboard</h1><h2>Scheduled Test Drives</h2>\
-<table><tr><th>When</th><th>Vehicle</th><th>Customer</th><th>Location</th><th>Salesperson</th><th>Action</th></tr>",
+fn main() -> ExitCode {
+    let setup = env::args().any(|arg| arg == "--setup");
+    let database_url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "mysql://root@127.0.0.1:3306/car_dealership".to_string());
+    eprintln!(
+        "This example is driver-agnostic so it compiles without fetching an external MySQL crate.\n\
+         Implement `DbSession` for your preferred driver (e.g. `mysql::Conn`), call `service.verify_schema(...)`,\n\
+         and run `run_demo(&mut DealershipService::new(&mut session))` (see README.md).\n\
+         Configured DATABASE_URL={database_url} (setup={setup})."
     );
-    if drives.is_empty() {
-        body.push_str("<tr><td colspan=\"6\">No scheduled test drives.</td></tr>");
-    }
-    for drive in &drives {
-        let _ = write!(
-            body,
-            "<tr><td>{}</td><td><a href=\"/vehicles/{}\">{} {} {}</a></td><td>{} ({})</td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/test-drives/{}/delete\"><button type=\"submit\">Delete</button></form></td></tr>",
-            escape_html(&drive.scheduled_for),
-            escape_html(&drive.vehicle_id),
-            drive.vehicle_year,
-            escape_html(&drive.make),
-            escape_html(&drive.model),
-            escape_html(&drive.customer_name),
-            escape_html(&drive.customer_email),
-            escape_html(&drive.location_name),
-            escape_html(drive.salesperson_name.as_deref().unwrap_or("unassigned")),
-            escape_html(&drive.id),
-        );
-    }
-    let toggle = if show_all {
-        format!("<a href=\"/staff?sort={}\">Active only</a>", escape_html(sort_key))
-    } else {
-        format!("<a href=\"/staff?sort={}&all=1\">Include inactive</a>", escape_html(sort_key))
-    };
-    let _ = write!(
-        body,
-        "</table><h2>Salesperson Leaderboard</h2>\
-<p>Sort: <a href=\"/staff?sort=revenue\">Revenue</a> | <a href=\"/staff?sort=deals\">Deals</a> | <a href=\"/staff?sort=name\">Name</a> | {toggle}</p>\
-<table><tr><th>Name</th><th>Location</th><th>Deals</th><th>Revenue</th></tr>"
-    );
-    for row in &board {
-        let rev = row
-            .total_revenue_cents
-            .map(format_dollars)
-            .unwrap_or_else(|| "$0.00".to_string());
-        let _ = write!(
-            body,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{rev}</td></tr>",
-            escape_html(&row.full_name),
-            escape_html(&row.location_name),
-            row.deals_closed,
-        );
-    }
-    body.push_str("</table><h2>Recent Sales</h2><table><tr><th>Sold At</th><th>Vehicle</th><th>Buyer</th><th>Salesperson</th><th>Price</th></tr>");
-    if recent.is_empty() {
-        body.push_str("<tr><td colspan=\"5\">No sales yet.</td></tr>");
-    }
-    for sale in &recent {
-        let _ = write!(
-            body,
-            "<tr><td>{}</td><td>{} {} {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(&sale.sold_at),
-            sale.year,
-            escape_html(&sale.make),
-            escape_html(&sale.model),
-            escape_html(&sale.customer_name),
-            escape_html(&sale.salesperson_name),
-            format_dollars(sale.sale_price_cents),
-        );
-    }
-    body.push_str(
-        "</table><h2>Import Makes</h2>\
-<form method=\"post\" action=\"/makes/import\">\
-<textarea name=\"rows\" rows=\"3\" cols=\"32\" placeholder=\"100,Rivian,USA&#10;101,Lucid,USA\"></textarea>\
-<br><button type=\"submit\">Import</button></form>",
-    );
-    Ok(Response::html(page("Staff Dashboard", &body)))
+    ExitCode::FAILURE
 }

@@ -1,545 +1,635 @@
-"""Minimal car dealership web app using Python stdlib HTTPServer and rpcql-sqlite."""
+"""Car dealership backend RPC microservice example backed by rpcql-sqlite."""
 
 from __future__ import annotations
 
-from html import escape
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import sys
-from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 
+from rpc import ResponseType, RpcContext, RpcError, StatusCode, call_rpc
 from rpcql.inventory import (
+    CatalogOverview,
+    GetVehicleRow,
     InventoryClient,
     InventoryFilter,
     InventorySort,
     NewMake,
     PatchKeep,
     PatchSet,
+    PriceRankedInventoryRow,
+    SearchInventoryRow,
+    UpdateVehicleRow,
     VehiclePatch,
 )
-from rpcql.sales import LeaderboardSort, SalesClient
-from rpcql.showroom import ShowroomClient
+from rpcql.sales import (
+    LeaderboardSort,
+    RecentSalesRow,
+    SalesClient,
+    SalespersonLeaderboardRow,
+)
+from rpcql.showroom import ListLocationsRow, RequireLocationRow, ShowroomClient
 import rpcqlsqlite
 
 BASE_DIR = Path(__file__).resolve().parent
-FUELS = ("gasoline", "hybrid", "electric", "diesel")
 
-PAGE_STYLE = (
-    "body { font-family: system-ui, sans-serif; max-width: 960px; margin: 1.5rem auto; "
-    "padding: 0 1rem; line-height: 1.4; }"
-    "nav { margin-bottom: 1.5rem; border-bottom: 1px solid #ccc; padding-bottom: 0.5rem; }"
-    "nav a { margin-right: 1rem; }"
-    "table { border-collapse: collapse; width: 100%; margin: 1rem 0; }"
-    "th, td { border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; }"
-    "form.inline > * { margin-right: 0.5rem; margin-bottom: 0.5rem; }"
-    "fieldset { margin: 1rem 0; }"
-    "label { display: inline-block; margin-right: 0.75rem; margin-bottom: 0.4rem; }"
-)
+
+@dataclass(frozen=True)
+class SearchInventoryRequest:
+    makes: list[str] = field(default_factory=list)
+    body_styles: list[str] = field(default_factory=list)
+    conditions: list[str] = field(default_factory=list)
+    fuel_types: list[str] = field(default_factory=list)
+    location_id: int | None = None
+    min_year: int | None = None
+    max_year: int | None = None
+    min_price_cents: int | None = None
+    max_price_cents: int | None = None
+    max_mileage: int | None = None
+    include_unavailable: bool = False
+    sort: InventorySort = InventorySort.FEATURED_FIRST
+    limit: int | None = None
+    offset: int = 0
+
+
+@dataclass(frozen=True)
+class SearchInventoryResponse:
+    vehicles: list[SearchInventoryRow]
+
+
+@dataclass(frozen=True)
+class GetCatalogOverviewRequest:
+    location_id: int | None = None
+
+
+@dataclass(frozen=True)
+class GetCatalogOverviewResponse:
+    overview: CatalogOverview
+
+
+@dataclass(frozen=True)
+class GetPriceRankedInventoryRequest:
+    location_id: int | None = None
+
+
+@dataclass(frozen=True)
+class GetPriceRankedInventoryResponse:
+    entries: list[PriceRankedInventoryRow]
+
+
+@dataclass(frozen=True)
+class GetVehicleRequest:
+    vehicle_id: str
+
+
+@dataclass(frozen=True)
+class GetVehicleResponse:
+    vehicle: GetVehicleRow
+
+
+@dataclass(frozen=True)
+class GetLocationRequest:
+    location_id: int
+
+
+@dataclass(frozen=True)
+class GetLocationResponse:
+    location: RequireLocationRow
+
+
+@dataclass(frozen=True)
+class ListLocationsRequest:
+    pass
+
+
+@dataclass(frozen=True)
+class ListLocationsResponse:
+    locations: list[ListLocationsRow]
+
+
+@dataclass(frozen=True)
+class UpdateVehicleRequest:
+    vehicle_id: str
+    patch: VehiclePatch
+
+
+@dataclass(frozen=True)
+class UpdateVehicleResponse:
+    vehicle: UpdateVehicleRow
+
+
+@dataclass(frozen=True)
+class ImportMakesRequest:
+    makes: list[NewMake]
+
+
+@dataclass(frozen=True)
+class ImportMakesResponse:
+    inserted_count: int
+
+
+@dataclass(frozen=True)
+class BookTestDriveRequest:
+    vehicle_id: str
+    customer_name: str
+    customer_email: str
+    customer_phone: str | None
+    scheduled_for: str
+    salesperson_id: int | None = None
+
+
+@dataclass(frozen=True)
+class BookTestDriveResponse:
+    test_drive_id: str
+    customer_id: str
+
+
+@dataclass(frozen=True)
+class CancelTestDriveRequest:
+    test_drive_id: str
+
+
+@dataclass(frozen=True)
+class CancelTestDriveResponse:
+    deleted_count: int
+
+
+@dataclass(frozen=True)
+class RecordSaleRequest:
+    vehicle_id: str
+    buyer_name: str
+    buyer_email: str
+    salesperson_id: int
+    sale_price_cents: int
+
+
+@dataclass(frozen=True)
+class RecordSaleResponse:
+    sale_id: str
+    customer_id: str
+    cancelled_test_drives: int
+
+
+@dataclass(frozen=True)
+class GetSalesDashboardRequest:
+    location_id: int | None = None
+    active_only: bool = True
+    sort: LeaderboardSort = LeaderboardSort.REVENUE_DESC
+    recent_limit: int = 10
+
+
+@dataclass(frozen=True)
+class GetSalesDashboardResponse:
+    leaderboard: list[SalespersonLeaderboardRow]
+    recent_sales: list[RecentSalesRow]
+
+
+class DealershipService:
+    """Backend RPC service calling generated rpcql clients directly."""
+
+    def __init__(self, conn: rpcqlsqlite.DB) -> None:
+        self._conn = conn
+
+    def search_inventory(
+        self, context: RpcContext, request: SearchInventoryRequest
+    ) -> SearchInventoryResponse:
+        inventory_filter = InventoryFilter(
+            makes=request.makes,
+            body_styles=request.body_styles,
+            conditions=request.conditions,
+            fuel_types=request.fuel_types,
+            location_id=request.location_id,
+            min_year=request.min_year,
+            max_year=request.max_year,
+            min_price_cents=request.min_price_cents,
+            max_price_cents=request.max_price_cents,
+            max_mileage=request.max_mileage,
+            include_unavailable=request.include_unavailable,
+            sort=request.sort,
+            limit=request.limit,
+            offset=request.offset,
+        )
+        vehicles = InventoryClient(self._conn).search_inventory(inventory_filter)
+        return SearchInventoryResponse(vehicles=vehicles)
+
+    def get_catalog_overview(
+        self, context: RpcContext, request: GetCatalogOverviewRequest
+    ) -> GetCatalogOverviewResponse:
+        overview = InventoryClient(self._conn).catalog_overview(request.location_id)
+        return GetCatalogOverviewResponse(overview=overview)
+
+    def get_price_ranked_inventory(
+        self, context: RpcContext, request: GetPriceRankedInventoryRequest
+    ) -> GetPriceRankedInventoryResponse:
+        entries = InventoryClient(self._conn).price_ranked_inventory(request.location_id)
+        return GetPriceRankedInventoryResponse(entries=entries)
+
+    def get_vehicle(
+        self, context: RpcContext, request: GetVehicleRequest
+    ) -> GetVehicleResponse:
+        vehicle = InventoryClient(self._conn).get_vehicle(request.vehicle_id)
+        if vehicle is None:
+            raise RpcError(
+                StatusCode.NOT_FOUND, f"vehicle {request.vehicle_id} not found"
+            )
+        return GetVehicleResponse(vehicle=vehicle)
+
+    def get_location(
+        self, context: RpcContext, request: GetLocationRequest
+    ) -> GetLocationResponse:
+        try:
+            location = ShowroomClient(self._conn).require_location(request.location_id)
+        except rpcqlsqlite.RpcqlSqliteError as error:
+            if "expected exactly 1 row, got 0" in str(error):
+                raise RpcError(
+                    StatusCode.NOT_FOUND, f"location {request.location_id} not found"
+                ) from error
+            raise
+        return GetLocationResponse(location=location)
+
+    def list_locations(
+        self, context: RpcContext, request: ListLocationsRequest
+    ) -> ListLocationsResponse:
+        locations = ShowroomClient(self._conn).list_locations()
+        return ListLocationsResponse(locations=locations)
+
+    def update_vehicle(
+        self, context: RpcContext, request: UpdateVehicleRequest
+    ) -> UpdateVehicleResponse:
+        updated_rows = InventoryClient(self._conn).update_vehicle(
+            request.vehicle_id, request.patch
+        )
+        if not updated_rows:
+            raise RpcError(
+                StatusCode.NOT_FOUND, f"vehicle {request.vehicle_id} not found"
+            )
+        return UpdateVehicleResponse(vehicle=updated_rows[0])
+
+    def import_makes(
+        self, context: RpcContext, request: ImportMakesRequest
+    ) -> ImportMakesResponse:
+        inserted_count = InventoryClient(self._conn).import_makes(request.makes)
+        return ImportMakesResponse(inserted_count=inserted_count)
+
+    def book_test_drive(
+        self, context: RpcContext, request: BookTestDriveRequest
+    ) -> BookTestDriveResponse:
+        if not request.customer_email.strip():
+            raise RpcError(StatusCode.INVALID_ARGUMENT, "customer_email is required")
+
+        with self._conn.begin_immediate() as tx:
+            vehicle = InventoryClient(tx).get_vehicle(request.vehicle_id)
+            if vehicle is None:
+                raise RpcError(
+                    StatusCode.NOT_FOUND, f"vehicle {request.vehicle_id} not found"
+                )
+            if vehicle.status != "available":
+                raise RpcError(
+                    StatusCode.FAILED_PRECONDITION,
+                    f"vehicle {request.vehicle_id} is not available",
+                )
+            showroom_client = ShowroomClient(tx)
+            upserted = showroom_client.upsert_customer(
+                str(uuid.uuid4()),
+                request.customer_name,
+                request.customer_email,
+                request.customer_phone,
+            )
+            customer_id = upserted[0].id
+            test_drive_id = str(uuid.uuid4())
+            showroom_client.insert_test_drive(
+                test_drive_id,
+                request.vehicle_id,
+                customer_id,
+                request.salesperson_id,
+                request.scheduled_for,
+            )
+        return BookTestDriveResponse(
+            test_drive_id=test_drive_id, customer_id=customer_id
+        )
+
+    def cancel_test_drive(
+        self, context: RpcContext, request: CancelTestDriveRequest
+    ) -> CancelTestDriveResponse:
+        deleted_count = ShowroomClient(self._conn).delete_test_drive(
+            request.test_drive_id
+        )
+        if deleted_count == 0:
+            raise RpcError(
+                StatusCode.NOT_FOUND, f"test drive {request.test_drive_id} not found"
+            )
+        return CancelTestDriveResponse(deleted_count=deleted_count)
+
+    def record_sale(
+        self, context: RpcContext, request: RecordSaleRequest
+    ) -> RecordSaleResponse:
+        if request.sale_price_cents <= 0:
+            raise RpcError(
+                StatusCode.INVALID_ARGUMENT, "sale_price_cents must be positive"
+            )
+
+        with self._conn.begin_immediate() as tx:
+            updated_count = InventoryClient(tx).mark_vehicle_sold(request.vehicle_id)
+            if updated_count == 0:
+                raise RpcError(
+                    StatusCode.FAILED_PRECONDITION,
+                    f"vehicle {request.vehicle_id} is not available for sale",
+                )
+            showroom_client = ShowroomClient(tx)
+            cancelled_count = showroom_client.cancel_scheduled_test_drives(
+                request.vehicle_id
+            )
+            upserted = showroom_client.upsert_customer(
+                str(uuid.uuid4()),
+                request.buyer_name,
+                request.buyer_email,
+                None,
+            )
+            customer_id = upserted[0].id
+            recorded = SalesClient(tx).record_sale(
+                str(uuid.uuid4()),
+                request.vehicle_id,
+                customer_id,
+                request.salesperson_id,
+                request.sale_price_cents,
+            )
+        return RecordSaleResponse(
+            sale_id=recorded[0].id,
+            customer_id=customer_id,
+            cancelled_test_drives=cancelled_count,
+        )
+
+    def get_sales_dashboard(
+        self, context: RpcContext, request: GetSalesDashboardRequest
+    ) -> GetSalesDashboardResponse:
+        sales_client = SalesClient(self._conn)
+        leaderboard = sales_client.salesperson_leaderboard(
+            request.location_id, request.active_only, request.sort
+        )
+        recent_sales = sales_client.recent_sales(request.recent_limit)
+        return GetSalesDashboardResponse(
+            leaderboard=leaderboard, recent_sales=recent_sales
+        )
 
 
 def format_dollars(cents: int) -> str:
-    return f"${cents // 100}.{abs(cents) % 100:02d}"
+    sign = "-" if cents < 0 else ""
+    whole, remainder = divmod(abs(cents), 100)
+    return f"{sign}${whole:,}.{remainder:02d}"
 
 
 def format_optional_dollars(cents: int | None) -> str:
-    return format_dollars(cents) if cents is not None else "$0.00"
+    return format_dollars(cents) if cents is not None else "-"
 
 
-def render_page(title: str, body: str) -> str:
-    return (
-        "<!doctype html><html><head><meta charset=\"utf-8\">"
-        f"<title>{escape(title)} — Car Dealership</title>"
-        f"<style>{PAGE_STYLE}</style></head><body>"
-        "<nav><a href=\"/\">Inventory</a><a href=\"/staff\">Staff Dashboard</a></nav>"
-        f"{body}</body></html>"
+def expect_rpc_error(
+    expected_code: StatusCode,
+    action: Callable[[], object],
+) -> None:
+    try:
+        action()
+    except RpcError as error:
+        if error.code is not expected_code:
+            raise AssertionError(
+                f"expected {expected_code.value}, got {error.code.value}: {error.message}"
+            ) from error
+        return
+    raise AssertionError(f"expected {expected_code.value}, but call succeeded")
+
+
+def run_demo(service: DealershipService) -> None:
+    request_counter = 0
+
+    def dispatch(
+        method_name: str, handler: Callable[[RpcContext], ResponseType]
+    ) -> ResponseType:
+        nonlocal request_counter
+        request_counter += 1
+        context = RpcContext(request_id=f"req-{request_counter:02d}")
+        return call_rpc(method_name, context, lambda: handler(context))
+
+    locations_response = dispatch(
+        "ListLocations",
+        lambda context: service.list_locations(context, ListLocationsRequest()),
+    )
+    print(
+        "  "
+        + ", ".join(
+            f"{location.name} ({location.available_vehicles} available)"
+            for location in locations_response.locations
+        )
     )
 
+    location_response = dispatch(
+        "GetLocation",
+        lambda context: service.get_location(
+            context, GetLocationRequest(location_id=1)
+        ),
+    )
+    found_location = location_response.location
+    print(
+        f"  {found_location.id}: {found_location.name}, "
+        f"{found_location.city}, {found_location.state}"
+    )
 
-def first_param(params: dict[str, list[str]], key: str) -> str:
-    values = params.get(key)
-    return values[0] if values else ""
+    expect_rpc_error(
+        StatusCode.NOT_FOUND,
+        lambda: dispatch(
+            "GetLocation",
+            lambda context: service.get_location(
+                context, GetLocationRequest(location_id=999)
+            ),
+        ),
+    )
 
+    search_response = dispatch(
+        "SearchInventory",
+        lambda context: service.search_inventory(
+            context,
+            SearchInventoryRequest(makes=["Toyota"], sort=InventorySort.PRICE_ASC),
+        ),
+    )
+    print(
+        f"  {len(search_response.vehicles)} matching Toyota(s): "
+        + ", ".join(
+            f"{vehicle.year} {vehicle.model} ({format_dollars(vehicle.price_cents)})"
+            for vehicle in search_response.vehicles
+        )
+    )
 
-def parse_optional_int(raw: str) -> int | None:
-    stripped = raw.strip()
-    if not stripped:
-        return None
-    try:
-        return int(stripped)
-    except ValueError:
-        return None
+    overview_response = dispatch(
+        "GetCatalogOverview",
+        lambda context: service.get_catalog_overview(
+            context, GetCatalogOverviewRequest()
+        ),
+    )
+    overview = overview_response.overview
+    featured = overview.featured_pick
+    featured_label = (
+        f"{featured.year} {featured.make} {featured.model} ({format_dollars(featured.price_cents)})"
+        if featured is not None
+        else "none"
+    )
+    print(
+        f"  {len(overview.makes)} makes, {len(overview.body_styles)} body styles, "
+        f"featured={featured_label}"
+    )
 
+    ranked_response = dispatch(
+        "GetPriceRankedInventory",
+        lambda context: service.get_price_ranked_inventory(
+            context, GetPriceRankedInventoryRequest()
+        ),
+    )
+    for entry in ranked_response.entries:
+        print(
+            f"  #{entry.rank_in_make} {entry.make} {entry.model} "
+            f"price={format_dollars(entry.price_cents)} "
+            f"prev={format_optional_dollars(entry.prev_price_cents)} "
+            f"running={format_optional_dollars(entry.running_make_total_cents)}"
+        )
 
-def make_handler(conn: rpcqlsqlite.DB) -> type[BaseHTTPRequestHandler]:
-    class DealershipHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            parsed = urlsplit(self.path)
-            path = parsed.path
-            query = parse_qs(parsed.query, keep_blank_values=True)
-            try:
-                if path == "/":
-                    self._handle_index(query)
-                elif path == "/staff":
-                    self._handle_staff(query)
-                elif path.startswith("/vehicles/"):
-                    vehicle_id = unquote(path.removeprefix("/vehicles/"))
-                    if "/" in vehicle_id or not vehicle_id:
-                        self._send_text(HTTPStatus.NOT_FOUND, "not found")
-                        return
-                    self._handle_vehicle(vehicle_id)
-                else:
-                    self._send_text(HTTPStatus.NOT_FOUND, "not found")
-            except Exception as exc:
-                self._send_text(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+    camry_id = "00000000-0000-4000-8000-000000000101"
+    vehicle_response = dispatch(
+        "GetVehicle",
+        lambda context: service.get_vehicle(
+            context, GetVehicleRequest(vehicle_id=camry_id)
+        ),
+    )
+    found_vehicle = vehicle_response.vehicle
+    print(
+        f"  {found_vehicle.year} {found_vehicle.make} {found_vehicle.model} "
+        f"status={found_vehicle.status} price={format_dollars(found_vehicle.price_cents)}"
+    )
 
-        def do_POST(self) -> None:
-            parsed = urlsplit(self.path)
-            path = parsed.path
-            form = self._read_form()
-            try:
-                parts = [unquote(part) for part in path.strip("/").split("/") if part]
-                if len(parts) == 3 and parts[0] == "vehicles":
-                    vehicle_id, action = parts[1], parts[2]
-                    if action == "patch":
-                        self._handle_patch(vehicle_id, form)
-                        return
-                    if action == "test-drives":
-                        self._handle_book_test_drive(vehicle_id, form)
-                        return
-                    if action == "sell":
-                        self._handle_sell(vehicle_id, form)
-                        return
-                if (
-                    len(parts) == 3
-                    and parts[0] == "test-drives"
-                    and parts[2] == "delete"
-                ):
-                    self._handle_delete_test_drive(parts[1])
-                    return
-                if len(parts) == 2 and parts[0] == "makes" and parts[1] == "import":
-                    self._handle_import_makes(form)
-                    return
-                self._send_text(HTTPStatus.NOT_FOUND, "not found")
-            except Exception as exc:
-                self._send_text(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+    missing_vehicle_id = "00000000-0000-4000-8000-000000009999"
+    expect_rpc_error(
+        StatusCode.NOT_FOUND,
+        lambda: dispatch(
+            "GetVehicle",
+            lambda context: service.get_vehicle(
+                context, GetVehicleRequest(vehicle_id=missing_vehicle_id)
+            ),
+        ),
+    )
 
-        def _handle_index(self, query: dict[str, list[str]]) -> None:
-            selected_make = first_param(query, "make")
-            selected_style = first_param(query, "body_style")
-            selected_fuel = first_param(query, "fuel")
-            max_price_str = first_param(query, "max_price")
-            selected_location = first_param(query, "location_id")
-            sort_key = first_param(query, "sort")
-
-            sort_map = {
-                "price_asc": InventorySort.PRICE_ASC,
-                "price_desc": InventorySort.PRICE_DESC,
-                "year_desc": InventorySort.YEAR_DESC,
-                "mileage_asc": InventorySort.MILEAGE_ASC,
-            }
-            sort_order = sort_map.get(sort_key, InventorySort.FEATURED_FIRST)
-            if sort_key not in sort_map:
-                sort_key = "featured"
-
-            max_price_dollars = parse_optional_int(max_price_str)
-            inventory_filter = InventoryFilter(
-                makes=[selected_make] if selected_make else [],
-                body_styles=[selected_style] if selected_style else [],
-                conditions=[],
-                fuel_types=[selected_fuel] if selected_fuel else [],
-                location_id=parse_optional_int(selected_location),
-                min_year=None,
-                max_year=None,
-                min_price_cents=None,
-                max_price_cents=(
-                    max_price_dollars * 100 if max_price_dollars is not None else None
+    update_response = dispatch(
+        "UpdateVehicle",
+        lambda context: service.update_vehicle(
+            context,
+            UpdateVehicleRequest(
+                vehicle_id=camry_id,
+                patch=VehiclePatch(
+                    price_cents=PatchSet(3090000),
+                    mileage=PatchKeep(),
+                    featured=PatchKeep(),
+                    notes=PatchSet("Weekend special pricing."),
                 ),
-                max_mileage=None,
-                include_unavailable=False,
-                sort=sort_order,
-                limit=None,
-                offset=0,
-            )
+            ),
+        ),
+    )
+    updated_vehicle = update_response.vehicle
+    print(
+        f"  updated {updated_vehicle.id}: "
+        f"price={format_dollars(updated_vehicle.price_cents)} "
+        f"notes={updated_vehicle.notes!r}"
+    )
 
-            inventory_client = InventoryClient(conn)
-            vehicles = inventory_client.search_inventory(inventory_filter)
-            makes = inventory_client.counts_by_make(None)
-            styles = inventory_client.counts_by_body_style()
-            locations = ShowroomClient(conn).list_locations()
+    import_response = dispatch(
+        "ImportMakes",
+        lambda context: service.import_makes(
+            context,
+            ImportMakesRequest(
+                makes=[
+                    NewMake(id=100, name="Lucid", country="USA"),
+                    NewMake(id=101, name="Polestar", country="Sweden"),
+                    NewMake(id=1, name="Toyota", country="Japan"),
+                ]
+            ),
+        ),
+    )
+    print(f"  inserted {import_response.inserted_count} new make(s)")
 
-            make_options = "".join(
-                f"<option value=\"{escape(item.make, quote=True)}\""
-                f"{' selected' if item.make == selected_make else ''}>"
-                f"{escape(item.make)} ({item.vehicle_count})</option>"
-                for item in makes
-            )
-            style_options = "".join(
-                f"<option value=\"{escape(item.body_style, quote=True)}\""
-                f"{' selected' if item.body_style == selected_style else ''}>"
-                f"{escape(item.body_style)} ({item.vehicle_count})</option>"
-                for item in styles
-            )
-            fuel_options = "".join(
-                f"<option value=\"{fuel}\"{' selected' if fuel == selected_fuel else ''}>"
-                f"{fuel}</option>"
-                for fuel in FUELS
-            )
-            location_options = "".join(
-                f"<option value=\"{loc.id}\""
-                f"{' selected' if str(loc.id) == selected_location else ''}>"
-                f"{escape(loc.name)} ({loc.available_vehicles})</option>"
-                for loc in locations
-            )
-            sort_choices = (
-                ("featured", "Featured"),
-                ("price_asc", "Price: low to high"),
-                ("price_desc", "Price: high to low"),
-                ("year_desc", "Newest"),
-                ("mileage_asc", "Lowest mileage"),
-            )
-            sort_options = "".join(
-                f"<option value=\"{value}\"{' selected' if value == sort_key else ''}>"
-                f"{label}</option>"
-                for value, label in sort_choices
-            )
+    civic_id = "00000000-0000-4000-8000-000000000103"
+    booking_response = dispatch(
+        "BookTestDrive",
+        lambda context: service.book_test_drive(
+            context,
+            BookTestDriveRequest(
+                vehicle_id=civic_id,
+                customer_name="Casey Morgan",
+                customer_email="casey@example.com",
+                customer_phone="503-555-0177",
+                scheduled_for="2026-03-01T14:00:00Z",
+            ),
+        ),
+    )
+    print(
+        f"  booked test_drive={booking_response.test_drive_id} "
+        f"customer={booking_response.customer_id}"
+    )
 
-            if vehicles:
-                vehicle_rows = "".join(
-                    "<tr>"
-                    f"<td><a href=\"/vehicles/{escape(vehicle.id, quote=True)}\">"
-                    f"{vehicle.year} {escape(vehicle.make)} {escape(vehicle.model)}</a>"
-                    f"{' ★' if vehicle.featured else ''}</td>"
-                    f"<td>{escape(vehicle.body_style)}</td>"
-                    f"<td>{escape(vehicle.fuel)}</td>"
-                    f"<td>{escape(vehicle.condition)}</td>"
-                    f"<td>{vehicle.mileage}</td>"
-                    f"<td>{format_dollars(vehicle.price_cents)}</td>"
-                    f"<td>{escape(vehicle.location_name)}</td>"
-                    "</tr>"
-                    for vehicle in vehicles
-                )
-            else:
-                vehicle_rows = "<tr><td colspan=\"7\">No matching vehicles.</td></tr>"
+    cancel_response = dispatch(
+        "CancelTestDrive",
+        lambda context: service.cancel_test_drive(
+            context,
+            CancelTestDriveRequest(test_drive_id=booking_response.test_drive_id),
+        ),
+    )
+    print(f"  deleted {cancel_response.deleted_count} test drive(s)")
 
-            location_items = "".join(
-                f"<li>{escape(loc.name)} — {escape(loc.city)}, {escape(loc.state)} "
-                f"({escape(loc.phone)}): {loc.available_vehicles} available</li>"
-                for loc in locations
-            )
+    rivian_id = "00000000-0000-4000-8000-000000000105"
+    sale_response = dispatch(
+        "RecordSale",
+        lambda context: service.record_sale(
+            context,
+            RecordSaleRequest(
+                vehicle_id=rivian_id,
+                buyer_name="Alex Rivera",
+                buyer_email="alex@example.com",
+                salesperson_id=2,
+                sale_price_cents=7890000,
+            ),
+        ),
+    )
+    print(
+        f"  sale={sale_response.sale_id} customer={sale_response.customer_id} "
+        f"cancelled_test_drives={sale_response.cancelled_test_drives}"
+    )
 
-            body = (
-                "<h1>Inventory</h1>"
-                "<form class=\"inline\" method=\"get\" action=\"/\">"
-                f"<select name=\"make\"><option value=\"\">All makes</option>{make_options}</select>"
-                f"<select name=\"body_style\"><option value=\"\">All body styles</option>{style_options}</select>"
-                f"<select name=\"fuel\"><option value=\"\">All fuels</option>{fuel_options}</select>"
-                f"<input type=\"number\" name=\"max_price\" placeholder=\"Max price ($)\" "
-                f"value=\"{escape(max_price_str, quote=True)}\" min=\"0\">"
-                f"<select name=\"location_id\"><option value=\"\">All locations</option>{location_options}</select>"
-                f"<select name=\"sort\">{sort_options}</select>"
-                "<button type=\"submit\">Filter</button><a href=\"/\">Reset</a>"
-                "</form>"
-                "<table><tr><th>Vehicle</th><th>Style</th><th>Fuel</th><th>Condition</th>"
-                f"<th>Mileage</th><th>Price</th><th>Location</th></tr>{vehicle_rows}</table>"
-                f"<h2>Locations</h2><ul>{location_items}</ul>"
-            )
-            self._send_html(HTTPStatus.OK, render_page("Inventory", body))
+    expect_rpc_error(
+        StatusCode.FAILED_PRECONDITION,
+        lambda: dispatch(
+            "RecordSale",
+            lambda context: service.record_sale(
+                context,
+                RecordSaleRequest(
+                    vehicle_id=rivian_id,
+                    buyer_name="Alex Rivera",
+                    buyer_email="alex@example.com",
+                    salesperson_id=2,
+                    sale_price_cents=7890000,
+                ),
+            ),
+        ),
+    )
 
-        def _handle_vehicle(self, vehicle_id: str) -> None:
-            rows = InventoryClient(conn).get_vehicle(vehicle_id)
-            if not rows:
-                self._send_text(HTTPStatus.NOT_FOUND, "not found")
-                return
-            vehicle = rows[0]
-            escaped_id = escape(vehicle.id, quote=True)
-            title = f"{vehicle.year} {vehicle.make} {vehicle.model}"
-            notes_text = escape(vehicle.notes) if vehicle.notes is not None else "None"
-
-            actions_html = ""
-            if vehicle.status == "available":
-                actions_html = (
-                    "<fieldset><legend>Book a Test Drive</legend>"
-                    f"<form method=\"post\" action=\"/vehicles/{escaped_id}/test-drives\">"
-                    "<label>Name: <input type=\"text\" name=\"name\" required></label>"
-                    "<label>Email: <input type=\"email\" name=\"email\" required></label>"
-                    "<label>Phone: <input type=\"text\" name=\"phone\"></label>"
-                    "<label>When (ISO): <input type=\"text\" name=\"scheduled_for\" "
-                    "value=\"2026-03-01T14:00:00Z\" required></label>"
-                    "<button type=\"submit\">Schedule</button></form></fieldset>"
-                    "<fieldset><legend>Record Sale</legend>"
-                    f"<form method=\"post\" action=\"/vehicles/{escaped_id}/sell\">"
-                    "<label>Buyer Name: <input type=\"text\" name=\"name\" required></label>"
-                    "<label>Buyer Email: <input type=\"email\" name=\"email\" required></label>"
-                    "<label>Salesperson ID: <input type=\"number\" name=\"salesperson_id\" "
-                    "value=\"1\" required></label>"
-                    f"<label>Sale Price ($): <input type=\"number\" name=\"sale_price\" "
-                    f"value=\"{vehicle.price_cents // 100}\" required></label>"
-                    "<button type=\"submit\">Complete Sale</button></form></fieldset>"
-                )
-
-            body = (
-                f"<h1>{escape(title)}</h1>"
-                f"<p><strong>Status:</strong> {escape(vehicle.status)} | "
-                f"<strong>Price:</strong> {format_dollars(vehicle.price_cents)} | "
-                f"<strong>Mileage:</strong> {vehicle.mileage} mi</p>"
-                f"<p><strong>VIN:</strong> {escape(vehicle.vin)} | "
-                f"<strong>Color:</strong> {escape(vehicle.color)} | "
-                f"<strong>Condition:</strong> {escape(vehicle.condition)} | "
-                f"<strong>Fuel:</strong> {escape(vehicle.fuel)} | "
-                f"<strong>Style:</strong> {escape(vehicle.body_style)}</p>"
-                f"<p><strong>Notes:</strong> {notes_text}</p>"
-                f"<p><strong>Location:</strong> {escape(vehicle.location_name)}, "
-                f"{escape(vehicle.location_city)}, {escape(vehicle.location_state)} "
-                f"({escape(vehicle.location_phone)})</p>"
-                "<fieldset><legend>Update Listing</legend>"
-                f"<form method=\"post\" action=\"/vehicles/{escaped_id}/patch\">"
-                "<label>Price ($): <input type=\"number\" name=\"price\" "
-                "placeholder=\"leave blank to keep\"></label>"
-                "<label>Notes: <input type=\"text\" name=\"notes\" "
-                "placeholder=\"leave blank to keep\"></label>"
-                "<label><input type=\"checkbox\" name=\"clear_notes\" value=\"1\"> Clear notes</label>"
-                "<button type=\"submit\">Save</button></form></fieldset>"
-                f"{actions_html}"
-            )
-            self._send_html(HTTPStatus.OK, render_page(title, body))
-
-        def _handle_patch(self, vehicle_id: str, form: dict[str, list[str]]) -> None:
-            price_raw = first_param(form, "price").strip()
-            price_patch = PatchKeep()
-            if price_raw:
-                dollars = parse_optional_int(price_raw)
-                if dollars is None:
-                    self._send_text(HTTPStatus.BAD_REQUEST, "invalid price")
-                    return
-                price_patch = PatchSet(dollars * 100)
-
-            notes_patch = PatchKeep()
-            if first_param(form, "clear_notes") == "1":
-                notes_patch = PatchSet(None)
-            else:
-                notes_raw = first_param(form, "notes").strip()
-                if notes_raw:
-                    notes_patch = PatchSet(notes_raw)
-
-            patch = VehiclePatch(
-                price_cents=price_patch,
-                mileage=PatchKeep(),
-                featured=PatchKeep(),
-                notes=notes_patch,
-            )
-            InventoryClient(conn).update_vehicle(vehicle_id, patch)
-            self._send_redirect(f"/vehicles/{vehicle_id}")
-
-        def _handle_book_test_drive(
-            self, vehicle_id: str, form: dict[str, list[str]]
-        ) -> None:
-            raw_phone = first_param(form, "phone").strip()
-            phone = raw_phone if raw_phone else None
-
-            with conn.begin_immediate() as tx:
-                found = InventoryClient(tx).get_vehicle(vehicle_id)
-                if not found or found[0].status != "available":
-                    tx.rollback()
-                    self._send_text(HTTPStatus.CONFLICT, "vehicle is not available")
-                    return
-                showroom_client = ShowroomClient(tx)
-                upserted = showroom_client.upsert_customer(
-                    str(uuid.uuid4()),
-                    first_param(form, "name"),
-                    first_param(form, "email"),
-                    phone,
-                )
-                customer_id = upserted[0].id
-                showroom_client.insert_test_drive(
-                    str(uuid.uuid4()),
-                    vehicle_id,
-                    customer_id,
-                    None,
-                    first_param(form, "scheduled_for"),
-                )
-            self._send_redirect("/staff")
-
-        def _handle_sell(self, vehicle_id: str, form: dict[str, list[str]]) -> None:
-            salesperson_id = parse_optional_int(first_param(form, "salesperson_id"))
-            if salesperson_id is None:
-                self._send_text(HTTPStatus.BAD_REQUEST, "invalid salesperson_id")
-                return
-            sale_dollars = parse_optional_int(first_param(form, "sale_price"))
-            if sale_dollars is None:
-                self._send_text(HTTPStatus.BAD_REQUEST, "invalid sale_price")
-                return
-
-            with conn.begin_immediate() as tx:
-                updated = InventoryClient(tx).mark_vehicle_sold(vehicle_id)
-                if updated == 0:
-                    tx.rollback()
-                    self._send_text(HTTPStatus.CONFLICT, "vehicle is not available")
-                    return
-                showroom_client = ShowroomClient(tx)
-                upserted = showroom_client.upsert_customer(
-                    str(uuid.uuid4()),
-                    first_param(form, "name"),
-                    first_param(form, "email"),
-                    None,
-                )
-                customer_id = upserted[0].id
-                SalesClient(tx).record_sale(
-                    str(uuid.uuid4()),
-                    vehicle_id,
-                    customer_id,
-                    salesperson_id,
-                    sale_dollars * 100,
-                )
-                showroom_client.cancel_scheduled_test_drives(vehicle_id)
-            self._send_redirect("/staff")
-
-        def _handle_delete_test_drive(self, test_drive_id: str) -> None:
-            ShowroomClient(conn).delete_test_drive(test_drive_id)
-            self._send_redirect("/staff")
-
-        def _handle_import_makes(self, form: dict[str, list[str]]) -> None:
-            raw_rows = first_param(form, "rows")
-            makes: list[NewMake] = []
-            for raw_line in raw_rows.split("\n"):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                fields = line.split(",")
-                if len(fields) != 3:
-                    self._send_text(HTTPStatus.BAD_REQUEST, f"invalid line: {line}")
-                    return
-                make_id = parse_optional_int(fields[0])
-                name = fields[1].strip()
-                country = fields[2].strip()
-                if make_id is None or not name or not country:
-                    self._send_text(HTTPStatus.BAD_REQUEST, f"invalid line: {line}")
-                    return
-                makes.append(NewMake(id=make_id, name=name, country=country))
-            InventoryClient(conn).import_makes(makes)
-            self._send_redirect("/staff")
-
-        def _handle_staff(self, query: dict[str, list[str]]) -> None:
-            show_all = first_param(query, "all") == "1"
-            sort_key = first_param(query, "sort")
-            sort_map = {
-                "deals": LeaderboardSort.DEALS_DESC,
-                "name": LeaderboardSort.NAME_ASC,
-            }
-            sort_order = sort_map.get(sort_key, LeaderboardSort.REVENUE_DESC)
-            if sort_key not in sort_map:
-                sort_key = "revenue"
-
-            drives = ShowroomClient(conn).list_test_drives(None, "scheduled")
-            sales_client = SalesClient(conn)
-            board = sales_client.salesperson_leaderboard(None, not show_all, sort_order)
-            recent = sales_client.recent_sales(10)
-
-            if drives:
-                drive_rows = "".join(
-                    "<tr>"
-                    f"<td>{escape(drive.scheduled_for)}</td>"
-                    f"<td><a href=\"/vehicles/{escape(drive.vehicle_id, quote=True)}\">"
-                    f"{drive.vehicle_year} {escape(drive.make)} {escape(drive.model)}</a></td>"
-                    f"<td>{escape(drive.customer_name)} ({escape(drive.customer_email)})</td>"
-                    f"<td>{escape(drive.location_name)}</td>"
-                    f"<td>{escape(drive.salesperson_name or 'unassigned')}</td>"
-                    f"<td><form method=\"post\" action=\"/test-drives/{escape(str(drive.id))}/delete\">"
-                    "<button type=\"submit\">Delete</button></form></td>"
-                    "</tr>"
-                    for drive in drives
-                )
-            else:
-                drive_rows = "<tr><td colspan=\"6\">No scheduled test drives.</td></tr>"
-
-            toggle_link = (
-                f"<a href=\"/staff?sort={sort_key}\">Active only</a>"
-                if show_all
-                else f"<a href=\"/staff?sort={sort_key}&amp;all=1\">Include inactive</a>"
-            )
-            board_rows = "".join(
-                "<tr>"
-                f"<td>{escape(entry.full_name)}</td>"
-                f"<td>{escape(entry.location_name)}</td>"
-                f"<td>{entry.deals_closed}</td>"
-                f"<td>{format_optional_dollars(entry.total_revenue_cents)}</td>"
-                "</tr>"
-                for entry in board
-            )
-            if recent:
-                sale_rows = "".join(
-                    "<tr>"
-                    f"<td>{escape(sale.sold_at)}</td>"
-                    f"<td>{sale.year} {escape(sale.make)} {escape(sale.model)}</td>"
-                    f"<td>{escape(sale.customer_name)}</td>"
-                    f"<td>{escape(sale.salesperson_name)}</td>"
-                    f"<td>{format_dollars(sale.sale_price_cents)}</td>"
-                    "</tr>"
-                    for sale in recent
-                )
-            else:
-                sale_rows = "<tr><td colspan=\"5\">No sales yet.</td></tr>"
-
-            body = (
-                "<h1>Staff Dashboard</h1>"
-                "<h2>Scheduled Test Drives</h2>"
-                "<table><tr><th>When</th><th>Vehicle</th><th>Customer</th>"
-                f"<th>Location</th><th>Salesperson</th><th>Action</th></tr>{drive_rows}</table>"
-                "<h2>Salesperson Leaderboard</h2>"
-                "<p>Sort: <a href=\"/staff?sort=revenue\">Revenue</a> | "
-                "<a href=\"/staff?sort=deals\">Deals</a> | "
-                f"<a href=\"/staff?sort=name\">Name</a> | {toggle_link}</p>"
-                "<table><tr><th>Name</th><th>Location</th><th>Deals</th>"
-                f"<th>Revenue</th></tr>{board_rows}</table>"
-                "<h2>Recent Sales</h2>"
-                "<table><tr><th>Sold At</th><th>Vehicle</th><th>Buyer</th>"
-                f"<th>Salesperson</th><th>Price</th></tr>{sale_rows}</table>"
-                "<h2>Import Makes</h2>"
-                "<form method=\"post\" action=\"/makes/import\">"
-                "<textarea name=\"rows\" rows=\"3\" cols=\"32\" "
-                "placeholder=\"100,Rivian,USA&#10;101,Lucid,USA\"></textarea><br>"
-                "<button type=\"submit\">Import</button></form>"
-            )
-            self._send_html(HTTPStatus.OK, render_page("Staff Dashboard", body))
-
-        def _read_form(self) -> dict[str, list[str]]:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
-            return parse_qs(raw_body, keep_blank_values=True)
-
-        def _send_html(self, status: HTTPStatus, html_body: str) -> None:
-            encoded = html_body.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.end_headers()
-            self.wfile.write(encoded)
-
-        def _send_text(self, status: HTTPStatus, message: str) -> None:
-            encoded = message.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.end_headers()
-            self.wfile.write(encoded)
-
-        def _send_redirect(self, location: str) -> None:
-            self.send_response(HTTPStatus.SEE_OTHER)
-            self.send_header("Location", location)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        def log_message(self, format_str: str, *args: object) -> None:
-            return
-
-    return DealershipHandler
-
-
-def parse_addr(raw_addr: str) -> tuple[str, int]:
-    host, port_str = raw_addr.rsplit(":", 1)
-    return host, int(port_str)
+    dashboard_response = dispatch(
+        "GetSalesDashboard",
+        lambda context: service.get_sales_dashboard(
+            context, GetSalesDashboardRequest(recent_limit=5)
+        ),
+    )
+    leaders = ", ".join(
+        f"{member.full_name} ({member.deals_closed} deals, "
+        f"{format_optional_dollars(member.total_revenue_cents)})"
+        for member in dashboard_response.leaderboard
+    )
+    print(
+        f"  leaderboard=[{leaders}]; recent_sales={len(dashboard_response.recent_sales)}"
+    )
 
 
 def main() -> None:
@@ -556,15 +646,7 @@ def main() -> None:
             conn.exec_batch((BASE_DIR / "schema.sql").read_text(encoding="utf-8"))
             conn.exec_batch((BASE_DIR / "seed.sql").read_text(encoding="utf-8"))
 
-        addr = os.environ.get("ADDR", "127.0.0.1:8080")
-        server = HTTPServer(parse_addr(addr), make_handler(conn))
-        print(f"Listening on http://{addr}", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()
+        run_demo(DealershipService(conn))
 
 
 if __name__ == "__main__":

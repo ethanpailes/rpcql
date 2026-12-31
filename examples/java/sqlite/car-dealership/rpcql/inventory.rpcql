@@ -190,7 +190,7 @@ query search_inventory(filter: InventoryFilter) {
     })
 }
 
-/// Loads full details for a single vehicle detail page (returns 0 or 1 rows).
+/// Loads full details for a single vehicle, or `unknown` if no vehicle matches.
 query get_vehicle(vehicle_id: text) {
     let matching_vehicles = vehicles.filter(\row -> row.id == vehicle_id);
     let with_model = matching_vehicles.inner_join(
@@ -262,16 +262,40 @@ query get_vehicle(vehicle_id: text) {
             location_phone: loc.phone,
         },
     )
+    .first()
 }
 
-/// Returns available vehicle counts and price ranges grouped by make for filter sidebars.
-query counts_by_make(location_id: Maybe<int>) {
-    var available_vehicles = vehicles.filter(\row -> row.status == "available");
-    if let loc_id = location_id {
-        available_vehicles = available_vehicles.filter(\row -> row.location_id == loc_id);
-    }
+/// Available vehicle counts, body-style breakdowns, and the lowest-priced featured pick.
+struct CatalogOverview {
+    makes: rel {
+        make: text,
+        vehicle_count: int,
+        min_price_cents: Maybe<int>,
+        max_price_cents: Maybe<int>,
+    },
+    body_styles: rel {
+        body_style: text,
+        vehicle_count: int,
+    },
+    featured_pick: First<{
+        id: text,
+        year: int,
+        make: text,
+        model: text,
+        price_cents: int,
+    }>,
+}
 
-    let joined = available_vehicles
+fn available_vehicles_at(location_id: Maybe<int>) {
+    var available = vehicles.filter(\row -> row.status == "available");
+    if let loc_id = location_id {
+        available = available.filter(\row -> row.location_id == loc_id);
+    }
+    available
+}
+
+fn make_counts_rel(location_id: Maybe<int>) {
+    available_vehicles_at(location_id)
         .inner_join(
             models,
             \(veh, model) -> veh.model_id == model.id,
@@ -281,9 +305,7 @@ query counts_by_make(location_id: Maybe<int>) {
             makes,
             \(row, make) -> row.make_id == make.id,
             \(row, make) -> { make: make.name, price_cents: row.price_cents },
-        );
-
-    joined
+        )
         .group_by(:make, \row -> {
             make: row.make,
             vehicle_count: count(),
@@ -293,21 +315,115 @@ query counts_by_make(location_id: Maybe<int>) {
         .sort(:make asc)
 }
 
-/// Returns available vehicle counts grouped by body style for homepage category tiles.
-query counts_by_body_style() {
-    let available = vehicles.filter(\row -> row.status == "available");
-    let joined = available.inner_join(
-        models,
-        \(veh, model) -> veh.model_id == model.id,
-        \(_veh, model) -> { body_style: model.body_style },
-    );
-
-    joined
+fn body_style_counts_rel(location_id: Maybe<int>) {
+    available_vehicles_at(location_id)
+        .inner_join(
+            models,
+            \(veh, model) -> veh.model_id == model.id,
+            \(_veh, model) -> { body_style: model.body_style },
+        )
         .group_by(:body_style, \row -> {
             body_style: row.body_style,
             vehicle_count: count(),
         })
         .sort(:vehicle_count desc, :body_style asc)
+}
+
+/// Returns available vehicle counts and price ranges grouped by make.
+query counts_by_make(location_id: Maybe<int>) {
+    make_counts_rel(location_id)
+}
+
+/// Returns available vehicle counts grouped by body style.
+query counts_by_body_style() {
+    body_style_counts_rel(unknown)
+}
+
+/// Returns a composite catalog overview combining facet counts and a featured vehicle pick.
+query catalog_overview(location_id: Maybe<int>) -> CatalogOverview {
+    let featured = available_vehicles_at(location_id)
+        .filter(\row -> row.featured)
+        .inner_join(
+            models,
+            \(veh, model) -> veh.model_id == model.id,
+            \(veh, model) -> {
+                id: veh.id,
+                year: veh.year,
+                price_cents: veh.price_cents,
+                make_id: model.make_id,
+                model_name: model.name,
+            },
+        )
+        .inner_join(
+            makes,
+            \(row, make) -> row.make_id == make.id,
+            \(row, make) -> {
+                id: row.id,
+                year: row.year,
+                make: make.name,
+                model: row.model_name,
+                price_cents: row.price_cents,
+            },
+        )
+        .sort(:price_cents asc, :year desc)
+        .first();
+
+    CatalogOverview {
+        makes: make_counts_rel(location_id),
+        body_styles: body_style_counts_rel(location_id),
+        featured_pick: featured,
+    }
+}
+
+/// Ranks available vehicles within each make by ascending price with a running total and prior price.
+query price_ranked_inventory(location_id: Maybe<int>) {
+    available_vehicles_at(location_id)
+        .inner_join(
+            models,
+            \(veh, model) -> veh.model_id == model.id,
+            \(veh, model) -> {
+                id: veh.id,
+                year: veh.year,
+                price_cents: veh.price_cents,
+                make_id: model.make_id,
+                model_name: model.name,
+            },
+        )
+        .inner_join(
+            makes,
+            \(row, make) -> row.make_id == make.id,
+            \(row, make) -> {
+                id: row.id,
+                make: make.name,
+                model: row.model_name,
+                year: row.year,
+                price_cents: row.price_cents,
+            },
+        )
+        .window(
+            partition(:make),
+            sort(:price_cents asc, :year desc),
+            \row -> row {
+                rank_in_make: row_number(),
+                prev_price_cents: lag(row.price_cents, 1),
+            },
+        )
+        .window(
+            partition(:make),
+            sort(:price_cents asc, :year desc),
+            rows(..=@),
+            \row -> {
+                id: row.id,
+                make: row.make,
+                model: row.model,
+                year: row.year,
+                price_cents: row.price_cents,
+                rank_in_make: row.rank_in_make,
+                running_make_total_cents: sum(row.price_cents),
+                prev_price_cents: row.prev_price_cents,
+            },
+        )
+        .sort(:make asc, :rank_in_make asc)
 }
 
 /// Optional patch field distinguishing "leave unchanged" from "set to value" (including `unknown`).

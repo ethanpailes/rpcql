@@ -1,6 +1,40 @@
-# Car Dealership (Go + MySQL)
+# Car Dealership Example (Go + MySQL)
 
-Minimal HTTP web app showcasing `rpcql` with the `mysql` dialect in Go (`database/sql` + `go/rpcqlmysql` cgo planner).
+Backend `DealershipService` RPC microservice example backed by MySQL (`database/sql` + `go/rpcqlmysql` cgo planner).
+
+## Layout
+
+- [rpc.go](./rpc.go) — tiny stdlib-only RPC envelope (`StatusCode`, `StatusError`, `Context`, `NewStatusError`, `Invoke`)
+- [service.go](./service.go) — `DealershipService` methods calling generated `internal/rpcql/{inventory,sales,showroom}` clients directly inline (no separate DB wrapper package)
+- [main.go](./main.go) — connects to MySQL via `database/sql`, applies embedded `schema.sql` / `seed.sql` on `--setup`, calls `VerifySchema` on all generated clients, runs a demo sequence exercising every RPC (including `NOT_FOUND` cases), and exits `0`
+- [driver_mysql.go](./driver_mysql.go) — blank-imports `github.com/go-sql-driver/mysql` unless built with `-tags no_mysql_driver`
+- [rpcql/dealership_test.rpcql](./rpcql/dealership_test.rpcql) — `rpcql` query test suite
+
+## Showcased RPCQL Features
+
+- **Inline `schema::` module references** in `rpcql/sales.rpcql` (`GetSalesDashboard`, `RecordSale`)
+- **Chained `.window(...)` clauses** (`row_number`, `lag`, framed `sum`) in `GetPriceRankedInventory`
+- **Cardinality & composite returns**: `First<R>` (`GetVehicle`, `GetCustomerByEmail`), `One<R>` (`GetLocation` via `RequireLocation`), and composite `CatalogOverview` (`GetCatalogOverview`)
+- **Partial updates with `Patch<T>`** (`UpdateVehicle`)
+- **Bulk insert with `on_conflict`** (`ImportMakes`)
+- **Transactions** passing `*sql.Tx` directly to generated clients, using `UpsertCustomer` + `GetCustomerByEmail` (`BookTestDrive`, `RecordSale`)
+- **Startup schema verification** via `VerifySchema`
+- **Declarative query tests** via `rpcql test`
+
+## RPCs
+
+- `SearchInventory` — filtered, sorted, paginated inventory search
+- `GetCatalogOverview` — composite make/body-style counts plus lowest-priced featured pick
+- `GetPriceRankedInventory` — vehicles ranked within each make with prior price and running total
+- `GetVehicle` — single-vehicle lookup (`NOT_FOUND` when missing)
+- `GetLocation` — required location lookup (`NOT_FOUND` when missing)
+- `ListLocations` — all locations with available vehicle counts
+- `UpdateVehicle` — partial update using `VehiclePatch` (`NOT_FOUND` when 0 rows updated)
+- `ImportMakes` — bulk insert ignoring duplicate keys
+- `BookTestDrive` — transactional availability check, customer upsert + email lookup, and test-drive insert
+- `CancelTestDrive` — deletes a test drive (`NOT_FOUND` when 0 rows affected)
+- `RecordSale` — transactional mark-sold, test-drive cancellation, customer upsert + email lookup, and sale insert
+- `GetSalesDashboard` — salesperson leaderboard and recent sales
 
 ## Prerequisites
 
@@ -16,13 +50,7 @@ Fetch the MySQL driver (for running against a live server):
 go get github.com/go-sql-driver/mysql
 ```
 
-## Regenerate clients
-
-```sh
-../../../../target/debug/rpcql gen
-```
-
-## Run
+## Run, Test & Regenerate
 
 Create an empty MySQL/MariaDB database (e.g. `car_dealership`), then:
 
@@ -30,8 +58,20 @@ Create an empty MySQL/MariaDB database (e.g. `car_dealership`), then:
 DATABASE_URL='root@tcp(127.0.0.1:3306)/car_dealership?multiStatements=true' go run . --setup
 ```
 
-To compile without `github.com/go-sql-driver/mysql` (e.g. offline):
+Compile without `github.com/go-sql-driver/mysql` (e.g. offline):
 
 ```sh
 go build -tags no_mysql_driver .
+```
+
+Run the query test suite:
+
+```sh
+../../../../target/debug/rpcql test --db-url 'mysql://root@127.0.0.1:3306/car_dealership'
+```
+
+Regenerate `internal/rpcql/`:
+
+```sh
+../../../../target/debug/rpcql gen
 ```

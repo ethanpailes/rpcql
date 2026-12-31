@@ -34,6 +34,20 @@ query list_locations() {
         .sort(:name asc)
 }
 
+/// Loads a single dealership location, failing at runtime if the ID does not exist.
+query require_location(location_id: int) {
+    locations
+        .filter(\loc -> loc.id == location_id)
+        .map(\loc -> {
+            id: loc.id,
+            name: loc.name,
+            city: loc.city,
+            state: loc.state,
+            phone: loc.phone,
+        })
+        .one()
+}
+
 /// Lists test drives, optionally filtered by dealership location and appointment status.
 query list_test_drives(location_id: Maybe<int>, status: Maybe<text>) {
     var filtered_drives = test_drives;
