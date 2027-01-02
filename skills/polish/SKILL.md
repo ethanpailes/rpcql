@@ -49,7 +49,7 @@ Spawn in parallel (readers/captains/monitor on `workspace: "inherit"`; authors o
 
 - **`monitor`** (`inherit`, default model): loads `swarm_monitor`; wakes stalled workers only.
 - **`type-theorist`** (`inherit`, high/xhigh cross-review model, read-only): audits `rpcql-compiler/src/{infer,checker,exhaust}.rs` and `SEMANTICS.md` for soundness gaps, `Maybe` flattening issues, HM inference/occurs-check/generalization bugs, `InfType::Materialized`, `cast`, `*T` pointers, `First`/`One`, row locking, and `unknown` coercion. Posts `[done]` with severity-ranked findings and concrete repro snippets.
-- **`lang-designer`** (`inherit`, high cross-review model, read-only): audits `SEMANTICS.md`, `SYNTAX.md`, `rpcql-compiler/src/{parser,checker}.rs` for orthogonality gaps, accidental feature overlap, inconsistent naming/patterns, `suite` ergonomics, and `query` vs `modify` asymmetries. Posts `[done]` with severity-ranked findings.
+- **`lang-designer`** (`inherit`, high cross-review model, read-only): audits `SEMANTICS.md`, `SYNTAX.md`, `rpcql-compiler/src/{parser,checker}.rs` for orthogonality gaps, accidental feature overlap, inconsistent naming/patterns, `suite` ergonomics, and `query` vs `modify` asymmetries. Include the **Design Taste** principles below in its brief so findings and recommendations align with established repo preferences (do not re-litigate settled tradeoffs unless a new bug breaks them). Posts `[done]` with severity-ranked findings.
 - **`perf-captain`** (`inherit`, high model): owns `benchmarks/record.sh`, `benchmarks/README.md`, `benchmarks/log.jsonl`, and any workspace/crate `[[bench]]` wiring. First defines and posts the benchmark JSONL schema (`run_id` = `<parent_short_hash>-<counter>`, `parent_commit`, `timestamp_utc`, `suite`, `name`, `iterations`, `min_ns`, `median_ns`, `p95_ns`, `mean_ns`, optional `notes`) and how harnesses are invoked, then waits for Wave 2 perf engineers.
 - **Crate testers** (`branch`, 1 per workspace crate):
   - `test-compiler` → `rpcql-compiler/tests/polish_compiler_tests.rs`
@@ -67,6 +67,24 @@ Each tester posts a short `[done]` message listing:
 - Its clone's absolute path and the exact file(s) it created.
 - Coverage areas added (bullet list, for interaction testers to avoid duplication).
 - Count of passing tests and count of `#[ignore = "BUG: ..."]` tests (with one line per bug).
+
+### Design Taste (Include in `lang-designer` Brief)
+
+Carry these established design principles forward when evaluating tradeoffs and proposing fixes (do not re-litigate settled tradeoffs unless a real bug breaks them):
+
+- **Stay faithful to the host engine; don't trade away optimal SQL performance for uniformity.** Avoid injecting fixup SQL to paper over dialect differences (e.g. `cast("abc", int)` returning `0` on SQLite/MySQL/MariaDB, MySQL's `affected_rows` = `2` on upsert updates, and default `CLIENT_FOUND_ROWS` off). Gate dialect-specific restrictions via `Capabilities` (e.g. `row_lock_outer_join = false` on PostgreSQL while allowing it on MySQL/MariaDB) rather than clamping every backend to the lowest common denominator. *Exception:* silent error/constraint swallowing (like MySQL `INSERT IGNORE` hiding FK errors) is not acceptable when a direct, clean lowering exists (`ON DUPLICATE KEY UPDATE col = t.col`).
+- **Protect query-plan expressibility, especially ordering.** Flag semantics that force unnecessary sorts or subqueries. Preserving `q1`'s order across `filter_join`/`exclude_join` (like `filter`) is accepted because `ORDER BY` stays flat when there is no `limit`/`offset`.
+- **Prefer orthogonality over convenience overloads.** Keep the surface small even when a shorthand would save typing (e.g. no `inner_join(o, :id)` overload — keep inline 2-arg predicates + 3-arg projections, and improve the diagnostic instead).
+- **Keep names explicit; no wildcards or silent shadowing.** Prefer explicit `import schema::table;` or inline `schema::table` (wildcard `import schema::*;` is intentionally excluded). Reject top-level collisions between explicit imports and `fn`/`query`/`modify`. Apply lookup and alias rules uniformly everywhere (user `type` aliases before dialect scalars in `cast`; module aliases in `suite` `using`/`from`/`import` paths).
+- **One uniform syntax rule over context-sensitive hacks.** Prefer uniform raw identifiers (`r#ident`) everywhere rather than allowing bare keywords only in select field positions. Reject ambiguous syntax instead of adding subtle lookahead exceptions: require parentheses when mixing `??` with `||`/`&&`/comparisons, and keep `fn(v) -> Type { ... }` strictly as return type + block (with a helpful hint).
+- **Syntax shouldn't mislead about what it accepts.** Avoid empty container syntax when nothing can go inside (e.g. `mod::noop`, not `mod {}`). Reuse existing reserved keywords (`mod::noop`, `schema::...`) or unambiguous contextual keywords (`rowof(expr)` in type position) rather than reserving new words or polluting the global value namespace.
+- **Pragmatic ergonomics for scripting, refactoring, and symmetry:**
+  - Extracting an expression to a `let` should keep working via usage-site inference when practical (e.g. deferred nullable callback fields like `let p = \u -> u.age > 5;`).
+  - Callbacks take a tuple: eta-equivalence `p == \x -> p(x)` should hold (including pair forwarding and tuple indexing).
+  - Keep `struct`/`record`/`insert`/`seed` forms symmetric (`table.insert(struct_value)`, `{ ident }` shorthand), and match `modify` returning cardinality to `query` (`.first()` / `.one()`, plus polymorphic `mod::noop` where valid, rejected at compile time for `mod One<S>`).
+  - Script-phase vs. query-phase divergence is acceptable when ergonomics strongly justify it: structural 2-valued `==`/`!=` (`unknown == unknown` is `true`) applies in script phase for `struct`, `enum`, `tuple`, `List`, and `()` (rejecting `rel`, `First`, `One`, `mod`, `fn`, `\`), while query-phase `==`/`!=` stays strictly scalar (3VL). In query phase, dialect `scalar_fn_sig` (e.g. MySQL `concat`) may be called even when a script-only list builtin shares the name.
+  - Reject obviously invalid literals/types at compile time (e.g. negative literal offsets in `lag`/`lead`, `mod::noop` as `mod One<S>`).
+- **Subprocess protocol:** Prefer explicit, session-cached RPCs for pure per-dialect metadata (like `can_cast`) over ignoring dialect restrictions or inflating `info` with eager full-matrix dumps.
 
 ## Wave 2 — Interaction Testers & Perf Engineers
 
