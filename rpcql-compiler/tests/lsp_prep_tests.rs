@@ -1,7 +1,8 @@
+use rpcql_compiler::ast::{ExprKind, Item, RelOpCall, Stmt};
 use rpcql_compiler::infer::InfType;
 use rpcql_compiler::pretty::format_source;
-use rpcql_compiler::{SymbolKind, analyze};
-use rpcql_core::{Catalog, MockDialect, ScalarType, TableSchema, Type};
+use rpcql_compiler::{SymbolKind, analyze, lexer, parser};
+use rpcql_core::{Catalog, MockDialect, ScalarType, Span, TableSchema, Type};
 use std::collections::BTreeMap;
 
 fn sample_catalog() -> Catalog {
@@ -165,4 +166,141 @@ query all_users() {
     assert!(formatted.contains("// Inside block"), "{formatted}");
     assert!(formatted.contains("// Trailing inside block"), "{formatted}");
     assert!(formatted.contains("// Trailing EOF comment"), "{formatted}");
+}
+
+#[test]
+fn unclosed_rel_op_call_preserves_receiver_and_diagnostics() {
+    let parse_src = |src: &str| {
+        let lex = lexer::lex_lossy(src);
+        assert!(lex.errors.is_empty(), "lex errors: {:?}", lex.errors);
+        assert!(parser::parse(lex.tokens.clone()).is_err());
+        parser::parse_lossy(lex.tokens)
+    };
+
+    // Unclosed `.first(` and `.one(` on `m.returning(...)` before `}`, `;`, and partial arg.
+    let src_first = "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> u).first( }\n";
+    let parsed = parse_src(src_first);
+    assert_eq!(parsed.errors.len(), 1, "{:?}", parsed.errors);
+    assert!(parsed.errors[0].message.contains("expected"), "{:?}", parsed.errors);
+    let Item::Modify(md) = &parsed.program.items[1] else {
+        panic!("expected modify item, got {:?}", parsed.program.items);
+    };
+    let tail = md.body.tail.as_deref().expect("expected recovered tail expr");
+    let ExprKind::FieldAccess { base, field } = &tail.kind else {
+        panic!("expected recovered FieldAccess, got {:?}", tail.kind);
+    };
+    let dot_off = src_first.find(".first(").unwrap();
+    let recv_start = src_first.find("users.insert").unwrap();
+    assert!(field.node.is_empty(), "expected empty recovery field, got {:?}", field);
+    assert_eq!(field.span, Span::new(dot_off + 1, dot_off + 1));
+    assert_eq!(base.span, Span::new(recv_start, dot_off));
+    assert_eq!(tail.span, Span::new(recv_start, dot_off + 1));
+    assert!(
+        matches!(&base.kind, ExprKind::RelOp { op: RelOpCall::Named { name, .. }, .. } if name.node == "returning"),
+        "expected returning receiver, got {:?}",
+        base.kind
+    );
+
+    let analyzed = analyze(src_first, &sample_catalog(), &MockDialect);
+    assert!(analyzed.module.is_none());
+    assert!(
+        !analyzed.diagnostics.iter().any(|d| d.message.contains("requires a struct")),
+        "unexpected spurious field-access diagnostic: {:?}",
+        analyzed.diagnostics
+    );
+    assert!(
+        matches!(
+            analyzed.semantics.expr_types.get(&base.span),
+            Some(InfType::Mod(inner)) if matches!(inner.as_ref(), InfType::Rel(_))
+        ),
+        "expected mod rel receiver type at {:?}, got {:?}",
+        base.span,
+        analyzed.semantics.expr_types.get(&base.span)
+    );
+
+    for src in [
+        "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).one( }\n",
+        "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(1 }\n",
+        "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(\n}\nfn after() -> int { 1 }\n",
+    ] {
+        let out = parse_src(src);
+        assert_eq!(out.errors.len(), 1, "src={src}\nerrors={:?}", out.errors);
+        let Item::Modify(md) = &out.program.items[1] else {
+            panic!("expected modify item for {src}");
+        };
+        let ExprKind::FieldAccess { base, field } = &md.body.tail.as_deref().unwrap().kind else {
+            panic!("expected recovered FieldAccess for {src}");
+        };
+        assert!(field.node.is_empty());
+        assert!(matches!(
+            &base.kind,
+            ExprKind::RelOp { op: RelOpCall::Named { name, .. }, .. } if name.node == "returning"
+        ));
+    }
+
+    // Subsequent `;` keeps the recovered expression inside `stmts`.
+    let src_semi = "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(; }\n";
+    let out_semi = parse_src(src_semi);
+    assert_eq!(out_semi.errors.len(), 1, "{:?}", out_semi.errors);
+    let Item::Modify(md_semi) = &out_semi.program.items[1] else {
+        panic!("expected modify item");
+    };
+    let Some(Stmt::Expr { expr, has_semi: true, .. }) = md_semi.body.stmts.first() else {
+        panic!("expected recovered expr stmt, got {:?}", md_semi.body.stmts);
+    };
+    assert!(matches!(
+        &expr.kind,
+        ExprKind::FieldAccess { base, field }
+            if field.node.is_empty()
+                && matches!(&base.kind, ExprKind::RelOp { op: RelOpCall::Named { name, .. }, .. } if name.node == "returning")
+    ));
+
+    // EOF with both `(` and `{` still unclosed preserves the receiver and reports both missing closers.
+    let src_eof = "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(";
+    let out_eof = parse_src(src_eof);
+    assert!(out_eof.errors.len() >= 2, "{:?}", out_eof.errors);
+    assert!(out_eof.errors.iter().any(|d| d.message.contains("`)`")), "{:?}", out_eof.errors);
+    assert!(out_eof.errors.iter().any(|d| d.message.contains("`}`")), "{:?}", out_eof.errors);
+    let Item::Modify(md_eof) = &out_eof.program.items[1] else {
+        panic!("expected modify item at EOF, got {:?}", out_eof.program.items);
+    };
+    assert!(matches!(
+        md_eof.body.tail.as_deref().map(|e| &e.kind),
+        Some(ExprKind::FieldAccess { base, field })
+            if field.node.is_empty()
+                && matches!(&base.kind, ExprKind::RelOp { op: RelOpCall::Named { name, .. }, .. } if name.node == "returning")
+    ));
+
+    // Following item after an unclosed `.first(` inside a closed block survives recovery.
+    let src_after = "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first( }\nfn after() -> int { 1 }\n";
+    let out_after = parse_src(src_after);
+    assert_eq!(out_after.program.items.len(), 3, "{:?}", out_after.program.items);
+
+    // Query relation receivers on `q.first(` and `q.filter(`.
+    for src in [
+        "import schema::users;\nquery q() { users.first( }\n",
+        "import schema::users;\nquery q() { users.filter( }\n",
+    ] {
+        let out = parse_src(src);
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        let Item::Query(qd) = &out.program.items[1] else {
+            panic!("expected query item for {src}");
+        };
+        let ExprKind::FieldAccess { base, field } = &qd.body.tail.as_deref().unwrap().kind else {
+            panic!("expected recovered FieldAccess for {src}");
+        };
+        assert!(field.node.is_empty());
+        assert!(matches!(&base.kind, ExprKind::Path(_)), "got {:?}", base.kind);
+        let an = analyze(src, &sample_catalog(), &MockDialect);
+        assert!(
+            !an.diagnostics.iter().any(|d| d.message.contains("requires a struct")),
+            "unexpected spurious field-access diagnostic: {:?}",
+            an.diagnostics
+        );
+        assert!(
+            matches!(an.semantics.expr_types.get(&base.span), Some(InfType::Rel(_))),
+            "expected rel receiver type, got {:?}",
+            an.semantics.expr_types.get(&base.span)
+        );
+    }
 }

@@ -675,7 +675,13 @@ fn lowers_bulk_insert_to_valid_postgres_sql() {
     let shapes = vec![ParamShape::Scalar; res.params.len()];
     let lowered = rpcql_pg::sql::lower_mod(&res.plan, &shapes).unwrap().unwrap();
     assert_eq!(res.params.len(), 6);
-    assert!(lowered.sql.contains("VALUES ($1, $2, $3), ($4, $5, $6)"), "{}", lowered.sql);
+    assert!(
+        lowered
+            .sql
+            .contains("VALUES (CAST($1 AS BIGINT), $2, $3), (CAST($4 AS BIGINT), $5, $6)"),
+        "{}",
+        lowered.sql
+    );
     assert!(lowered.sql.contains("ON CONFLICT (\"sku\") DO UPDATE SET"), "{}", lowered.sql);
     assert!(lowered.sql.contains("RETURNING"), "{}", lowered.sql);
     assert_valid_pg_sql(&lowered.sql);

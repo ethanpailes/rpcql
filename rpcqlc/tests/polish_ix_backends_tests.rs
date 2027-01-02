@@ -3482,8 +3482,7 @@ suite s {
 "#;
     assert_suite_passes_ddl_map(&Backend::ALL, ddl_for, all_src);
 
-    // Numeric bare shorthand `{ id, amount }` in `map` without a WHERE parameter runs on SQLite,
-    // MariaDB, and MySQL (PostgreSQL requires an explicit cast on bare `$N` `int` SELECT params).
+    // Numeric bare shorthand `{ id, amount }` in `map` without a WHERE parameter runs on all backends.
     let map_int_shorthand_src = r#"
 import schema::orders;
 
@@ -3498,18 +3497,9 @@ suite s {
     }
 }
 "#;
-    assert_suite_passes_ddl_map(
-        &[Backend::Sqlite, Backend::Mariadb, Backend::Mysql],
-        ddl_for,
-        map_int_shorthand_src,
-    );
-    assert!(
-        run_compile_only(Backend::Postgres, ddl_for(Backend::Postgres), map_int_shorthand_src)
-            .is_ok()
-    );
+    assert_suite_passes_ddl_map(&Backend::ALL, ddl_for, map_int_shorthand_src);
 
-    // Numeric bare shorthand `{ id, amount }` in `map` combined with a WHERE parameter runs on
-    // SQLite (MySQL/MariaDB emit FROM before SELECT with positional `?`, swapping bindings).
+    // Numeric bare shorthand `{ id, amount }` in `map` combined with a WHERE parameter runs on all backends.
     let map_int_filter_param_src = r#"
 import schema::orders;
 
@@ -3524,7 +3514,7 @@ suite s {
     }
 }
 "#;
-    assert_suite_passes_ddl_map(&[Backend::Sqlite], ddl_for, map_int_filter_param_src);
+    assert_suite_passes_ddl_map(&Backend::ALL, ddl_for, map_int_filter_param_src);
 
     // SQLite & PG: `insert(struct)` with targeted `.on_conflict` and `.returning(...).first()/.one()`.
     let returning_src = r#"
@@ -3609,4 +3599,208 @@ suite s {
         "expected identifier resolution rather than syntax error, got:\n{}",
         db_shorthand_run.stderr
     );
+}
+
+#[test]
+fn parity_positional_param_order_across_clauses() {
+    let ddl = "
+        CREATE TABLE users (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, val BIGINT NOT NULL, name TEXT NOT NULL);
+        CREATE TABLE quotas (grp BIGINT PRIMARY KEY, quota BIGINT NOT NULL);
+        CREATE TABLE dst (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);
+    ";
+    let src = r#"
+import schema::users;
+import schema::quotas;
+
+query tag_user(a: int, b: text) {
+    users.filter(\u -> u.id == a).map(\u -> { u.id, tag: b })
+}
+
+query tag_and_shift(where_id: int, sel_text: text, sel_int: int) {
+    users.filter(\u -> u.id == where_id).map(\u -> { label: sel_text, shifted: u.val + sel_int })
+}
+
+query group_totals(min_v: int, bonus: int, min_total: int) {
+    // Use `max` (returns `BIGINT`) rather than `sum` to isolate parameter ordering from MySQL 8.4's
+    // pre-existing `DECIMAL` promotion on `SUM(BIGINT) + ?`.
+    users
+        .filter(\u -> u.val >= min_v)
+        .group_by(:grp, \u -> { grp: u.grp, peak: (max(u.val) ?? 0) + bonus })
+        .filter(\g -> g.peak >= min_total)
+        .sort(:grp asc)
+}
+
+query join_scores(min_v: int, l_add: int, max_q: int, r_add: int, on_gap: int, sel_mul: int) {
+    let l = users.filter(\u -> u.val >= min_v).map(\u -> { grp: u.grp, v: u.val + l_add });
+    let r = quotas.filter(\q -> q.quota <= max_q).map(\q -> { grp: q.grp, qv: q.quota + r_add });
+    l.inner_join(
+        r,
+        \(x, y) -> x.grp == y.grp && x.v >= y.qv + on_gap,
+        \(x, y) -> { grp: x.grp, score: (x.v - y.qv) * sel_mul },
+    ).sort(:grp asc, :score asc)
+}
+
+query win_lag(min_v: int, def_v: int, add_v: int) {
+    users
+        .filter(\u -> u.val >= min_v)
+        .window(sort(:id asc), \u -> { id: u.id, prev: lag(u.val + add_v, 1, def_v) })
+        .sort(:id asc)
+}
+
+query literal_collision(a: int, b: text) {
+    users.filter(\u -> u.id == a).map(\u -> {
+        id: u.id,
+        tag: b,
+        lit1: "\\'",
+        lit2: "''",
+        lit3: "?",
+        lit4: "/* ? */ -- ?",
+    })
+}
+
+suite s {
+    db d {
+        users {
+            { id: 1, grp: 1, val: 10, name: "a" },
+            { id: 2, grp: 1, val: 20, name: "b" },
+            { id: 3, grp: 2, val: 5, name: "c" },
+            { id: 4, grp: 2, val: 35, name: "d" },
+        }
+        quotas {
+            { grp: 1, quota: 12 },
+            { grp: 2, quota: 25 },
+        }
+    }
+
+    test map_tag_user() using d {
+        assert_eq(tag_user(2, "second"), [{ id: 2, tag: "second" }]);
+    }
+    test map_tag_and_shift() using d {
+        assert_eq(tag_and_shift(1, "tag", 100), [{ label: "tag", shifted: 110 }]);
+    }
+    test group_by_totals() using d {
+        assert_eq(group_totals(10, 7, 40), [{ grp: 2, peak: 42 }]);
+        assert_eq(group_totals(5, 3, 20), [{ grp: 1, peak: 23 }, { grp: 2, peak: 38 }]);
+    }
+    test inner_join_scores() using d {
+        assert_eq(join_scores(10, 2, 30, 1, 5, 3), [{ grp: 1, score: 27 }, { grp: 2, score: 33 }]);
+    }
+    test window_lag_default() using d {
+        assert_eq(win_lag(10, -9, 100), [
+            { id: 1, prev: -9 },
+            { id: 2, prev: 110 },
+            { id: 4, prev: 120 },
+        ]);
+    }
+    test literal_collision_preserved() using d {
+        assert_eq(literal_collision(2, "ok"), [{
+            id: 2,
+            tag: "ok",
+            lit1: "\\'",
+            lit2: "''",
+            lit3: "?",
+            lit4: "/* ? */ -- ?",
+        }]);
+    }
+}
+"#;
+    assert_suite_passes_on(&Backend::ALL, ddl, src);
+
+    let insert_rel_src = r#"
+import schema::users;
+import schema::dst;
+
+query all_dst() { dst.sort(:id asc).map(\r -> { r.id, r.val }) }
+
+modify copy_upsert(min_v: int, add_v: int, bump: int) {
+    let src = users.filter(\u -> u.val >= min_v).map(\u -> { id: u.id, val: u.val + add_v });
+    dst.insert(src).on_conflict(\(e, x) -> e { val: e.val + x.val + bump })
+}
+
+suite s {
+    db d {
+        users {
+            { id: 1, grp: 1, val: 10, name: "a" },
+            { id: 2, grp: 1, val: 20, name: "b" },
+            { id: 4, grp: 2, val: 35, name: "d" },
+        }
+        dst {
+            { id: 2, val: 100 },
+        }
+    }
+
+    test insert_rel_on_conflict_param_order() using d {
+        let _ = copy_upsert(20, 5, 11);
+        assert_eq(all_dst(), [{ id: 2, val: 136 }, { id: 4, val: 40 }]);
+    }
+}
+"#;
+    assert_suite_passes_on(&[Backend::Mariadb, Backend::Mysql], ddl, insert_rel_src);
+}
+
+#[test]
+fn pg_bare_scalar_params_in_select_and_where() {
+    let ddl = "
+        CREATE TABLE users (
+            id BIGINT PRIMARY KEY,
+            flag BOOLEAN NOT NULL,
+            score DOUBLE PRECISION NOT NULL,
+            raw BYTEA NOT NULL,
+            label TEXT NOT NULL,
+            small INT NOT NULL
+        );
+    ";
+    let src = r#"
+import schema::users;
+
+query project_bare_matching(id: int, n: int, b: bool, f: float8, raw: bytea, s: text) {
+    users
+        .filter(\u -> u.id == id && u.flag == b && u.score == f && u.raw == raw && u.label == s && u.small == id)
+        .map(\u -> { u.id, n, b, f, raw, s })
+}
+
+query project_bare_distinct(
+    id: int,
+    n: int,
+    b: bool,
+    f: float8,
+    raw: bytea,
+    s: text,
+    opt_i: Maybe<int>,
+    opt_s: Maybe<text>,
+) {
+    users
+        .filter(\u -> u.id == id)
+        .map(\u -> { u.id, x: n, flag: b, ratio: f, data: raw, note: s, opt_i, opt_s })
+}
+
+suite s {
+    db d {
+        users {
+            { id: 1, flag: true, score: 1.5, raw: cast("hi", bytea), label: "one", small: 1 },
+        }
+    }
+
+    test bare_scalars_in_select_and_where() using d {
+        assert_eq(
+            project_bare_matching(1, 42, true, 1.5, cast("hi", bytea), "one"),
+            [{ id: 1, n: 42, b: true, f: 1.5, raw: cast("hi", bytea), s: "one" }],
+        );
+        assert_eq(
+            project_bare_distinct(1, 0, false, -3.5, cast("", bytea), "alt", unknown, "maybe"),
+            [{
+                id: 1,
+                x: 0,
+                flag: false,
+                ratio: -3.5,
+                data: cast("", bytea),
+                note: "alt",
+                opt_i: unknown,
+                opt_s: "maybe",
+            }],
+        );
+    }
+}
+"#;
+    assert_suite_passes_on(&[Backend::Postgres], ddl, src);
 }

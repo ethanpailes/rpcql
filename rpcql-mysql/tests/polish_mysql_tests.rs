@@ -1,8 +1,8 @@
 use rpcql_core::{
-    BinOp, Capabilities, Catalog, Dialect, FORMAT_VERSION, HostRuntime, JoinKind, Literal,
-    ModExistsFilter, ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamShape,
-    RecordType, RelGraph, RelId, RelNode, RelNodeKind, ReturningClause, RowCardinality, RowId,
-    RowLock, RowLockMode, RowLockWait, ScalarIr, ScalarIrKind, ScalarType, SchemaMismatch,
+    AggKind, BinOp, Capabilities, Catalog, Dialect, FORMAT_VERSION, HostRuntime, JoinKind, Literal,
+    ModExistsFilter, ModPlan, ModPlanKind, OnConflictAction, OnConflictClause, ParamBinding,
+    ParamShape, RecordType, RelGraph, RelId, RelNode, RelNodeKind, ReturningClause, RowCardinality,
+    RowId, RowLock, RowLockMode, RowLockWait, ScalarIr, ScalarIrKind, ScalarType, SchemaMismatch,
     TableSchema, Type, UnOp, WindowFnKind,
 };
 use rpcql_interp::{Budgets, Value};
@@ -2726,4 +2726,746 @@ CREATE TABLE unref_b (id INT PRIMARY KEY);
     let mut empty_cat = Catalog::new();
     empty_cat.add_table(TableSchema::new("empty_tbl", BTreeMap::new()));
     assert!(verify_mysql_schema(&empty_cat, &[]).is_err());
+}
+
+// ============================================================================
+// Positional `?` parameter ordering and placeholder collision safety
+// ============================================================================
+
+fn count_unquoted_qmarks(sql: &str) -> usize {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == q {
+                        i += 1;
+                        if i < b.len() && b[i] == q {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'`' {
+                        i += 1;
+                        if i < b.len() && b[i] == b'`' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i < b.len() {
+                    if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < b.len()
+                && b[i + 1] == b'-'
+                && (i + 2 == b.len() || b[i + 2] <= b' ') =>
+            {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'?' => {
+                count += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    count
+}
+
+#[test]
+fn positional_param_order_map_and_filter_both_dialects() {
+    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL, tag VARCHAR(32) NOT NULL);";
+    let src = r#"
+import schema::items;
+
+query map_where(min_id: int, bonus: int, label: text) {
+    items
+        .filter(\r -> r.id > min_id)
+        .map(\r -> { a_label: label, b_total: r.val + bonus })
+}
+
+query nested_map_filter(w1: int, s1: int, w2: int, s2: int) {
+    items
+        .filter(\r -> r.id > w1)
+        .map(\r -> { id: r.id, mid: r.val + s1 })
+        .filter(\r -> r.mid < w2)
+        .map(\r -> { out_v: r.mid * s2 })
+}
+
+query in_param_select_and_where(allowed: List<int>, target_tag: text, extra: List<int>) {
+    items
+        .filter(\r -> r.tag == target_tag && r.id in extra)
+        .map(\r -> { ok: r.id in allowed })
+}
+
+query composite_slots(w1: int, s1: int, w2: int, s2: int) {
+    (
+        items.filter(\r -> r.id == w1).map(\r -> { v: r.val + s1 }),
+        items.filter(\r -> r.id == w2).map(\r -> { v: r.val + s2 }),
+    )
+}
+"#;
+    let planner = MysqlPlanner::new();
+    for dialect in [&MysqlDialect as &dyn Dialect, &MariadbDialect as &dyn Dialect] {
+        let cat = dialect.load_schema_ddl(ddl).unwrap();
+        let m = rpcql_compiler::compile(src, &cat, dialect).unwrap().module;
+
+        // SELECT fields are emitted in BTreeMap key order: a_label, b_total, then FROM WHERE min_id.
+        let p = planner
+            .plan_query_json(&m, "map_where", &json!([10, 5, "hi"]))
+            .unwrap();
+        assert!(!p.sql.contains('\0'), "{}: {}", dialect.name(), p.sql);
+        assert!(parse_mysql_sql(&p.sql).is_ok(), "{}: {}", dialect.name(), p.sql);
+        assert_eq!(count_unquoted_qmarks(&p.sql), 3, "{}", p.sql);
+        assert!(p.sql.find("`a_label`").unwrap() < p.sql.find("`b_total`").unwrap());
+        assert!(p.sql.find("`b_total`").unwrap() < p.sql.find("WHERE").unwrap());
+        assert_eq!(
+            p.params,
+            vec![
+                Some(MysqlScalar::Text("hi".into())),
+                Some(MysqlScalar::Int(5)),
+                Some(MysqlScalar::Int(10)),
+            ],
+            "{}: {}",
+            dialect.name(),
+            p.sql
+        );
+
+        // Nested: outer SELECT (s2) -> inner SELECT (s1) -> inner WHERE (w1) -> outer WHERE (w2).
+        let nested = planner
+            .plan_query_json(&m, "nested_map_filter", &json!([1, 2, 3, 4]))
+            .unwrap();
+        assert!(!nested.sql.contains('\0'));
+        assert!(parse_mysql_sql(&nested.sql).is_ok(), "{}", nested.sql);
+        assert_eq!(count_unquoted_qmarks(&nested.sql), 4, "{}", nested.sql);
+        assert_eq!(
+            nested.params,
+            vec![
+                Some(MysqlScalar::Int(4)),
+                Some(MysqlScalar::Int(2)),
+                Some(MysqlScalar::Int(1)),
+                Some(MysqlScalar::Int(3)),
+            ],
+            "{}: {}",
+            dialect.name(),
+            nested.sql
+        );
+
+        // IN list in SELECT precedes WHERE scalar and IN list.
+        let in_p = planner
+            .plan_query_json(&m, "in_param_select_and_where", &json!([[7, 8], "k", [9, 10]]))
+            .unwrap();
+        assert_eq!(count_unquoted_qmarks(&in_p.sql), 5, "{}", in_p.sql);
+        assert_eq!(
+            in_p.params,
+            vec![
+                Some(MysqlScalar::Int(7)),
+                Some(MysqlScalar::Int(8)),
+                Some(MysqlScalar::Text("k".into())),
+                Some(MysqlScalar::Int(9)),
+                Some(MysqlScalar::Int(10)),
+            ]
+        );
+
+        // Empty IN list in SELECT lowers to FALSE without shifting WHERE params.
+        let in_empty = planner
+            .plan_query_json(&m, "in_param_select_and_where", &json!([[], "k", [9]]))
+            .unwrap();
+        assert!(in_empty.sql.contains("FALSE AS `ok`"), "{}", in_empty.sql);
+        assert_eq!(
+            in_empty.params,
+            vec![Some(MysqlScalar::Text("k".into())), Some(MysqlScalar::Int(9))]
+        );
+
+        // Composite plan_query_value finalizes each slot independently.
+        let cv = planner
+            .plan_query_value_json(&m, "composite_slots", &json!([11, 22, 33, 44]))
+            .unwrap();
+        assert_eq!(cv.queries.len(), 2);
+        assert_eq!(
+            cv.queries[0].sql.params,
+            vec![Some(MysqlScalar::Int(22)), Some(MysqlScalar::Int(11))]
+        );
+        assert_eq!(
+            cv.queries[1].sql.params,
+            vec![Some(MysqlScalar::Int(44)), Some(MysqlScalar::Int(33))]
+        );
+    }
+}
+
+#[test]
+fn positional_param_order_group_by_aggregate_join_window_cte_and_set_op() {
+    let ddl = r#"
+CREATE TABLE sales (id BIGINT PRIMARY KEY, grp VARCHAR(16) NOT NULL, day BIGINT NOT NULL, amt BIGINT NOT NULL);
+CREATE TABLE targets (grp VARCHAR(16) PRIMARY KEY, quota BIGINT NOT NULL);
+"#;
+    let src = r#"
+import schema::sales;
+import schema::targets;
+
+query grouped(min_amt: int, bonus: int, min_total: int) {
+    sales
+        .filter(\s -> s.amt >= min_amt)
+        .group_by(:grp, \g -> { grp: g.grp, total: (sum(g.amt) ?? 0) + bonus })
+        .filter(\g -> g.total >= min_total)
+}
+
+query agg_all(min_amt: int, offset_v: int) {
+    sales
+        .filter(\s -> s.amt >= min_amt)
+        .aggregate(\g -> { total: (sum(g.amt) ?? 0) + offset_v })
+}
+
+query joined(l_min: int, l_add: int, r_min: int, on_gap: int, sel_mul: int) {
+    let l = sales.filter(\s -> s.amt > l_min).map(\s -> { grp: s.grp, v: s.amt + l_add });
+    let r = targets.filter(\t -> t.quota > r_min);
+    l.inner_join(
+        r,
+        \(x, y) -> x.grp == y.grp && x.v >= y.quota + on_gap,
+        \(x, y) -> { grp: x.grp, score: (x.v - y.quota) * sel_mul },
+    )
+}
+
+query windowed(min_amt: int, add_sum: int, lag_add: int, lag_def: int) {
+    sales
+        .filter(\s -> s.amt >= min_amt)
+        .window(partition(:grp), sort(:day asc), \s -> {
+            a_sum: (sum(s.amt) ?? 0) + add_sum,
+            b_prev: lag(s.amt + lag_add, 1, lag_def),
+        })
+}
+
+query sorted_limited(min_amt: int, add_v: int) {
+    sales
+        .filter(\s -> s.amt >= min_amt)
+        .map(\s -> { id: s.id, v: s.amt + add_v })
+        .sort(:v desc)
+        .offset(1)
+        .limit(5)
+}
+
+query with_cte_and_set_op(cte_w: int, cte_s: int, out_w: int, out_s: int, br_w: int, br_s: int) {
+    let base = sales
+        .filter(\s -> s.amt > cte_w)
+        .map(\s -> { id: s.id, v: s.amt + cte_s });
+    let branch = sales
+        .filter(\s -> s.amt < br_w)
+        .map(\s -> { id: s.id, v: s.amt + br_s });
+    base.union_all(base)
+        .union_all(branch)
+        .filter(\r -> r.v > out_w)
+        .map(\r -> { id: r.id, v: r.v + out_s })
+}
+"#;
+    let planner = MysqlPlanner::new();
+    for dialect in [&MysqlDialect as &dyn Dialect, &MariadbDialect as &dyn Dialect] {
+        let cat = dialect.load_schema_ddl(ddl).unwrap();
+        let m = rpcql_compiler::compile(src, &cat, dialect).unwrap().module;
+
+        // GroupBy: SELECT (bonus=20) -> inner WHERE (min_amt=10) -> outer WHERE/HAVING (min_total=30).
+        let g = planner.plan_query_json(&m, "grouped", &json!([10, 20, 30])).unwrap();
+        assert!(parse_mysql_sql(&g.sql).is_ok(), "{}", g.sql);
+        assert_eq!(count_unquoted_qmarks(&g.sql), 3, "{}", g.sql);
+        assert_eq!(
+            g.params,
+            vec![
+                Some(MysqlScalar::Int(20)),
+                Some(MysqlScalar::Int(10)),
+                Some(MysqlScalar::Int(30)),
+            ]
+        );
+
+        // Aggregate: SELECT (offset_v=99) -> WHERE (min_amt=12).
+        let a = planner.plan_query_json(&m, "agg_all", &json!([12, 99])).unwrap();
+        assert_eq!(
+            a.params,
+            vec![Some(MysqlScalar::Int(99)), Some(MysqlScalar::Int(12))]
+        );
+
+        // Join: SELECT (sel_mul=5) -> left SELECT (l_add=2) -> left WHERE (l_min=1)
+        //       -> right WHERE (r_min=3) -> ON (on_gap=4).
+        let j = planner.plan_query_json(&m, "joined", &json!([1, 2, 3, 4, 5])).unwrap();
+        assert!(parse_mysql_sql(&j.sql).is_ok(), "{}", j.sql);
+        assert_eq!(count_unquoted_qmarks(&j.sql), 5, "{}", j.sql);
+        assert_eq!(
+            j.params,
+            vec![
+                Some(MysqlScalar::Int(5)),
+                Some(MysqlScalar::Int(2)),
+                Some(MysqlScalar::Int(1)),
+                Some(MysqlScalar::Int(3)),
+                Some(MysqlScalar::Int(4)),
+            ]
+        );
+
+        // Window: MySQL emits LAG(val, 1, def) -> [add_sum, lag_add, lag_def, min_amt];
+        // MariaDB emits CASE WHEN ... <= (1) THEN (def) ELSE LAG(val, 1) ... -> [add_sum, lag_def, lag_add, min_amt].
+        let w = planner.plan_query_json(&m, "windowed", &json!([10, 20, 30, 40])).unwrap();
+        assert_eq!(count_unquoted_qmarks(&w.sql), 4, "{}", w.sql);
+        let expected_w = if dialect.name() == "mariadb" {
+            vec![20, 40, 30, 10]
+        } else {
+            vec![20, 30, 40, 10]
+        };
+        assert_eq!(
+            w.params,
+            expected_w.into_iter().map(|v| Some(MysqlScalar::Int(v))).collect::<Vec<_>>(),
+            "{}: {}",
+            dialect.name(),
+            w.sql
+        );
+
+        // Sort + Offset + Limit wrapping Map + Filter.
+        let sl = planner.plan_query_json(&m, "sorted_limited", &json!([7, 3])).unwrap();
+        assert_eq!(
+            sl.params,
+            vec![Some(MysqlScalar::Int(3)), Some(MysqlScalar::Int(7))]
+        );
+
+        // CTE (cte_s=2, cte_w=1) -> outer SELECT (out_s=4) -> branch SELECT (br_s=6)
+        // -> branch WHERE (br_w=5) -> outer WHERE (out_w=3).
+        let c = planner
+            .plan_query_json(&m, "with_cte_and_set_op", &json!([1, 2, 3, 4, 5, 6]))
+            .unwrap();
+        assert!(c.sql.starts_with("WITH `__cte_"), "{}", c.sql);
+        assert_eq!(count_unquoted_qmarks(&c.sql), 6, "{}", c.sql);
+        assert_eq!(
+            c.params,
+            vec![2, 1, 4, 6, 5, 3]
+                .into_iter()
+                .map(|v| Some(MysqlScalar::Int(v)))
+                .collect::<Vec<_>>(),
+            "{}: {}",
+            dialect.name(),
+            c.sql
+        );
+    }
+}
+
+#[test]
+fn positional_param_order_modifications_and_locked_roots() {
+    let ddl = r#"
+CREATE TABLE items (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL);
+CREATE TABLE src (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL);
+CREATE TABLE opt_items (id BIGINT PRIMARY KEY, v BIGINT);
+"#;
+    let src_code = r#"
+import schema::items;
+import schema::src;
+import schema::opt_items;
+
+modify upd_swap_and_exists(set_a: int, set_b: int, w_id: int, ex_w: int, ex_s: int, ex_p: int) {
+    let ex = src.filter(\s -> s.id > ex_w).map(\s -> { id: s.id, k: s.a + ex_s });
+    items
+        .filter(\r -> r.id == w_id)
+        .filter_join(ex, \(r, e) -> r.id == e.id && e.k > ex_p)
+        .update(\r -> r { a: r.b + set_a, b: r.a + set_b })
+}
+
+modify upd_from_mapped(src_w: int, src_s: int, on_v: int, set_v: int, w_v: int, ex_w: int, ex_s: int) {
+    let mapped = src.filter(\s -> s.id > src_w).map(\s -> { id: s.id, delta: s.a + src_s });
+    let ex = src.filter(\s -> s.b > ex_w).map(\s -> { id: s.id, tag: s.a + ex_s });
+    items
+        .filter(\r -> r.b < w_v)
+        .filter_join(ex, \(r, e) -> r.id == e.id && e.tag > 0)
+        .update_from_join(
+            mapped,
+            \(r, s) -> r.id == s.id && s.delta > on_v,
+            \(r, s) -> r { a: s.delta + set_v },
+        )
+}
+
+modify upd_self_ref_mapped(src_w: int, src_s: int, set_v: int, w_v: int) {
+    let mapped = items.filter(\s -> s.id > src_w).map(\s -> { id: s.id, delta: s.a + src_s });
+    items
+        .filter(\r -> r.b == w_v)
+        .update_from_join(
+            mapped,
+            \(r, s) -> r.id == s.id,
+            \(r, s) -> r { a: s.delta + set_v },
+        )
+}
+
+modify ins_rel_plain(w: int, s: int) {
+    items.insert(src.filter(\r -> r.id > w).map(\r -> { id: r.id, a: r.a + s, b: r.b }))
+}
+
+modify ins_rel_noop(w: int, s: int) {
+    items.insert(src.filter(\r -> r.id > w).map(\r -> { id: r.id, a: r.a + s, b: r.b })).on_conflict()
+}
+
+modify ins_rel_upsert(w: int, s: int, u_a: int) {
+    items
+        .insert(src.filter(\r -> r.id > w).map(\r -> { id: r.id, a: r.a + s, b: r.b }))
+        .on_conflict(\(e, x) -> e { a: x.a + u_a })
+}
+
+modify del_exists_mapped(w: int, ex_w: int, ex_s: int) {
+    let ex = src.filter(\s -> s.id > ex_w).map(\s -> { id: s.id, k: s.a + ex_s });
+    items
+        .filter(\r -> r.id == w)
+        .filter_join(ex, \(r, e) -> r.id == e.id && e.k > 0)
+        .delete()
+}
+
+query lock_flat(w: int, s: int) {
+    items
+        .filter(\r -> r.id > w)
+        .map(\r -> { id: r.id, x: r.a + s })
+        .sort(:x asc)
+        .limit(3)
+        .lock_for_update()
+}
+
+query lock_flat_maybe_sort(w: int, s: int) {
+    opt_items
+        .filter(\r -> r.id > w)
+        .map(\r -> { id: r.id, x: r.v + s })
+        .sort(:x asc)
+        .limit(2)
+        .lock_for_share()
+}
+
+struct NewItem { id: int, a: int, b: int }
+
+modify ins_values_upsert(id: int, a: int, b: int, u: int) {
+    items.insert({ id: id, a: a, b: b }).on_conflict(\(e, x) -> e { a: x.a + u })
+}
+
+modify ins_many_upsert(rows: List<NewItem>, u: int) {
+    items.insert(rows).on_conflict(\(e, x) -> e { a: x.a + u })
+}
+
+modify mod_noop_case() -> mod int {
+    mod::noop
+}
+
+query lock_fallback_derived(w1: int, s1: int, w2: int) {
+    items
+        .filter(\r -> r.id > w1)
+        .map(\r -> { id: r.id, x: r.a + s1 })
+        .limit(5)
+        .filter(\r -> r.x > w2)
+        .lock_for_update()
+}
+"#;
+    let ints = |vs: &[i64]| vs.iter().map(|&v| Some(MysqlScalar::Int(v))).collect::<Vec<_>>();
+    let planner = MysqlPlanner::new();
+    for dialect in [&MysqlDialect as &dyn Dialect, &MariadbDialect as &dyn Dialect] {
+        let cat = dialect.load_schema_ddl(ddl).unwrap();
+        let m = rpcql_compiler::compile(src_code, &cat, dialect).unwrap().module;
+
+        // UPDATE swap + EXISTS mapped source: SET (a=1, b=2) -> WHERE (3) -> EXISTS SELECT (5) -> EXISTS WHERE (4) -> EXISTS pred (6).
+        let u = planner
+            .plan_mod_json(&m, "upd_swap_and_exists", &json!([1, 2, 3, 4, 5, 6]))
+            .unwrap()
+            .unwrap();
+        assert!(u.sql.contains("@_rpcql_0"), "{}", u.sql);
+        assert_eq!(count_unquoted_qmarks(&u.sql), 6, "{}", u.sql);
+        assert_eq!(u.params, ints(&[1, 2, 3, 5, 4, 6]), "{}", u.sql);
+
+        // UPDATE ... JOIN mapped source + ON + SET + WHERE + EXISTS mapped source.
+        let uf = planner
+            .plan_mod_json(&m, "upd_from_mapped", &json!([1, 2, 3, 4, 5, 6, 7]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(count_unquoted_qmarks(&uf.sql), 7, "{}", uf.sql);
+        assert_eq!(uf.params, ints(&[2, 1, 3, 4, 5, 7, 6]), "{}", uf.sql);
+
+        // Self-referencing UPDATE ... JOIN (MySQL wraps in `/*+ NO_MERGE(...) */`).
+        let usr = planner
+            .plan_mod_json(&m, "upd_self_ref_mapped", &json!([10, 20, 30, 40]))
+            .unwrap()
+            .unwrap();
+        if dialect.name() == "mysql" {
+            assert!(usr.sql.contains("/*+ NO_MERGE("), "{}", usr.sql);
+        }
+        assert_eq!(count_unquoted_qmarks(&usr.sql), 4, "{}", usr.sql);
+        assert_eq!(usr.params, ints(&[20, 10, 30, 40]), "{}", usr.sql);
+
+        // InsertRel plain, noop_update, and DoUpdate (no double-finalization).
+        let irp = planner.plan_mod_json(&m, "ins_rel_plain", &json!([1, 2])).unwrap().unwrap();
+        assert_eq!(irp.params, ints(&[2, 1]), "{}", irp.sql);
+
+        let irn = planner.plan_mod_json(&m, "ins_rel_noop", &json!([1, 2])).unwrap().unwrap();
+        assert!(irn.sql.contains("ON DUPLICATE KEY UPDATE `a` = `items`.`a`"), "{}", irn.sql);
+        assert_eq!(irn.params, ints(&[2, 1]), "{}", irn.sql);
+
+        let iru = planner
+            .plan_mod_json(&m, "ins_rel_upsert", &json!([1, 2, 3]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(count_unquoted_qmarks(&iru.sql), 3, "{}", iru.sql);
+        assert_eq!(iru.params, ints(&[2, 1, 3]), "{}", iru.sql);
+
+        // DELETE with mapped EXISTS source: WHERE (1) -> EXISTS SELECT (3) -> EXISTS WHERE (2).
+        let del = planner
+            .plan_mod_json(&m, "del_exists_mapped", &json!([1, 2, 3]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(del.params, ints(&[1, 3, 2]), "{}", del.sql);
+
+        // Flattened locked root: SELECT (s=2) -> WHERE (w=1) -> ORDER BY (s=2).
+        let lf = planner.plan_query_json(&m, "lock_flat", &json!([1, 2])).unwrap();
+        assert!(lf.sql.ends_with("FOR UPDATE"), "{}", lf.sql);
+        assert!(!lf.sql.contains("FROM ("), "expected flattened lock SQL: {}", lf.sql);
+        assert_eq!(lf.params, ints(&[2, 1, 2]), "{}", lf.sql);
+
+        let lfs = planner.plan_query_json(&m, "lock_flat_maybe_sort", &json!([1, 2])).unwrap();
+        if dialect.name() == "mariadb" {
+            assert!(lfs.sql.ends_with("LOCK IN SHARE MODE"), "{}", lfs.sql);
+        } else {
+            assert!(lfs.sql.ends_with("FOR SHARE"), "{}", lfs.sql);
+        }
+        assert_eq!(count_unquoted_qmarks(&lfs.sql), lfs.params.len(), "{}", lfs.sql);
+        assert_eq!(lfs.params, ints(&[2, 1, 2, 2]), "{}", lfs.sql);
+
+        // InsertValues, InsertMany, and Noop.
+        let iv = planner
+            .plan_mod_json(&m, "ins_values_upsert", &json!([1, 2, 3, 4]))
+            .unwrap()
+            .unwrap();
+        assert!(iv.sql.starts_with("INSERT INTO `items` (`id`, `a`, `b`)"), "{}", iv.sql);
+        assert_eq!(iv.params, ints(&[1, 2, 3, 4]), "{}", iv.sql);
+
+        let im = planner
+            .plan_mod_json(
+                &m,
+                "ins_many_upsert",
+                &json!([[{"id": 1, "a": 2, "b": 3}, {"id": 4, "a": 5, "b": 6}], 9]),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(im.sql.starts_with("INSERT INTO `items` (`id`, `a`, `b`)"), "{}", im.sql);
+        assert_eq!(im.params, ints(&[1, 2, 3, 4, 5, 6, 9]), "{}", im.sql);
+        assert!(planner.plan_mod_json(&m, "mod_noop_case", &json!([])).unwrap().is_none());
+
+        // Non-flattened locked root falls back to derived query: SELECT (s1=2) -> inner WHERE (w1=1) -> outer WHERE (w2=3).
+        let lfb = planner
+            .plan_query_json(&m, "lock_fallback_derived", &json!([1, 2, 3]))
+            .unwrap();
+        assert!(lfb.sql.ends_with("FOR UPDATE"), "{}", lfb.sql);
+        assert!(lfb.sql.contains("FROM ("), "{}", lfb.sql);
+        assert_eq!(lfb.params, ints(&[2, 1, 3]), "{}", lfb.sql);
+    }
+}
+
+#[test]
+fn positional_param_collision_safety_literals_and_identifiers() {
+    let weird_tbl = "t\0?0\0";
+    let weird_col = "c`b\0?1\0";
+    let trail_bs_col = "trail\\";
+    let weird_alias = "out\0?0\0";
+
+    let mut scan_fields = BTreeMap::new();
+    scan_fields.insert(weird_col.to_string(), Type::int());
+    scan_fields.insert(trail_bs_col.to_string(), Type::int());
+    let scan_rt = Type::Record(RecordType::new(scan_fields));
+
+    let mut out_fields = BTreeMap::new();
+    out_fields.insert("a_lit".to_string(), Type::scalar("text"));
+    out_fields.insert(weird_alias.to_string(), Type::int());
+    out_fields.insert("z_agg".to_string(), Type::int());
+    let out_rt = Type::Record(RecordType::new(out_fields));
+
+    let tricky_lit = "\0?0\0 \\' \\\\ '' \\\0?1\0' /* \0?0\0 */ -- \0?0\0 # \0?0\0 ? `bt` \"dq\"";
+    let lit_expr = ScalarIr {
+        kind: ScalarIrKind::Literal(Literal::String(tricky_lit.to_string())),
+        ty: Type::scalar("text"),
+    };
+    let sel_param = ScalarIr {
+        kind: ScalarIrKind::Param(1),
+        ty: Type::int(),
+    };
+    let where_param = ScalarIr {
+        kind: ScalarIrKind::Param(0),
+        ty: Type::int(),
+    };
+
+    let graph = RelGraph {
+        nodes: vec![
+            RelNode {
+                id: RelId(0),
+                kind: RelNodeKind::Scan {
+                    table: weird_tbl.to_string(),
+                },
+                row_type: scan_rt.clone(),
+            },
+            RelNode {
+                id: RelId(1),
+                kind: RelNodeKind::Filter {
+                    input: RelId(0),
+                    row: RowId(0),
+                    pred: ScalarIr {
+                        kind: ScalarIrKind::Binary {
+                            op: BinOp::Eq,
+                            left: Box::new(ScalarIr {
+                                kind: ScalarIrKind::Col {
+                                    row: RowId(0),
+                                    field: trail_bs_col.to_string(),
+                                },
+                                ty: Type::int(),
+                            }),
+                            right: Box::new(where_param),
+                        },
+                        ty: Type::bool(),
+                    },
+                },
+                row_type: scan_rt,
+            },
+            RelNode {
+                id: RelId(2),
+                kind: RelNodeKind::Map {
+                    input: RelId(1),
+                    row: RowId(1),
+                    proj: ScalarIr {
+                        kind: ScalarIrKind::RecordLit(vec![
+                            ("a_lit".to_string(), lit_expr),
+                            (
+                                weird_alias.to_string(),
+                                ScalarIr {
+                                    kind: ScalarIrKind::Binary {
+                                        op: BinOp::Add,
+                                        left: Box::new(ScalarIr {
+                                            kind: ScalarIrKind::Col {
+                                                row: RowId(1),
+                                                field: weird_col.to_string(),
+                                            },
+                                            ty: Type::int(),
+                                        }),
+                                        right: Box::new(sel_param),
+                                    },
+                                    ty: Type::int(),
+                                },
+                            ),
+                            (
+                                "z_agg".to_string(),
+                                ScalarIr {
+                                    kind: ScalarIrKind::Agg {
+                                        kind: AggKind::CountAll,
+                                        arg: None,
+                                    },
+                                    ty: Type::int(),
+                                },
+                            ),
+                        ]),
+                        ty: out_rt.clone(),
+                    },
+                },
+                row_type: out_rt,
+            },
+        ],
+        root: RelId(2),
+        row_lock: None,
+    };
+
+    let q = lower(&graph, &[ParamShape::Scalar, ParamShape::Scalar]).unwrap();
+    // SELECT param (1) precedes WHERE param (0) even though `trail\` ends with `\` right before `= ?`.
+    assert_eq!(
+        q.param_bindings,
+        vec![ParamBinding::Whole(1), ParamBinding::Whole(0)],
+        "{:?}",
+        q.sql
+    );
+    assert_eq!(count_unquoted_qmarks(&q.sql), 2, "{:?}", q.sql);
+    // Backticked table, column, and alias containing raw NUL-delimited marker tokens survive untouched.
+    assert!(q.sql.contains(&quote_ident(weird_tbl)), "{:?}", q.sql);
+    assert!(q.sql.contains(&quote_ident(weird_col)), "{:?}", q.sql);
+    assert!(q.sql.contains(&quote_ident(weird_alias)), "{:?}", q.sql);
+    assert!(q.sql.contains(&format!("{} = ?)", quote_ident(trail_bs_col))), "{:?}", q.sql);
+    // String literal is escaped (`\` -> `\\`, `'` -> `''`, `\0` -> `\0`) and kept intact.
+    let expected_lit = format!(
+        "'{}'",
+        tricky_lit
+            .replace('\\', "\\\\")
+            .replace('\'', "''")
+            .replace('\0', "\\0")
+    );
+    assert!(q.sql.contains(&expected_lit), "{:?}", q.sql);
+
+    // `noop_update` with a backticked column name resembling a placeholder preserves it and the VALUES param.
+    let mut row_fields = BTreeMap::new();
+    row_fields.insert(weird_col.to_string(), Type::int());
+    let plan = ModPlan {
+        table: weird_tbl.to_string(),
+        row_type: RecordType::new(row_fields),
+        generated: Default::default(),
+        kind: ModPlanKind::InsertValues {
+            columns: vec![weird_col.to_string()],
+            values: vec![ScalarIr {
+                kind: ScalarIrKind::Param(0),
+                ty: Type::int(),
+            }],
+            on_conflict: Some(OnConflictClause {
+                target: vec![],
+                action: OnConflictAction::DoNothing,
+            }),
+        },
+        returning: None,
+    };
+    let m = lower_mod(&plan, &[ParamShape::Scalar]).unwrap().unwrap();
+    assert_eq!(m.param_bindings, vec![ParamBinding::Whole(0)]);
+    assert_eq!(
+        m.sql,
+        format!(
+            "INSERT INTO {} ({}) VALUES (?) ON DUPLICATE KEY UPDATE {} = {}.{}",
+            quote_ident(weird_tbl),
+            quote_ident(weird_col),
+            quote_ident(weird_col),
+            quote_ident(weird_tbl),
+            quote_ident(weird_col),
+        )
+    );
+
+    // Compiled string literals ending in `\` (`'\\'`) and `\'` (`'\\'''`) must not swallow following placeholders.
+    let ddl = "CREATE TABLE s (id BIGINT PRIMARY KEY, txt TEXT NOT NULL);";
+    let src = r#"
+import schema::s;
+query q(w: int, sel: int) {
+    s.filter(\r -> r.txt == "\\" && r.txt == "\\'" && r.txt == "''" && r.txt == "?" && r.id == w)
+        .map(\r -> { a: "\\", b: "\\'", c: r.id + sel })
+}
+"#;
+    let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let cm = rpcql_compiler::compile(src, &cat, &MysqlDialect).unwrap().module;
+    let planned = MysqlPlanner::new().plan_query_json(&cm, "q", &json!([10, 20])).unwrap();
+    assert_eq!(count_unquoted_qmarks(&planned.sql), 2, "{}", planned.sql);
+    assert_eq!(
+        planned.params,
+        vec![Some(MysqlScalar::Int(20)), Some(MysqlScalar::Int(10))],
+        "{}",
+        planned.sql
+    );
 }

@@ -1397,10 +1397,14 @@ fn explicit_param_cast(ty: &Type) -> Option<String> {
         return Some(pg_sql_type(ty));
     }
     match ty {
-        Type::Scalar(s) => match s.as_str() {
-            "bool" | "int" | "float8" | "text" | "bytea" => None,
-            _ => Some(pg_sql_type(ty)),
-        },
+        // Non-null `text` stays uncast: PostgreSQL defaults bare `$N` to `text` (OID 25),
+        // `rpcql-pg-ext` already passes `TEXTOID`, and `text`-mapped columns and ENUM writes
+        // already emit explicit casts (`CAST(... AS TEXT)` / `CAST(... AS "<enum>")`).
+        // All other scalars are explicitly cast so bare `$N` in `SELECT` (or against narrower
+        // columns such as `int4`/`float4`) does not cause PostgreSQL to infer `text` (or a
+        // narrower type) and reject typed bindings like `i64`/`bool`/`f64`/`&[u8]`.
+        Type::Scalar(s) if s.as_str() == "text" => None,
+        Type::Scalar(_) => Some(pg_sql_type(ty)),
         _ => None,
     }
 }

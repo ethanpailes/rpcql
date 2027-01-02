@@ -17,17 +17,28 @@ pub fn lower(graph: &RelGraph, param_shapes: &[ParamShape]) -> Result<SqlQuery, 
 pub(crate) fn lower_with_flavor(
     graph: &RelGraph,
     param_shapes: &[ParamShape],
-    flavor: crate::dialect::MysqlFlavor,
+    flavor: MysqlFlavor,
 ) -> Result<SqlQuery, DialectError> {
     let mut bindings = Vec::new();
     let mut next_alias = 0;
+    let sql = lower_query_sql(graph, param_shapes, flavor, &mut bindings, &mut next_alias)?;
+    finalize_sql(sql, &bindings)
+}
+
+fn lower_query_sql(
+    graph: &RelGraph,
+    param_shapes: &[ParamShape],
+    flavor: MysqlFlavor,
+    bindings: &mut Vec<ParamBinding>,
+    next_alias: &mut u32,
+) -> Result<String, DialectError> {
     let mut sql = lower_graph_sql(
         graph,
         param_shapes,
         flavor,
         graph.row_lock.is_some(),
-        &mut bindings,
-        &mut next_alias,
+        bindings,
+        next_alias,
     )?;
     if let Some(lock) = graph.row_lock {
         match (lock.mode, lock.wait, flavor) {
@@ -72,10 +83,7 @@ pub(crate) fn lower_with_flavor(
             }
         }
     }
-    Ok(SqlQuery {
-        sql,
-        param_bindings: bindings,
-    })
+    Ok(sql)
 }
 
 fn lower_graph_sql(
@@ -415,8 +423,13 @@ pub(crate) fn lower_mod_with_flavor(
                     "MySQL does not support `INSERT INTO ... SELECT` with zero columns".to_string(),
                 ));
             }
-            let sub = lower_with_flavor(source, param_shapes, flavor)?;
-            emitter.bindings = sub.param_bindings;
+            let sub_sql = lower_query_sql(
+                source,
+                param_shapes,
+                flavor,
+                &mut emitter.bindings,
+                &mut emitter.next_alias,
+            )?;
             let cols_sql: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
             let select_sql: Vec<String> = columns
                 .iter()
@@ -430,10 +443,9 @@ pub(crate) fn lower_mod_with_flavor(
                 columns,
             )?;
             format!(
-                "INSERT INTO {table_sql} ({}) SELECT {} FROM ({}) AS `_src`{suffix}",
+                "INSERT INTO {table_sql} ({}) SELECT {} FROM ({sub_sql}) AS `_src`{suffix}",
                 cols_sql.join(", "),
                 select_sql.join(", "),
-                sub.sql
             )
         }
         ModPlanKind::Update {
@@ -578,10 +590,7 @@ pub(crate) fn lower_mod_with_flavor(
         ModPlanKind::Noop => return Ok(None),
     };
 
-    Ok(Some(SqlQuery {
-        sql,
-        param_bindings: emitter.bindings,
-    }))
+    finalize_sql(sql, &emitter.bindings).map(Some)
 }
 
 fn node(graph: &RelGraph, id: RelId) -> &RelNode {
@@ -1581,8 +1590,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn push_param(&mut self, binding: ParamBinding) -> String {
+        let idx = self.bindings.len();
         self.bindings.push(binding);
-        "?".to_string()
+        format!("\0?{idx}\0")
     }
 
     fn emit_scalar(
@@ -1760,6 +1770,11 @@ impl<'a> Emitter<'a> {
                 Ok(format!("(CASE WHEN ({c}) THEN ({t}) ELSE ({e}) END)"))
             }
             ScalarIrKind::HostCall { name, args } => {
+                if name.contains('\0') {
+                    return Err(DialectError(
+                        "MySQL function name cannot contain NUL byte".to_string(),
+                    ));
+                }
                 let parts = args
                     .iter()
                     .map(|a| self.emit_scalar(a, rows))
@@ -1793,6 +1808,11 @@ impl<'a> Emitter<'a> {
                         format!("MAX({})", self.emit_scalar(arg.as_ref().unwrap(), rows)?)
                     }
                     AggKind::Custom(name) => {
+                        if name.contains('\0') {
+                            return Err(DialectError(
+                                "MySQL aggregate name cannot contain NUL byte".to_string(),
+                            ));
+                        }
                         if let Some(a) = arg {
                             format!("{name}({})", self.emit_scalar(a, rows)?)
                         } else {
@@ -2159,4 +2179,324 @@ fn row_alias(row: RowId) -> String {
 
 pub fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
+}
+
+const PLACEHOLDER_DELIM: u8 = b'\0';
+
+fn parse_placeholder(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    if bytes.get(start) != Some(&PLACEHOLDER_DELIM) || bytes.get(start + 1) != Some(&b'?') {
+        return None;
+    }
+    let digits_start = start + 2;
+    let mut j = digits_start;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == digits_start || bytes.get(j) != Some(&PLACEHOLDER_DELIM) {
+        return None;
+    }
+    let digits = &bytes[digits_start..j];
+    if digits.len() > 1 && digits[0] == b'0' {
+        return None;
+    }
+    let mut idx = 0usize;
+    for &d in digits {
+        idx = idx.checked_mul(10)?.checked_add((d - b'0') as usize)?;
+    }
+    Some((idx, j + 1))
+}
+
+/// Rewrites internal indexed placeholder tokens (`\0?<idx>\0`) emitted by `Emitter::push_param`
+/// into positional `?` markers in a single left-to-right pass, returning `param_bindings` in exact
+/// textual order.
+///
+/// Duplicated tokens repeat their binding; discarded tokens are omitted. Quoted literals/identifiers
+/// (`'...'`, `"..."`, `` `...` ``) and MySQL comments (`/* ... */`, `-- ...`, `# ...`) are skipped
+/// verbatim so their contents can never be mistaken for placeholders. String literals emitted by
+/// `Emitter` also escape `\` as `\\`, `'` as `''`, and `\0` as `\0`, so emitted literals contain
+/// no raw NUL bytes and close at the same quote under both default MySQL escaping and
+/// `NO_BACKSLASH_ESCAPES`.
+fn finalize_sql(raw: String, bindings: &[ParamBinding]) -> Result<SqlQuery, DialectError> {
+    let bytes = raw.as_bytes();
+    if !bytes.contains(&PLACEHOLDER_DELIM) {
+        return Ok(SqlQuery {
+            sql: raw,
+            param_bindings: Vec::new(),
+        });
+    }
+
+    let mut sql = String::with_capacity(raw.len());
+    let mut param_bindings = Vec::with_capacity(bindings.len());
+    let mut copy_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if b == quote {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == quote {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'`' => {
+                // Backslash is literal inside MySQL backticked identifiers; only `` escapes `.
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i < bytes.len() {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len()
+                && bytes[i + 1] == b'-'
+                && (i + 2 == bytes.len() || bytes[i + 2] <= b' ') =>
+            {
+                i += 2;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            }
+            b'#' => {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            }
+            PLACEHOLDER_DELIM => {
+                let Some((idx, next)) = parse_placeholder(bytes, i) else {
+                    return Err(DialectError(
+                        "internal error: malformed SQL placeholder token".to_string(),
+                    ));
+                };
+                let Some(&binding) = bindings.get(idx) else {
+                    return Err(DialectError(format!(
+                        "internal error: SQL placeholder index {idx} out of bounds (len {})",
+                        bindings.len()
+                    )));
+                };
+                sql.push_str(&raw[copy_start..i]);
+                sql.push('?');
+                param_bindings.push(binding);
+                i = next;
+                copy_start = next;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    sql.push_str(&raw[copy_start..]);
+    Ok(SqlQuery {
+        sql,
+        param_bindings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_reorders_duplicates_and_discards_placeholders() {
+        let bindings = [
+            ParamBinding::Whole(10),
+            ParamBinding::ListElem { param: 20, index: 1 },
+            ParamBinding::Whole(30),
+        ];
+
+        // Reordered.
+        let reordered = finalize_sql("SELECT \0?2\0, \0?0\0, \0?1\0".to_string(), &bindings).unwrap();
+        assert_eq!(reordered.sql, "SELECT ?, ?, ?");
+        assert_eq!(reordered.param_bindings, vec![bindings[2], bindings[0], bindings[1]]);
+
+        // Duplicated and adjacent.
+        let dup = finalize_sql("\0?1\0\0?1\0 + \0?0\0".to_string(), &bindings).unwrap();
+        assert_eq!(dup.sql, "?? + ?");
+        assert_eq!(dup.param_bindings, vec![bindings[1], bindings[1], bindings[0]]);
+
+        // Partially discarded.
+        let partial = finalize_sql("SELECT \0?2\0".to_string(), &bindings).unwrap();
+        assert_eq!(partial.sql, "SELECT ?");
+        assert_eq!(partial.param_bindings, vec![bindings[2]]);
+
+        // All discarded (fast path with no NUL delimiter).
+        let none = finalize_sql("SELECT 1".to_string(), &bindings).unwrap();
+        assert_eq!(none.sql, "SELECT 1");
+        assert!(none.param_bindings.is_empty());
+
+        // Multi-digit index.
+        let many: Vec<ParamBinding> = (0..12).map(ParamBinding::Whole).collect();
+        let multi = finalize_sql("SELECT \0?11\0, \0?2\0".to_string(), &many).unwrap();
+        assert_eq!(multi.sql, "SELECT ?, ?");
+        assert_eq!(
+            multi.param_bindings,
+            vec![ParamBinding::Whole(11), ParamBinding::Whole(2)]
+        );
+    }
+
+    #[test]
+    fn finalize_skips_strings_identifiers_and_comments_and_handles_utf8() {
+        let bindings = [ParamBinding::Whole(1), ParamBinding::Whole(2)];
+        let raw = concat!(
+            "SELECT /*+ NO_MERGE(__mat_0) */ ",
+            "'\0?0\0 \\' \\\\ '' \\\\'' \\0 \\é café', ",
+            "\"\0?0\0 \\\" \\\\ \"\" \\é\", ",
+            "`\0?0\0``\0?1\0`, ",
+            "`trail\\` = \0?1\0, ",
+            "/* \0?0\0 */x, ",
+            "/*\0?0\0*/\0?0\0, ",
+            "-- \0?0\0\n",
+            "--\0?0\0\n",
+            "# \0?0\0\n",
+            "'literal ?' ",
+            "/* unclosed"
+        );
+        let out = finalize_sql(raw.to_string(), &bindings).unwrap();
+        assert_eq!(
+            out.param_bindings,
+            vec![ParamBinding::Whole(2), ParamBinding::Whole(1)]
+        );
+        assert!(out.sql.contains("'\0?0\0 \\' \\\\ '' \\\\'' \\0 \\é café'"));
+        assert!(out.sql.contains("\"\0?0\0 \\\" \\\\ \"\" \\é\""));
+        assert!(out.sql.contains("`\0?0\0``\0?1\0`"));
+        assert!(out.sql.contains("`trail\\` = ?"));
+        assert!(out.sql.contains("/* \0?0\0 */x"));
+        assert!(out.sql.contains("/*\0?0\0*/?"));
+        assert!(out.sql.contains("'literal ?'"));
+
+        // Trailing single byte after block comment close must still be visited.
+        let single_tail = finalize_sql("/*a*/\0?0\0".to_string(), &bindings).unwrap();
+        assert_eq!(single_tail.sql, "/*a*/?");
+        assert_eq!(single_tail.param_bindings, vec![ParamBinding::Whole(1)]);
+
+        // Unclosed comment/quote endings do not panic or out-of-bounds slice.
+        for tail in ["/*/", "/*", "'abc\\", "--", "#"] {
+            let s = format!("SELECT \0?0\0 {tail}");
+            let r = finalize_sql(s, &bindings).unwrap();
+            assert_eq!(r.sql, format!("SELECT ? {tail}"));
+            assert_eq!(r.param_bindings, vec![ParamBinding::Whole(1)]);
+        }
+
+        // Line comment followed by newline still allows subsequent placeholder.
+        let after_dash = finalize_sql("SELECT --\n\0?1\0".to_string(), &bindings).unwrap();
+        assert_eq!(after_dash.sql, "SELECT --\n?");
+        assert_eq!(after_dash.param_bindings, vec![ParamBinding::Whole(2)]);
+
+        // Backslash-quote edge: escaped single quote at end of string still skips marker,
+        // and trailing single byte after `/*a*/` that is itself a stray NUL errors out.
+        let err_tail = finalize_sql("/*a*/\0".to_string(), &bindings);
+        assert!(err_tail.is_err());
+    }
+
+    #[test]
+    fn finalize_rejects_malformed_or_out_of_bounds_nul_tokens() {
+        let bindings = [ParamBinding::Whole(0)];
+        for bad in [
+            "\0",
+            "\0?",
+            "\0?\0",
+            "\0?0",
+            "\0?01\0",
+            "\0?abc\0",
+            "\0?1\0",
+            "\0?999999999999999999999999999999\0",
+            "SELECT 1 + \0?2\0",
+        ] {
+            let err = finalize_sql(bad.to_string(), &bindings).unwrap_err();
+            assert!(
+                err.0.contains("placeholder"),
+                "unexpected error for {bad:?}: {}",
+                err.0
+            );
+        }
+        assert!(finalize_sql("SELECT \0?0\0".to_string(), &[]).is_err());
+    }
+
+    #[test]
+    fn host_call_and_custom_agg_reject_nul_bytes() {
+        let mut fields = BTreeMap::new();
+        fields.insert("x".to_string(), Type::int());
+        let rt = Type::Record(rpcql_core::RecordType::new(fields));
+        let make_graph = |kind: ScalarIrKind| RelGraph {
+            nodes: vec![
+                RelNode {
+                    id: RelId(0),
+                    kind: RelNodeKind::Scan { table: "t".into() },
+                    row_type: rt.clone(),
+                },
+                RelNode {
+                    id: RelId(1),
+                    kind: RelNodeKind::Map {
+                        input: RelId(0),
+                        row: RowId(0),
+                        proj: ScalarIr {
+                            kind: ScalarIrKind::RecordLit(vec![(
+                                "x".to_string(),
+                                ScalarIr {
+                                    kind,
+                                    ty: Type::int(),
+                                },
+                            )]),
+                            ty: rt.clone(),
+                        },
+                    },
+                    row_type: rt.clone(),
+                },
+            ],
+            root: RelId(1),
+            row_lock: None,
+        };
+
+        let hc = make_graph(ScalarIrKind::HostCall {
+            name: "f\0?0\0".into(),
+            args: vec![ScalarIr {
+                kind: ScalarIrKind::Param(0),
+                ty: Type::int(),
+            }],
+        });
+        assert!(lower(&hc, &[ParamShape::Scalar]).unwrap_err().0.contains("NUL"));
+
+        let agg = make_graph(ScalarIrKind::Agg {
+            kind: AggKind::Custom("g\0?0\0".into()),
+            arg: None,
+        });
+        assert!(lower(&agg, &[]).unwrap_err().0.contains("NUL"));
+    }
 }

@@ -401,8 +401,11 @@ query all_kinds(
         );
 
         let raw_params = raw_json["params"].as_array().unwrap();
-        // First two params are `opt` (null); verify `"value"` key is omitted on null.
-        assert_eq!(raw_params[0], json!({"kind": "null"}));
+        // `map` projects `js` in the outer SELECT before the inner WHERE's two `opt` (null)
+        // occurrences; verify `"value"` key is omitted on null.
+        assert_eq!(raw_params[0], json!({"kind": "json", "value": "{\"k\":1}"}));
+        assert_eq!(raw_params[1], json!({"kind": "null"}));
+        assert_eq!(raw_params[2], json!({"kind": "null"}));
         assert!(wire.params.contains(&MysqlParamJson::Bool { value: true }));
         assert!(wire.params.contains(&MysqlParamJson::Int { value: -42 }));
         assert!(wire.params.contains(&MysqlParamJson::Float8 { value: 3.25 }));

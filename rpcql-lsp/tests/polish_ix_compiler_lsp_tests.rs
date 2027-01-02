@@ -2047,3 +2047,129 @@ fn f(r: { id: int }) -> int {
     let hv = hover_text(features::hover(doc, id_pos));
     assert!(hv.contains("id"), "expected field name `id` in hover, got `{hv}`");
 }
+
+#[test]
+fn bug_unclosed_rel_op_signature_help_preserves_mod_receiver() {
+    let (proj, _) = setup_sqlite_project(
+        "bug_unclosed_rel_op_sig",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n",
+    );
+    let sig_label_doc = |src: &str, needle: &str, off: usize, rel_path: &str| {
+        let uri = path_to_uri(&proj.write(rel_path, src)).unwrap();
+        let mut state = WorldState::new();
+        let updates = state.open_doc(uri.clone(), 1, src.to_string());
+        let diags = diags_for_uri(&updates, &uri).to_vec();
+        let doc = state.get(&uri).unwrap();
+        let sh = features::signature_help(doc, pos_of(src, needle, off))
+            .unwrap_or_else(|| panic!("expected signature help for `{needle}` in:\n{src}"));
+        let sig = &sh.signatures[0];
+        let doc_text = match &sig.documentation {
+            Some(lsp_types::Documentation::String(s)) => s.clone(),
+            other => panic!("unexpected signature documentation: {other:?}"),
+        };
+        (sig.label.clone(), doc_text, diags)
+    };
+
+    // Unclosed `.first(` on `mod rel S` (projection, identity, partial arg, EOF, `;`, `let`).
+    let mod_first_cases = [
+        (
+            "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first( }\n",
+            ".first(",
+            7,
+            "rpcql/mf_brace.rpcql",
+        ),
+        (
+            "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> u).first( }\n",
+            ".first(",
+            7,
+            "rpcql/mf_ident.rpcql",
+        ),
+        (
+            "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(1 }\n",
+            ".first(",
+            7,
+            "rpcql/mf_arg.rpcql",
+        ),
+        (
+            "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(",
+            ".first(",
+            7,
+            "rpcql/mf_eof.rpcql",
+        ),
+        (
+            "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(; }\n",
+            ".first(",
+            7,
+            "rpcql/mf_semi.rpcql",
+        ),
+        (
+            "import schema::users;\nmodify m() {\n    let r = users.insert({ name: \"a\" }).returning(\\u -> { u.id });\n    r.first(\n}\n",
+            "r.first(",
+            8,
+            "rpcql/mf_let_recv.rpcql",
+        ),
+        (
+            "import schema::users;\nmodify m() {\n    let x = users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first(;\n    x\n}\n",
+            ".first(",
+            7,
+            "rpcql/mf_let_init.rpcql",
+        ),
+    ];
+    for (src, needle, off, path) in mod_first_cases {
+        let (label, doc_text, diags) = sig_label_doc(src, needle, off, path);
+        assert!(label.contains("mod First<S>"), "{path}: label={label}");
+        assert!(!doc_text.to_ascii_uppercase().contains("LIMIT"), "{path}: doc={doc_text}");
+        assert!(
+            diags.iter().any(|d| d.message.contains("expected")),
+            "{path}: expected parse diagnostic, got {diags:?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.message.contains("requires a struct")),
+            "{path}: unexpected field-access diagnostic: {diags:?}"
+        );
+    }
+
+    // Unclosed `.one(` on `mod rel S` in `modify` and helper `fn`.
+    for (src, needle, off, path) in [
+        (
+            "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).one( }\n",
+            ".one(",
+            5,
+            "rpcql/mo_brace.rpcql",
+        ),
+        (
+            "fn helper(r: mod rel { id: int }) { r.one( }\n",
+            "r.one(",
+            6,
+            "rpcql/mo_fn.rpcql",
+        ),
+    ] {
+        let (label, doc_text, diags) = sig_label_doc(src, needle, off, path);
+        assert!(label.contains("mod One<S>"), "{path}: label={label}");
+        assert!(!doc_text.to_ascii_uppercase().contains("LIMIT"), "{path}: doc={doc_text}");
+        assert!(
+            diags.iter().any(|d| d.message.contains("expected")),
+            "{path}: expected parse diagnostic, got {diags:?}"
+        );
+    }
+
+    // Contrast: unclosed `q.first(` and `q.one(` keep `rel` signatures mentioning `LIMIT`.
+    let qf_src = "import schema::users;\nquery q() { users.map(\\u -> { u.id }).first( }\n";
+    let (qf_label, qf_doc, qf_diags) = sig_label_doc(qf_src, ".first(", 7, "rpcql/qf.rpcql");
+    assert!(qf_label.contains("First<R>") && !qf_label.contains("mod First"), "{qf_label}");
+    assert!(qf_doc.contains("LIMIT 1"), "{qf_doc}");
+    assert!(qf_diags.iter().any(|d| d.message.contains("expected")), "{qf_diags:?}");
+
+    let qo_src = "import schema::users;\nquery q() { users.map(\\u -> { u.id }).one( }\n";
+    let (qo_label, qo_doc, qo_diags) = sig_label_doc(qo_src, ".one(", 5, "rpcql/qo.rpcql");
+    assert!(qo_label.contains("One<R>") && !qo_label.contains("mod One"), "{qo_label}");
+    assert!(qo_doc.contains("LIMIT 2"), "{qo_doc}");
+    assert!(qo_diags.iter().any(|d| d.message.contains("expected")), "{qo_diags:?}");
+
+    // Contrast: closed `.first()` remains clean with no diagnostics.
+    let closed_src = "import schema::users;\nmodify m() { users.insert({ name: \"a\" }).returning(\\u -> { u.id }).first() }\n";
+    let (c_label, c_doc, c_diags) = sig_label_doc(closed_src, ".first()", 7, "rpcql/mf_closed.rpcql");
+    assert!(c_label.contains("mod First<S>"), "{c_label}");
+    assert!(!c_doc.to_ascii_uppercase().contains("LIMIT"), "{c_doc}");
+    assert!(c_diags.is_empty(), "{c_diags:?}");
+}

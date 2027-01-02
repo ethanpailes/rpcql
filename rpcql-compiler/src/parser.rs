@@ -1074,7 +1074,7 @@ impl Parser {
                             has_semi: true,
                             span,
                         });
-                    } else if self.at(&TokenKind::RBrace) {
+                    } else if self.at(&TokenKind::RBrace) || self.at_eof() {
                         tail = Some(Box::new(expr));
                         break;
                     } else if expr.is_block_like() {
@@ -1095,7 +1095,9 @@ impl Parser {
                 }
             }
         }
-        let end = self.expect(&TokenKind::RBrace)?.span;
+        let end = self
+            .expect(&TokenKind::RBrace)
+            .map_or_else(|| self.peek().span, |t| t.span);
         Some(Block {
             stmts,
             tail,
@@ -1650,7 +1652,18 @@ impl Parser {
                         let tok = self.bump();
                         let ident = Spanned::new(name.clone(), tok.span);
                         if self.at(&TokenKind::LParen) {
-                            let op = self.parse_rel_op_call(ident)?;
+                            let Some(op) = self.parse_rel_op_call(ident) else {
+                                // Preserve the receiver for IDE features (e.g. signature help) and keep the enclosing node intact.
+                                let cursor = Span::new(dot_tok.span.end, dot_tok.span.end);
+                                expr = Expr {
+                                    span: expr.span.merge(dot_tok.span),
+                                    kind: ExprKind::FieldAccess {
+                                        base: Box::new(expr),
+                                        field: Spanned::new(String::new(), cursor),
+                                    },
+                                };
+                                break;
+                            };
                             let op_span = match &op {
                                 RelOpCall::GroupBy { span, .. }
                                 | RelOpCall::Aggregate { span, .. }

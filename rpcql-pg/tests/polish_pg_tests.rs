@@ -1407,7 +1407,7 @@ query q_params(
     assert!(all_empty.param_bindings.is_empty());
     assert_eq!(all_empty.sql.matches("FALSE").count(), 5, "{}", all_empty.sql);
 
-    // Explicit casts emitted for Maybe<T> and non-primitive scalars, omitted for bare primitives.
+    // Explicit casts emitted for Maybe<T> and all non-text scalars; non-null text stays bare.
     let p_sql = lower_query_ok(
         &module,
         "q_params",
@@ -1423,13 +1423,14 @@ query q_params(
         ],
     )
     .sql;
-    assert!(p_sql.contains("$1 AS \"b\""), "{p_sql}");
-    assert!(p_sql.contains("$2 AS \"f\""), "{p_sql}");
-    assert!(p_sql.contains("$3 AS \"i\""), "{p_sql}");
+    assert!(p_sql.contains("CAST($1 AS BOOLEAN) AS \"b\""), "{p_sql}");
+    assert!(p_sql.contains("CAST($2 AS DOUBLE PRECISION) AS \"f\""), "{p_sql}");
+    assert!(p_sql.contains("CAST($3 AS BIGINT) AS \"i\""), "{p_sql}");
     assert!(p_sql.contains("CAST($4 AS BIGINT) AS \"mi\""), "{p_sql}");
     assert!(p_sql.contains("CAST($5 AS NUMERIC) AS \"num\""), "{p_sql}");
-    assert!(p_sql.contains("$6 AS \"raw\""), "{p_sql}");
-    assert!(p_sql.contains("$7 AS \"s\""), "{p_sql}");
+    assert!(p_sql.contains("CAST($6 AS BYTEA) AS \"raw\""), "{p_sql}");
+    assert!(p_sql.contains(", $7 AS \"s\""), "{p_sql}");
+    assert!(!p_sql.contains("CAST($7 AS"), "{p_sql}");
     assert!(p_sql.contains("CAST($8 AS UUID) AS \"u\""), "{p_sql}");
 
     // Manual RelGraph error cases for InParam / InList / BinOp::In / unbound row / WindowCall.
@@ -2674,4 +2675,233 @@ CREATE TABLE t (
 fn bug_schema_enum_named_like_builtin_maps_to_text() {
     let cat = catalog_from_pg_columns(&[pg_col("t", "e", "int", true, true)]);
     assert_eq!(cat.get("t").unwrap().columns.get("e"), Some(&Type::scalar("text")));
+}
+
+#[test]
+fn explicit_param_casts_for_non_text_scalars_across_clauses() {
+    let ddl = r#"
+CREATE TABLE items (
+    id INT PRIMARY KEY,
+    small SMALLINT NOT NULL,
+    ratio REAL NOT NULL,
+    active BOOLEAN NOT NULL,
+    raw BYTEA NOT NULL,
+    name TEXT NOT NULL,
+    note TEXT
+);
+"#;
+    let src = r#"
+import schema::items;
+
+query select_bare_scalars(
+    n: int,
+    flag: bool,
+    f: float8,
+    raw: bytea,
+    s: text,
+) {
+    items.map(\u -> {
+        id: u.id,
+        n: n,
+        flag: flag,
+        f: f,
+        raw: raw,
+        s: s,
+    })
+}
+
+query filter_and_page(
+    min_id: int,
+    small_v: int,
+    min_ratio: float8,
+    flag: bool,
+    raw: bytea,
+    pat: text,
+    ids: List<int>,
+    lim: int,
+    off: int,
+) {
+    items
+        .filter(\u ->
+            u.id >= min_id
+            && u.small == small_v
+            && u.ratio >= min_ratio
+            && u.active == flag
+            && u.raw == raw
+            && ilike(u.name, pat)
+            && u.id in ids
+        )
+        .map(\u -> { id: u.id })
+        .offset(off)
+        .limit(lim)
+}
+
+query select_maybe_and_cast(
+    mn: Maybe<int>,
+    mb: Maybe<bool>,
+    mf: Maybe<float8>,
+    mraw: Maybe<bytea>,
+    ms: Maybe<text>,
+    n: int,
+    raw: bytea,
+    s: text,
+) {
+    items.map(\u -> {
+        id: u.id,
+        mn: mn,
+        mb: mb,
+        mf: mf,
+        mraw: mraw,
+        ms: ms,
+        n_txt: cast(n, text),
+        raw_txt: cast(raw, text),
+        s_txt: cast(s, text),
+    })
+}
+
+modify upsert_and_return(
+    id: int,
+    small: int,
+    ratio: float8,
+    active: bool,
+    raw: bytea,
+    name: text,
+    note: Maybe<text>,
+    tag: int,
+) {
+    items
+        .insert({
+            id: id,
+            small: small,
+            ratio: ratio,
+            active: active,
+            raw: raw,
+            name: name,
+            note: note,
+        })
+        .on_conflict(:id, \(e, x) -> e { small: x.small + tag, active: active })
+        .returning(\r -> { id: r.id, tag: tag, label: name })
+}
+"#;
+    let (cat, module) = compile_ok(ddl, src);
+
+    // Bare scalars in SELECT (fields emitted in BTreeMap/alphabetical order).
+    let sel = lower_query_ok(
+        &module,
+        "select_bare_scalars",
+        vec![
+            Value::Scalar(PgScalar::Int(42)),
+            Value::Scalar(PgScalar::Bool(true)),
+            Value::Scalar(PgScalar::Float8(3.5)),
+            Value::Scalar(PgScalar::Bytea(vec![0xde, 0xad])),
+            Value::Scalar(PgScalar::Text("hi".into())),
+        ],
+    );
+    assert!(sel.sql.contains("CAST($1 AS DOUBLE PRECISION) AS \"f\""), "{}", sel.sql);
+    assert!(sel.sql.contains("CAST($2 AS BOOLEAN) AS \"flag\""), "{}", sel.sql);
+    assert!(sel.sql.contains("CAST($3 AS BIGINT) AS \"n\""), "{}", sel.sql);
+    assert!(sel.sql.contains("CAST($4 AS BYTEA) AS \"raw\""), "{}", sel.sql);
+    assert!(sel.sql.contains(", $5 AS \"s\""), "{}", sel.sql);
+    assert!(!sel.sql.contains("CAST($5 AS"), "{}", sel.sql);
+
+    // WHERE against narrower INT/SMALLINT/REAL columns plus ILIKE, IN, LIMIT, OFFSET.
+    let flt = lower_query_ok(
+        &module,
+        "filter_and_page",
+        vec![
+            Value::Scalar(PgScalar::Int(1)),
+            Value::Scalar(PgScalar::Int(2)),
+            Value::Scalar(PgScalar::Float8(0.5)),
+            Value::Scalar(PgScalar::Bool(false)),
+            Value::Scalar(PgScalar::Bytea(vec![1])),
+            Value::Scalar(PgScalar::Text("a%".into())),
+            Value::List(vec![Value::Scalar(PgScalar::Int(10))]),
+            Value::Scalar(PgScalar::Int(25)),
+            Value::Scalar(PgScalar::Int(5)),
+        ],
+    );
+    assert!(flt.sql.contains(">= CAST($1 AS BIGINT)"), "{}", flt.sql);
+    assert!(flt.sql.contains("= CAST($2 AS BIGINT)"), "{}", flt.sql);
+    assert!(flt.sql.contains(">= CAST($3 AS DOUBLE PRECISION)"), "{}", flt.sql);
+    assert!(flt.sql.contains("= CAST($4 AS BOOLEAN)"), "{}", flt.sql);
+    assert!(flt.sql.contains("= CAST($5 AS BYTEA)"), "{}", flt.sql);
+    assert!(flt.sql.contains("ILIKE ($6))"), "{}", flt.sql);
+    assert!(!flt.sql.contains("CAST($6 AS"), "{}", flt.sql);
+    assert!(flt.sql.contains("= ANY(CAST($7 AS BIGINT[]))"), "{}", flt.sql);
+    assert!(flt.sql.contains("OFFSET 5"), "{}", flt.sql);
+    assert!(flt.sql.contains("LIMIT 25"), "{}", flt.sql);
+    assert_eq!(flt.param_bindings.len(), 7);
+
+    // Maybe<T> (both NULL and non-NULL values) and explicit cast(param, target).
+    let mc_args_sets = [
+        vec![
+            Value::Unknown,
+            Value::Unknown,
+            Value::Unknown,
+            Value::Unknown,
+            Value::Unknown,
+            Value::Scalar(PgScalar::Int(7)),
+            Value::Scalar(PgScalar::Bytea(vec![0x01])),
+            Value::Scalar(PgScalar::Text("ok".into())),
+        ],
+        vec![
+            Value::Scalar(PgScalar::Int(9)),
+            Value::Scalar(PgScalar::Bool(true)),
+            Value::Scalar(PgScalar::Float8(1.25)),
+            Value::Scalar(PgScalar::Bytea(vec![0x02])),
+            Value::Scalar(PgScalar::Text("present".into())),
+            Value::Scalar(PgScalar::Int(7)),
+            Value::Scalar(PgScalar::Bytea(vec![0x01])),
+            Value::Scalar(PgScalar::Text("ok".into())),
+        ],
+    ];
+    for args in mc_args_sets {
+        let mc = lower_query_ok(&module, "select_maybe_and_cast", args);
+        assert!(mc.sql.contains("CAST($1 AS BOOLEAN) AS \"mb\""), "{}", mc.sql);
+        assert!(mc.sql.contains("CAST($2 AS DOUBLE PRECISION) AS \"mf\""), "{}", mc.sql);
+        assert!(mc.sql.contains("CAST($3 AS BIGINT) AS \"mn\""), "{}", mc.sql);
+        assert!(mc.sql.contains("CAST($4 AS BYTEA) AS \"mraw\""), "{}", mc.sql);
+        assert!(mc.sql.contains("CAST($5 AS TEXT) AS \"ms\""), "{}", mc.sql);
+        assert!(
+            mc.sql.contains("CAST((CAST($6 AS BIGINT)) AS TEXT) AS \"n_txt\""),
+            "{}",
+            mc.sql
+        );
+        assert!(
+            mc.sql.contains("CAST((CAST($7 AS BYTEA)) AS TEXT) AS \"raw_txt\""),
+            "{}",
+            mc.sql
+        );
+        assert!(mc.sql.contains("CAST(($8) AS TEXT) AS \"s_txt\""), "{}", mc.sql);
+    }
+
+    // INSERT, ON CONFLICT DO UPDATE, and RETURNING with non-text and text params.
+    let ups = lower_mod_ok(
+        &module,
+        "upsert_and_return",
+        vec![
+            Value::Scalar(PgScalar::Int(1)),
+            Value::Scalar(PgScalar::Int(2)),
+            Value::Scalar(PgScalar::Float8(1.5)),
+            Value::Scalar(PgScalar::Bool(true)),
+            Value::Scalar(PgScalar::Bytea(vec![0xaa])),
+            Value::Scalar(PgScalar::Text("widget".into())),
+            Value::Unknown,
+            Value::Scalar(PgScalar::Int(99)),
+        ],
+        Some(&cat),
+    )
+    .unwrap();
+    assert!(
+        ups.sql.contains(
+            "VALUES (CAST($1 AS BIGINT), CAST($2 AS BIGINT), CAST($3 AS DOUBLE PRECISION), CAST($4 AS BOOLEAN), CAST($5 AS BYTEA), $6, CAST($7 AS TEXT))"
+        ),
+        "{}",
+        ups.sql
+    );
+    assert!(ups.sql.contains("\"active\" = CAST($8 AS BOOLEAN)"), "{}", ups.sql);
+    assert!(ups.sql.contains("\"small\" = (\"excluded\".\"small\" + CAST($9 AS BIGINT))"), "{}", ups.sql);
+    assert!(ups.sql.contains("$10 AS \"label\""), "{}", ups.sql);
+    assert!(!ups.sql.contains("CAST($10 AS"), "{}", ups.sql);
+    assert!(ups.sql.contains("CAST($11 AS BIGINT) AS \"tag\""), "{}", ups.sql);
 }
