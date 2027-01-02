@@ -954,6 +954,8 @@ for raw in sys.stdin:
                 "framed_ranking_windows": False,
             },
         }
+    elif method == "can_cast":
+        result = True
     elif method == "load_ddl":
         result = {
             "format_version": 0,

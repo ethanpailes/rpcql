@@ -30,7 +30,9 @@ impl AstBudget {
             | ScalarIrKind::IsUnknown(expr)
             | ScalarIrKind::Cast { expr, .. }
             | ScalarIrKind::InCapture { expr, .. }
-            | ScalarIrKind::InParam { expr, .. } => self.count_scalar(expr),
+            | ScalarIrKind::InParam { expr, .. }
+            | ScalarIrKind::TupleIndex { expr, .. }
+            | ScalarIrKind::Field { expr, .. } => self.count_scalar(expr),
             ScalarIrKind::Binary { left, right, .. } => {
                 self.count_scalar(left)?;
                 self.count_scalar(right)
@@ -53,7 +55,8 @@ impl AstBudget {
             }
             ScalarIrKind::HostCall { args, .. }
             | ScalarIrKind::CallbackCall { args, .. }
-            | ScalarIrKind::WindowCall { args, .. } => {
+            | ScalarIrKind::WindowCall { args, .. }
+            | ScalarIrKind::Tuple(args) => {
                 for a in args {
                     self.count_scalar(a)?;
                 }
@@ -87,20 +90,83 @@ pub fn inline_callback(
     let mut subst = HashMap::new();
     match &cb.param {
         QueryParamIr::Wildcard => {}
-        QueryParamIr::Row(rid) => {
-            if let Some(arg) = args.into_iter().next() {
-                subst.insert(*rid, arg);
+        QueryParamIr::Row(rid) => match args.len() {
+            0 => {}
+            1 => {
+                subst.insert(*rid, args.into_iter().next().unwrap());
             }
-        }
+            _ => {
+                let ty = rpcql_core::Type::Tuple(args.iter().map(|a| a.ty.clone()).collect());
+                subst.insert(
+                    *rid,
+                    ScalarIr {
+                        kind: ScalarIrKind::Tuple(args),
+                        ty,
+                    },
+                );
+            }
+        },
         QueryParamIr::Tuple(rids) => {
-            if rids.len() != args.len() {
+            let unpacked = if rids.len() == args.len() {
+                args
+            } else if args.len() == 1 {
+                let arg = args.into_iter().next().unwrap();
+                match &arg.kind {
+                    ScalarIrKind::Tuple(elems) if elems.len() == rids.len() => {
+                        let ScalarIrKind::Tuple(elems) = arg.kind else {
+                            unreachable!()
+                        };
+                        elems
+                    }
+                    _ => match &arg.ty {
+                        rpcql_core::Type::Tuple(elem_tys) if elem_tys.len() == rids.len() => {
+                            elem_tys
+                                .iter()
+                                .enumerate()
+                                .map(|(index, ety)| ScalarIr {
+                                    kind: ScalarIrKind::TupleIndex {
+                                        expr: Box::new(arg.clone()),
+                                        index,
+                                    },
+                                    ty: ety.clone(),
+                                })
+                                .collect()
+                        }
+                        rpcql_core::Type::TypeParam { .. }
+                            if matches!(
+                                arg.kind,
+                                ScalarIrKind::Row(_) | ScalarIrKind::TupleIndex { .. }
+                            ) =>
+                        {
+                            (0..rids.len())
+                                .map(|index| ScalarIr {
+                                    kind: ScalarIrKind::TupleIndex {
+                                        expr: Box::new(arg.clone()),
+                                        index,
+                                    },
+                                    ty: rpcql_core::Type::TypeParam {
+                                        index: u32::MAX,
+                                        name: format!("_t{index}"),
+                                    },
+                                })
+                                .collect()
+                        }
+                        _ => {
+                            return Err(RuntimeError::InternalTypeError(format!(
+                                "callback expected {} argument(s), found 1",
+                                rids.len()
+                            )));
+                        }
+                    },
+                }
+            } else {
                 return Err(RuntimeError::InternalTypeError(format!(
                     "callback expected {} argument(s), found {}",
                     rids.len(),
                     args.len()
                 )));
-            }
-            for (rid, arg) in rids.iter().zip(args.into_iter()) {
+            };
+            for (rid, arg) in rids.iter().zip(unpacked.into_iter()) {
                 subst.insert(*rid, arg);
             }
         }
@@ -222,6 +288,34 @@ pub fn subst_scalar(
             removes: removes.clone(),
             renames: renames.clone(),
         },
+        ScalarIrKind::Tuple(elems) => ScalarIrKind::Tuple(
+            elems
+                .iter()
+                .map(|e| subst_scalar(e, subst, budget))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        ScalarIrKind::TupleIndex { expr, index } => {
+            let inner = subst_scalar(expr, subst, budget)?;
+            match inner.kind {
+                ScalarIrKind::Tuple(mut elems) if *index < elems.len() => {
+                    return Ok(elems.swap_remove(*index));
+                }
+                ScalarIrKind::Tuple(elems) => {
+                    return Err(RuntimeError::InternalTypeError(format!(
+                        "tuple index {index} out of bounds for tuple of length {}",
+                        elems.len()
+                    )));
+                }
+                _ => ScalarIrKind::TupleIndex {
+                    expr: Box::new(inner),
+                    index: *index,
+                },
+            }
+        }
+        ScalarIrKind::Field { expr, field } => {
+            let inner = subst_scalar(expr, subst, budget)?;
+            return project_field(&inner, field, &s.ty, budget);
+        }
     };
     Ok(ScalarIr {
         kind,
@@ -253,7 +347,7 @@ pub fn normalize_record_scalar(
 }
 
 /// Projects `.field` out of a substituted record `ScalarIr`.
-fn project_field(
+pub(crate) fn project_field(
     base: &ScalarIr,
     field: &str,
     fallback_ty: &rpcql_core::Type,
@@ -336,6 +430,16 @@ fn project_field(
                     else_expr: Box::new(else_p),
                 },
                 ty,
+            })
+        }
+        ScalarIrKind::TupleIndex { .. } | ScalarIrKind::Field { .. } => {
+            budget.charge(1)?;
+            Ok(ScalarIr {
+                kind: ScalarIrKind::Field {
+                    expr: Box::new(base.clone()),
+                    field: field.to_string(),
+                },
+                ty: fallback_ty.clone(),
             })
         }
         _ => Err(RuntimeError::InternalTypeError(format!(

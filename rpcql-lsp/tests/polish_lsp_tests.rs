@@ -1356,7 +1356,7 @@ fn completion_double_colon_and_general_scope() {
         "CREATE TABLE users (id BIGINT PRIMARY KEY);\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n",
     );
     let src = "\
-import schema::*;
+import schema::users; import schema::orders;
 
 enum Dir { North, South }
 
@@ -1380,7 +1380,7 @@ fn f(before: int) {
     let enum_items = completion_labels(features::completion(doc, pos_of(src, "Dir::;", 5)));
     assert_eq!(enum_items, vec!["North", "South"]);
 
-    // General completion includes `before`, wildcard-imported tables, postgres `uuid`, `cast`, `suite`, `First`, `One`,
+    // General completion includes `before`, explicitly imported tables, postgres `uuid`, `cast`, `suite`, `First`, `One`,
     // and excludes `after` (declared later) and `North` (enum variant).
     let general = completion_labels(features::completion(doc, pos_of(src, "let _g =", 8)));
     for expected in ["before", "users", "orders", "uuid", "cast", "assert_eq", "suite", "First", "One"] {
@@ -1423,7 +1423,7 @@ CREATE TABLE sessions (
     let proj = sqlite_project("goto_ddl", ddl);
     let schema_uri = path_to_uri(&proj.path("schema.sql")).unwrap();
     let src = "\
-import schema::*;
+import schema::users; import schema::sessions;
 
 type Email = text;
 struct Account { addr: Email }
@@ -1457,7 +1457,7 @@ query find_email() {
     assert_eq!(loc_sessions.uri, schema_uri);
     assert_eq!(loc_sessions.range.start.line, 8);
 
-    // DDL columns via wildcard import, including quoted constraint-keyword column name.
+    // DDL columns via explicit import, including quoted constraint-keyword column name.
     let loc_email = goto("u.email !=", 3);
     assert_eq!(loc_email.uri, schema_uri);
     assert_eq!(loc_email.range.start.line, 4);
@@ -1655,7 +1655,6 @@ fn document_symbols_all_items_suite_tree_and_folding_ranges() {
     );
     let src = "\
 import schema::users;
-import schema::*;
 import common::Filter;
 import common::Filter as UF;
 
@@ -1706,7 +1705,6 @@ suite my_suite {
         names_and_kinds,
         vec![
             ("schema::users", SymbolKind::NAMESPACE),
-            ("schema::*", SymbolKind::NAMESPACE),
             ("common::Filter", SymbolKind::NAMESPACE),
             ("common::Filter as UF", SymbolKind::NAMESPACE),
             ("Id", SymbolKind::TYPE_PARAMETER),
@@ -1719,13 +1717,13 @@ suite my_suite {
         ]
     );
 
-    let user_children: Vec<&str> = syms[5].children.as_ref().unwrap().iter().map(|c| c.name.as_str()).collect();
+    let user_children: Vec<&str> = syms[4].children.as_ref().unwrap().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(user_children, vec!["id", "name"]);
 
-    let role_children: Vec<&str> = syms[6].children.as_ref().unwrap().iter().map(|c| c.name.as_str()).collect();
+    let role_children: Vec<&str> = syms[5].children.as_ref().unwrap().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(role_children, vec!["Admin", "Guest", "Custom"]);
 
-    let suite_sym = &syms[10];
+    let suite_sym = &syms[9];
     assert_eq!(suite_sym.detail.as_deref(), Some("suite"));
     let suite_children: Vec<(&str, SymbolKind, Option<&str>)> = suite_sym
         .children
@@ -1748,7 +1746,7 @@ suite my_suite {
     let folds = features::folding_ranges(doc);
     assert!(folds.iter().all(|f| f.end_line > f.start_line));
     assert_eq!(folds.iter().filter(|f| f.kind == Some(FoldingRangeKind::Region)).count(), 6);
-    assert!(!folds.iter().any(|f| f.start_line == 5));
+    assert!(!folds.iter().any(|f| f.start_line == 4));
 }
 
 #[test]

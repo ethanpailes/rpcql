@@ -262,9 +262,43 @@ enum ValueEntry {
 struct Scope {
     values: HashMap<String, ValueEntry>,
     explicit_tables: HashSet<String>,
-    wildcard_schema: bool,
     /// Marks the boundary of a `fn` / `query` / `script_lambda` for capture tracking.
     is_fn_boundary: bool,
+}
+
+enum PendingOp {
+    Un {
+        op: UnOp,
+        operand: InfType,
+        ret: Option<InfType>,
+        span: Span,
+    },
+    Bin {
+        op: BinOp,
+        left: InfType,
+        right: InfType,
+        ret: Option<InfType>,
+        span: Span,
+    },
+    In {
+        lhs: InfType,
+        elem: InfType,
+        ret: InfType,
+        span: Span,
+    },
+    Cast {
+        src: InfType,
+        target: ScalarType,
+        ret: InfType,
+        span: Span,
+    },
+    HostCall {
+        args: Vec<(InfType, Span)>,
+        params: Vec<InfType>,
+        ret_base: InfType,
+        ret: InfType,
+        span: Span,
+    },
 }
 
 #[derive(Clone)]
@@ -380,11 +414,14 @@ struct Checker<'a, D: Dialect + ?Sized> {
     next_row_id: u32,
     var_spans: HashMap<u32, Span>,
     fn_captures: Vec<Vec<LocalId>>,
-    /// Deferred record field accesses on still-unresolved `InfType::Var` row params.
+    /// Deferred tuple-element projections and record field accesses on unresolved `InfType::Var`s.
+    pending_tuple_checks: Vec<(InfType, usize, Span, InfType)>,
     pending_field_checks: Vec<(InfType, Ident, InfType)>,
-    pending_unop_checks: Vec<(UnOp, InfType, Span)>,
-    pending_binop_checks: Vec<(BinOp, InfType, InfType, Span)>,
+    deferred_field_vars: HashSet<u32>,
+    pending_op_checks: Vec<PendingOp>,
+    pending_bool3_checks: Vec<(InfType, Span, String)>,
     pending_capture_checks: Vec<(InfType, Span)>,
+    resolving_pending_ops: bool,
 
     /// Optional semantic side-table (populated only while checking `collect_semantics_for`).
     semantics: Option<SemanticIndex>,
@@ -465,10 +502,13 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             next_row_id: 0,
             var_spans: HashMap::new(),
             fn_captures: Vec::new(),
+            pending_tuple_checks: Vec::new(),
             pending_field_checks: Vec::new(),
-            pending_unop_checks: Vec::new(),
-            pending_binop_checks: Vec::new(),
+            deferred_field_vars: HashSet::new(),
+            pending_op_checks: Vec::new(),
+            pending_bool3_checks: Vec::new(),
             pending_capture_checks: Vec::new(),
+            resolving_pending_ops: false,
             semantics: None,
             struct_spans: HashMap::new(),
             struct_modules: HashMap::new(),
@@ -1167,10 +1207,14 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             }
             ScalarIrKind::HostCall { args, .. }
             | ScalarIrKind::CallbackCall { args, .. }
-            | ScalarIrKind::WindowCall { args, .. } => {
+            | ScalarIrKind::WindowCall { args, .. }
+            | ScalarIrKind::Tuple(args) => {
                 for a in args {
                     self.finalize_scalar(a, span);
                 }
+            }
+            ScalarIrKind::TupleIndex { expr, .. } | ScalarIrKind::Field { expr, .. } => {
+                self.finalize_scalar(expr, span);
             }
             ScalarIrKind::Agg { arg: Some(a), .. } => self.finalize_scalar(a, span),
             ScalarIrKind::Agg { arg: None, .. } => {}
@@ -1425,10 +1469,13 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         self.modifications.clear();
         self.modify_decls.clear();
         self.scopes = vec![Scope::default()];
+        self.pending_tuple_checks.clear();
         self.pending_field_checks.clear();
-        self.pending_unop_checks.clear();
-        self.pending_binop_checks.clear();
+        self.deferred_field_vars.clear();
+        self.pending_op_checks.clear();
+        self.pending_bool3_checks.clear();
         self.pending_capture_checks.clear();
+        self.resolving_pending_ops = false;
         self.pending_struct_decls.clear();
         self.pending_enum_decls.clear();
         self.pending_fn_decls.clear();
@@ -1804,6 +1851,48 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             mod_ret_tys.push((ret_ty, md.span));
         }
 
+        // Resolve deferred tuple indexing before deferred record field accesses (e.g. `x.0.id`).
+        let pending_tuples = std::mem::take(&mut self.pending_tuple_checks);
+        for (tuple_ty, index, ispan, elem_ty) in pending_tuples {
+            let resolved = self.tctx.deep_resolve(&tuple_ty);
+            match resolved {
+                InfType::Tuple(ts) if index < ts.len() => {
+                    if let Err(msg) = self.tctx.unify(&elem_ty, &ts[index]) {
+                        self.error(ispan, msg);
+                    }
+                }
+                InfType::Tuple(_) => {
+                    self.error(
+                        ispan,
+                        format!(
+                            "invalid tuple index {index} on `{}`",
+                            self.tctx.fmt(&tuple_ty)
+                        ),
+                    );
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+                InfType::Var(_) => {
+                    self.error(
+                        ispan,
+                        format!(
+                            "cannot infer tuple type for index `.{index}`; add a type annotation on the callback parameter"
+                        ),
+                    );
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+                InfType::Error => {
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+                _ => {
+                    self.error(
+                        ispan,
+                        "tuple indexing inside a query expression requires a tuple row parameter or captured script tuple",
+                    );
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+            }
+        }
+
         // Resolve deferred record field accesses now that call sites have unified callback params.
         let pending = std::mem::take(&mut self.pending_field_checks);
         for (row_ty, field, field_ty) in pending {
@@ -1817,6 +1906,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     }
                     None => {
                         self.error(field.span, format!("unknown field `{}` on record", field.node));
+                        let _ = self.tctx.unify(&field_ty, &InfType::Error);
                     }
                 },
                 InfType::Var(_) => {
@@ -1827,35 +1917,59 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                             field.node
                         ),
                     );
+                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
                 }
-                InfType::Error => {}
+                InfType::Error => {
+                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
+                }
                 other => {
                     self.error(
                         field.span,
                         format!("field access `.{}` requires a record, found `{}`", field.node, self.tctx.fmt(&other)),
                     );
+                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
                 }
             }
         }
 
-        // Re-check deferred unary/binary operator and capture constraints now that vars are resolved.
-        let pending_unops = std::mem::take(&mut self.pending_unop_checks);
-        for (op, ty, span) in pending_unops {
-            let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
-            if !matches!(inner, InfType::Var(_) | InfType::Error) {
-                let _ = self.check_unop(op, &inner, span);
+        // Re-check deferred unary/binary/`in` operator constraints in insertion order,
+        // repeating while any deferred field/op variable resolves.
+        self.resolving_pending_ops = true;
+        let mut remaining_ops = std::mem::take(&mut self.pending_op_checks);
+        while !remaining_ops.is_empty() {
+            let mut next_ops = Vec::new();
+            let mut progressed = false;
+            for item in remaining_ops {
+                let waiting = match &item {
+                    PendingOp::Un { operand, .. } => self.is_deferred_var(operand),
+                    PendingOp::Bin { left, right, .. } => {
+                        self.is_deferred_var(left) || self.is_deferred_var(right)
+                    }
+                    PendingOp::In { lhs, elem, .. } => {
+                        self.is_deferred_var(lhs) || self.is_deferred_var(elem)
+                    }
+                    PendingOp::Cast { src, .. } => self.is_deferred_var(src),
+                    PendingOp::HostCall { args, .. } => {
+                        args.iter().any(|(ty, _)| self.is_deferred_var(ty))
+                    }
+                };
+                if waiting {
+                    next_ops.push(item);
+                    continue;
+                }
+                progressed = true;
+                self.run_pending_op(item);
             }
-        }
-        let pending_binops = std::mem::take(&mut self.pending_binop_checks);
-        for (op, l, r, span) in pending_binops {
-            let (_, li) = unwrap_inf_maybe(&mut self.tctx, &l);
-            let (_, ri) = unwrap_inf_maybe(&mut self.tctx, &r);
-            if !matches!(li, InfType::Var(_) | InfType::Error)
-                && !matches!(ri, InfType::Var(_) | InfType::Error)
-            {
-                let _ = self.check_binop(op, &li, &ri, span);
+            if !progressed {
+                for item in next_ops {
+                    self.run_pending_op(item);
+                }
+                break;
             }
+            remaining_ops = next_ops;
         }
+        self.resolving_pending_ops = false;
+
         let pending_caps = std::mem::take(&mut self.pending_capture_checks);
         for (ty, span) in pending_caps {
             let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
@@ -1867,6 +1981,17 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         self.tctx.fmt(&ty)
                     ),
                 );
+            }
+        }
+
+        let pending_bool3 = std::mem::take(&mut self.pending_bool3_checks);
+        for (ty, span, prefix) in pending_bool3 {
+            let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
+            if !matches!(inner, InfType::Scalar(ref s) if s.as_str() == "bool")
+                && !matches!(inner, InfType::Error)
+                && self.tctx.unify(&inner, &InfType::bool()).is_err()
+            {
+                self.error(span, format!("{prefix}, found `{}`", self.tctx.fmt(&ty)));
             }
         }
 
@@ -2386,6 +2511,16 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     .insert(name.node.clone());
                 if !inserted {
                     self.error(*span, format!("duplicate import of table `{}` in this scope", name.node));
+                } else if let Some(tv) = top_values.as_deref_mut()
+                    && !tv.insert(name.node.clone())
+                {
+                    self.error(
+                        *span,
+                        format!(
+                            "duplicate top-level value `{}` (imported table collides with an existing declaration)",
+                            name.node
+                        ),
+                    );
                 }
                 if let Some(sem) = &mut self.semantics {
                     let doc = self.catalog.get(&name.node).and_then(|t| t.doc.clone());
@@ -2406,9 +2541,6 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     .unwrap()
                     .values
                     .insert(name.node.clone(), ValueEntry::Table(name.node.clone()));
-            }
-            ast::ImportDecl::SchemaWildcard { .. } => {
-                self.scopes.last_mut().unwrap().wildcard_schema = true;
             }
             ast::ImportDecl::ModuleOrSymbol { path, alias, span } => {
                 if !is_top_level {
@@ -2534,6 +2666,17 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                             return;
                         }
                         if let Some(q) = exports.queries.iter().find(|q| &q.name == sym_name) {
+                            if let Some(tv) = top_values.as_deref_mut()
+                                && !tv.insert(local_name.clone())
+                            {
+                                self.error(
+                                    *span,
+                                    format!(
+                                        "duplicate top-level value `{local_name}` imported from `{}`",
+                                        parent.join("::")
+                                    ),
+                                );
+                            }
                             if let Some(sem) = &mut self.semantics {
                                 let sym = Symbol {
                                     name: sym_name.clone(),
@@ -2557,6 +2700,17 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                             return;
                         }
                         if let Some(m) = exports.modifications.iter().find(|m| &m.name == sym_name) {
+                            if let Some(tv) = top_values.as_deref_mut()
+                                && !tv.insert(local_name.clone())
+                            {
+                                self.error(
+                                    *span,
+                                    format!(
+                                        "duplicate top-level value `{local_name}` imported from `{}`",
+                                        parent.join("::")
+                                    ),
+                                );
+                            }
                             if let Some(sem) = &mut self.semantics {
                                 let sym = Symbol {
                                     name: sym_name.clone(),
@@ -3433,8 +3587,120 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         None
     }
 
-    fn has_wildcard_schema(&self) -> bool {
-        self.scopes.iter().any(|s| s.wildcard_schema)
+    fn is_deferred_var(&mut self, ty: &InfType) -> bool {
+        matches!(self.tctx.resolve(ty), InfType::Var(id) if self.deferred_field_vars.contains(&id))
+    }
+
+    fn fresh_deferred_var(&mut self) -> InfType {
+        let v = self.tctx.fresh_var();
+        if let InfType::Var(id) = &v {
+            self.deferred_field_vars.insert(*id);
+        }
+        v
+    }
+
+    fn run_pending_op(&mut self, item: PendingOp) {
+        match item {
+            PendingOp::Un {
+                op,
+                operand,
+                ret,
+                span,
+            } => {
+                let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &operand);
+                if let Some(ret) = ret {
+                    let out = if matches!(inner, InfType::Var(_) | InfType::Error) {
+                        InfType::Error
+                    } else {
+                        self.check_unop(op, &operand, span)
+                    };
+                    if let Err(msg) = self.tctx.unify(&ret, &out) {
+                        self.error(span, msg);
+                    }
+                } else if !matches!(inner, InfType::Var(_) | InfType::Error) {
+                    let _ = self.check_unop(op, &inner, span);
+                }
+            }
+            PendingOp::Bin {
+                op,
+                left,
+                right,
+                ret,
+                span,
+            } => {
+                let (_, li) = unwrap_inf_maybe(&mut self.tctx, &left);
+                let (_, ri) = unwrap_inf_maybe(&mut self.tctx, &right);
+                if let Some(ret) = ret {
+                    let out = if matches!(li, InfType::Error) || matches!(ri, InfType::Error) {
+                        InfType::Error
+                    } else if matches!(li, InfType::Var(_)) && matches!(ri, InfType::Var(_)) {
+                        InfType::Error
+                    } else {
+                        self.check_binop(op, &left, &right, span)
+                    };
+                    if let Err(msg) = self.tctx.unify(&ret, &out) {
+                        self.error(span, msg);
+                    }
+                } else if !matches!(li, InfType::Var(_) | InfType::Error)
+                    && !matches!(ri, InfType::Var(_) | InfType::Error)
+                {
+                    let _ = self.check_binop(op, &li, &ri, span);
+                }
+            }
+            PendingOp::In {
+                lhs,
+                elem,
+                ret,
+                span,
+            } => {
+                let (_, li) = unwrap_inf_maybe(&mut self.tctx, &lhs);
+                let (_, ei) = unwrap_inf_maybe(&mut self.tctx, &elem);
+                let out = if matches!(li, InfType::Error) || matches!(ei, InfType::Error) {
+                    InfType::Error
+                } else {
+                    self.check_in_types(&lhs, &elem, span)
+                };
+                if let Err(msg) = self.tctx.unify(&ret, &out) {
+                    self.error(span, msg);
+                }
+            }
+            PendingOp::Cast {
+                src,
+                target,
+                ret,
+                span,
+            } => {
+                let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &src);
+                let out = if matches!(inner, InfType::Var(_) | InfType::Error) {
+                    InfType::Error
+                } else {
+                    self.finish_cast_type(&src, &target, span)
+                };
+                if let Err(msg) = self.tctx.unify(&ret, &out) {
+                    self.error(span, msg);
+                }
+            }
+            PendingOp::HostCall {
+                args,
+                params,
+                ret_base,
+                ret,
+                span,
+            } => {
+                let skip = args.iter().any(|(ty, _)| {
+                    let (_, inner) = unwrap_inf_maybe(&mut self.tctx, ty);
+                    matches!(inner, InfType::Error) || self.is_deferred_var(&inner)
+                });
+                let out = if skip {
+                    InfType::Error
+                } else {
+                    self.check_host_call_types(&args, &params, &ret_base, span)
+                };
+                if let Err(msg) = self.tctx.unify(&ret, &out) {
+                    self.error(span, msg);
+                }
+            }
+        }
     }
 
     fn note_lambda_capture(&mut self, scope_idx: usize, local: LocalId) {
@@ -4574,26 +4840,6 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         }
                         return self.make_expr(ExprIrKind::Builtin(builtin), ty, span);
                     }
-                    if self.has_wildcard_schema() {
-                        if let Some(ts) = self.catalog.get(name) {
-                            let row = ts.record_type();
-                            let ty = InfType::rel(InfType::from_core(&Type::Record(row)));
-                            if let Some(sem) = &mut self.semantics {
-                                sem.record_resolution(
-                                    ident.span,
-                                    Symbol {
-                                        name: name.clone(),
-                                        kind: SymbolKind::Table,
-                                        def_span: None,
-                                        owner: None,
-                                        doc: ts.doc.clone(),
-                                        module: None,
-                                    },
-                                );
-                            }
-                            return self.make_expr(ExprIrKind::Table(name.clone()), ty, span);
-                        }
-                    }
                     self.error(ident.span, format!("unknown identifier `{name}`"));
                     self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
                 }
@@ -5429,26 +5675,6 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
     }
 
     fn resolve_cast_target(&mut self, path: &ast::TypePath, span: Span) -> Option<ScalarType> {
-        if path.is_single() {
-            let ident = path.first();
-            let name = ident.node.as_str();
-            if self.dialect.is_scalar(name) {
-                if let Some(sem) = &mut self.semantics {
-                    sem.record_resolution(
-                        ident.span,
-                        Symbol {
-                            name: ident.node.clone(),
-                            kind: SymbolKind::ScalarType,
-                            def_span: None,
-                            owner: None,
-                            doc: None,
-                            module: None,
-                        },
-                    );
-                }
-                return Some(ScalarType::new(name));
-            }
-        }
         if matches!(
             self.resolve_type_path(path),
             Some(TypeEntry::Alias(_) | TypeEntry::ResolvedAlias(_))
@@ -5478,6 +5704,26 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
             }
         }
+        if path.is_single() {
+            let ident = path.first();
+            let name = ident.node.as_str();
+            if self.dialect.is_scalar(name) {
+                if let Some(sem) = &mut self.semantics {
+                    sem.record_resolution(
+                        ident.span,
+                        Symbol {
+                            name: ident.node.clone(),
+                            kind: SymbolKind::ScalarType,
+                            def_span: None,
+                            owner: None,
+                            doc: None,
+                            module: None,
+                        },
+                    );
+                }
+                return Some(ScalarType::new(name));
+            }
+        }
         self.error(
             span,
             format!(
@@ -5495,7 +5741,18 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         target: &ScalarType,
         span: Span,
     ) -> InfType {
-        let (is_maybe, inner) = unwrap_inf_maybe(&mut self.tctx, src_ty);
+        let r = self.tctx.resolve(src_ty);
+        if !self.resolving_pending_ops && self.is_deferred_var(&r) {
+            let ret = self.fresh_deferred_var();
+            self.pending_op_checks.push(PendingOp::Cast {
+                src: r,
+                target: target.clone(),
+                ret: ret.clone(),
+                span,
+            });
+            return ret;
+        }
+        let (is_maybe, inner) = unwrap_inf_maybe(&mut self.tctx, &r);
         let resolved = self.tctx.resolve(&inner);
         match resolved {
             InfType::Scalar(from) => {
@@ -5668,6 +5925,16 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
 
     fn check_unop(&mut self, op: UnOp, ty: &InfType, span: Span) -> InfType {
         let r = self.tctx.resolve(ty);
+        if !self.resolving_pending_ops && self.is_deferred_var(&r) {
+            let ret = self.fresh_deferred_var();
+            self.pending_op_checks.push(PendingOp::Un {
+                op,
+                operand: r,
+                ret: Some(ret.clone()),
+                span,
+            });
+            return ret;
+        }
         let (is_maybe, inner) = match r {
             InfType::Maybe(i) => (true, self.tctx.resolve(&i)),
             other => (false, other),
@@ -5687,7 +5954,14 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
             },
             (UnOp::Neg, InfType::Var(_)) => {
-                self.pending_unop_checks.push((op, inner.clone(), span));
+                if !self.resolving_pending_ops {
+                    self.pending_op_checks.push(PendingOp::Un {
+                        op,
+                        operand: inner.clone(),
+                        ret: None,
+                        span,
+                    });
+                }
                 inner.clone()
             }
             _ => {
@@ -5707,6 +5981,20 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         let r = self.tctx.resolve(right);
         if matches!(l, InfType::Error) || matches!(r, InfType::Error) {
             return InfType::Error;
+        }
+        if !self.resolving_pending_ops
+            && op != BinOp::In
+            && (self.is_deferred_var(&l) || self.is_deferred_var(&r))
+        {
+            let ret = self.fresh_deferred_var();
+            self.pending_op_checks.push(PendingOp::Bin {
+                op,
+                left: l,
+                right: r,
+                ret: Some(ret.clone()),
+                span,
+            });
+            return ret;
         }
         if op == BinOp::Coalesce {
             return match (&l, &r) {
@@ -5785,8 +6073,15 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     self.error(span, format!("type `{sc}` is not orderable with `{op}`"));
                 }
             } else if matches!(s, InfType::Var(_)) {
-                self.pending_binop_checks
-                    .push((op, li.clone(), ri.clone(), span));
+                if !self.resolving_pending_ops {
+                    self.pending_op_checks.push(PendingOp::Bin {
+                        op,
+                        left: li.clone(),
+                        right: ri.clone(),
+                        ret: None,
+                        span,
+                    });
+                }
             } else if matches!(s, InfType::Ptr(_)) && op.is_ordering() {
                 self.error(span, format!("pointers do not support ordering `{op}`"));
             } else if op.is_ordering() && !matches!(s, InfType::Error | InfType::TypeParam { .. }) {
@@ -5815,8 +6110,15 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     }
                 }
                 (InfType::Var(_), _) | (_, InfType::Var(_)) => {
-                    self.pending_binop_checks
-                        .push((op, li.clone(), ri.clone(), span));
+                    if !self.resolving_pending_ops {
+                        self.pending_op_checks.push(PendingOp::Bin {
+                            op,
+                            left: li.clone(),
+                            right: ri.clone(),
+                            ret: None,
+                            span,
+                        });
+                    }
                     li
                 }
                 _ => {
@@ -5843,6 +6145,17 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
     }
 
     fn check_in_types(&mut self, lhs: &InfType, elem: &InfType, span: Span) -> InfType {
+        if !self.resolving_pending_ops && (self.is_deferred_var(lhs) || self.is_deferred_var(elem))
+        {
+            let ret = self.fresh_deferred_var();
+            self.pending_op_checks.push(PendingOp::In {
+                lhs: self.tctx.resolve(lhs),
+                elem: self.tctx.resolve(elem),
+                ret: ret.clone(),
+                span,
+            });
+            return ret;
+        }
         let (lm, li) = unwrap_inf_maybe(&mut self.tctx, lhs);
         let (em, ei) = unwrap_inf_maybe(&mut self.tctx, elem);
         if self.tctx.unify(&li, &ei).is_err() {
@@ -5870,6 +6183,48 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             InfType::maybe(InfType::bool())
         } else {
             InfType::bool()
+        }
+    }
+
+    fn check_host_call_types(
+        &mut self,
+        args: &[(InfType, Span)],
+        params: &[InfType],
+        ret_base: &InfType,
+        span: Span,
+    ) -> InfType {
+        if !self.resolving_pending_ops && args.iter().any(|(ty, _)| self.is_deferred_var(ty)) {
+            let ret = self.fresh_deferred_var();
+            self.pending_op_checks.push(PendingOp::HostCall {
+                args: args
+                    .iter()
+                    .map(|(ty, sp)| (self.tctx.resolve(ty), *sp))
+                    .collect(),
+                params: params.to_vec(),
+                ret_base: ret_base.clone(),
+                ret: ret.clone(),
+                span,
+            });
+            return ret;
+        }
+        let mut lift_maybe = false;
+        let mut had_err = false;
+        for ((aty, aspan), ipt) in args.iter().zip(params.iter()) {
+            let (am, ainner) = unwrap_inf_maybe(&mut self.tctx, aty);
+            if am && !matches!(ipt, InfType::Maybe(_)) {
+                lift_maybe = true;
+            }
+            if let Err(msg) = self.tctx.coerce(&ainner, ipt) {
+                self.error(*aspan, msg);
+                had_err = true;
+            }
+        }
+        if had_err {
+            InfType::Error
+        } else if lift_maybe {
+            InfType::maybe(ret_base.clone())
+        } else {
+            ret_base.clone()
         }
     }
 
@@ -7488,12 +7843,32 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 RelOpIr::Aggregate { .. } => Some("aggregate"),
                 RelOpIr::Window { .. } => Some("window"),
                 RelOpIr::SetOp { .. } => Some("set operations"),
+                RelOpIr::Join { kind, right, .. } => match kind {
+                    rpcql_core::JoinKind::Left if !self.dialect.capabilities().row_lock_outer_join => {
+                        Some("left_join")
+                    }
+                    rpcql_core::JoinKind::Right if !self.dialect.capabilities().row_lock_outer_join => {
+                        Some("right_join")
+                    }
+                    rpcql_core::JoinKind::Outer if !self.dialect.capabilities().row_lock_outer_join => {
+                        Some("outer_join")
+                    }
+                    rpcql_core::JoinKind::Inner
+                    | rpcql_core::JoinKind::Cross
+                    | rpcql_core::JoinKind::Left
+                    | rpcql_core::JoinKind::Right
+                    | rpcql_core::JoinKind::Outer => {
+                        self.unallowed_lock_op(base).or_else(|| self.unallowed_lock_op(right))
+                    }
+                    rpcql_core::JoinKind::Filter | rpcql_core::JoinKind::Exclude => {
+                        self.unallowed_lock_op(base)
+                    }
+                },
                 RelOpIr::Sort { .. }
                 | RelOpIr::Limit { .. }
                 | RelOpIr::Offset { .. }
                 | RelOpIr::Filter { .. }
                 | RelOpIr::Map { .. } => self.unallowed_lock_op(base),
-                _ => None,
             },
             ExprIrKind::Block(b) => b.tail.as_deref().and_then(|t| self.unallowed_lock_op(t)),
             ExprIrKind::If {
@@ -7785,7 +8160,15 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         let r = self.tctx.resolve(cb_ty);
         match r {
             InfType::Callback { ret, .. } => {
-                let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ret);
+                let (is_maybe, inner) = unwrap_inf_maybe(&mut self.tctx, &ret);
+                if !is_maybe && !self.resolving_pending_ops && self.is_deferred_var(&inner) {
+                    self.pending_bool3_checks.push((
+                        (*ret).clone(),
+                        span,
+                        format!("`{op}` predicate must return `bool` or `Maybe<bool>`"),
+                    ));
+                    return;
+                }
                 if !matches!(inner, InfType::Scalar(ref s) if s.as_str() == "bool")
                     && !matches!(inner, InfType::Error)
                     && self.tctx.unify(&inner, &InfType::bool()).is_err()
@@ -8271,7 +8654,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                                 }
                             },
                             InfType::Var(_) => {
-                                let fv = self.tctx.fresh_var();
+                                let fv = self.fresh_deferred_var();
                                 self.pending_field_checks
                                     .push((rty.clone(), field.clone(), fv.clone()));
                                 fv
@@ -8303,12 +8686,111 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         );
                     }
                 }
+                if matches!(base.kind, QExprKind::TupleAccess { .. }) {
+                    let (bir, bty) = self.check_qexpr(base, qctx, None);
+                    let rr = self.tctx.deep_resolve(&bty);
+                    if field.node.is_empty() {
+                        if let Some(sem) = &mut self.semantics {
+                            sem.record_dot_completion(field.span, rr, true);
+                        }
+                        return self.make_scalar(
+                            ScalarIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    let fty = match rr {
+                        InfType::Record(fs) => match fs.get(&field.node) {
+                            Some(t) => t.clone(),
+                            None => {
+                                self.error(
+                                    field.span,
+                                    format!("unknown field `{}` on record", field.node),
+                                );
+                                InfType::Error
+                            }
+                        },
+                        InfType::Var(_) => {
+                            let fv = self.fresh_deferred_var();
+                            self.pending_field_checks
+                                .push((bty, field.clone(), fv.clone()));
+                            fv
+                        }
+                        InfType::Error => InfType::Error,
+                        other => {
+                            self.error(
+                                field.span,
+                                format!(
+                                    "field access `.{}` requires a record, found `{}`",
+                                    field.node,
+                                    self.tctx.fmt(&other)
+                                ),
+                            );
+                            InfType::Error
+                        }
+                    };
+                    return self.make_scalar(
+                        ScalarIrKind::Field {
+                            expr: Box::new(bir),
+                            field: field.node.clone(),
+                        },
+                        fty,
+                        span,
+                    );
+                }
                 self.error(span, "field access inside a query expression must target a row parameter or captured script struct");
                 self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
             }
-            QExprKind::TupleAccess { .. } => {
-                self.error(span, "tuple indexing inside a query expression is only allowed on captured script tuples");
-                self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+            QExprKind::TupleAccess {
+                base,
+                index,
+                index_span,
+            } => {
+                let (bir, bty) = self.check_qexpr(base, qctx, None);
+                let rr = self.tctx.deep_resolve(&bty);
+                match rr {
+                    InfType::Tuple(ts) if *index < ts.len() => self.make_scalar(
+                        ScalarIrKind::TupleIndex {
+                            expr: Box::new(bir),
+                            index: *index,
+                        },
+                        ts[*index].clone(),
+                        span,
+                    ),
+                    InfType::Tuple(_) => {
+                        self.error(
+                            *index_span,
+                            format!(
+                                "invalid tuple index {index} on `{}`",
+                                self.tctx.fmt(&bty)
+                            ),
+                        );
+                        self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+                    }
+                    InfType::Var(_) => {
+                        let ev = self.fresh_deferred_var();
+                        self.pending_tuple_checks
+                            .push((bty, *index, *index_span, ev.clone()));
+                        self.make_scalar(
+                            ScalarIrKind::TupleIndex {
+                                expr: Box::new(bir),
+                                index: *index,
+                            },
+                            ev,
+                            span,
+                        )
+                    }
+                    InfType::Error => {
+                        self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+                    }
+                    _ => {
+                        self.error(
+                            span,
+                            "tuple indexing inside a query expression requires a tuple row parameter or captured script tuple",
+                        );
+                        self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span)
+                    }
+                }
             }
             QExprKind::Ascribe { expr: inner, ty } => {
                 let target = self.resolve_type_expr(ty);
@@ -8407,8 +8889,15 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 else_expr,
             } => {
                 let (cir, cty) = self.check_qexpr(cond, qctx, None);
-                let (_, cinner) = unwrap_inf_maybe(&mut self.tctx, &cty);
-                if !matches!(cinner, InfType::Scalar(ref s) if s.as_str() == "bool")
+                let (c_maybe, cinner) = unwrap_inf_maybe(&mut self.tctx, &cty);
+                if !c_maybe && !self.resolving_pending_ops && self.is_deferred_var(&cinner) {
+                    self.pending_bool3_checks.push((
+                        cty.clone(),
+                        cond.span,
+                        "`if` condition in query expression must be `bool` or `Maybe<bool>`"
+                            .to_string(),
+                    ));
+                } else if !matches!(cinner, InfType::Scalar(ref s) if s.as_str() == "bool")
                     && !matches!(cinner, InfType::Error)
                     && self.tctx.unify(&cinner, &InfType::bool()).is_err()
                 {
@@ -8852,7 +9341,15 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                             if let Err(msg) = self.tctx.unify(&oty, &InfType::int()) {
                                 self.error(args[1].span, format!("`{fname}` offset must be `int`: {msg}"));
                             }
-                            if matches!(oir.kind, ScalarIrKind::Literal(Literal::Int(n)) if n < 0) {
+                            let is_neg_lit = match &oir.kind {
+                                ScalarIrKind::Literal(Literal::Int(n)) => *n < 0,
+                                ScalarIrKind::Unary {
+                                    op: UnOp::Neg,
+                                    expr,
+                                } => matches!(expr.kind, ScalarIrKind::Literal(Literal::Int(n)) if n > 0),
+                                _ => false,
+                            };
+                            if is_neg_lit {
                                 self.error(args[1].span, format!("`{fname}` offset must be non-negative"));
                             }
                             ir_args.push(oir);
@@ -8965,12 +9462,13 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
             }
         }
-        if self.fns.contains_key(fname) || matches!(fname, "len" | "is_empty" | "append" | "concat") {
+        if self.fns.contains_key(fname) {
             self.error(name.span, format!("cannot call script function `{fname}` inside a query expression"));
             return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
         }
 
-        // Host-engine scalar function.
+        // Host-engine scalar function (checked before script-only list builtins so dialects may
+        // declare query-phase scalar functions with the same name, e.g. MySQL `concat`).
         if let Some(sig) = self.dialect.scalar_fn_sig(fname) {
             if let Some(sem) = &mut self.semantics {
                 sem.record_resolution(
@@ -8989,23 +9487,17 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 self.error(span, format!("`{fname}` expects {} argument(s), found {}", sig.params.len(), args.len()));
             }
             let mut airs = Vec::new();
-            let mut lift_maybe = false;
+            let mut checked_args = Vec::new();
+            let mut param_tys = Vec::new();
             for (a, pt) in args.iter().zip(sig.params.iter()) {
                 let ipt = InfType::from_core(pt);
                 let (ir, aty) = self.check_qexpr(a, qctx, Some(&ipt));
-                let (am, ainner) = unwrap_inf_maybe(&mut self.tctx, &aty);
-                if am && !matches!(ipt, InfType::Maybe(_)) {
-                    lift_maybe = true;
-                }
-                if let Err(msg) = self.tctx.coerce(&ainner, &ipt) {
-                    self.error(a.span, msg);
-                }
                 airs.push(ir);
+                checked_args.push((aty, a.span));
+                param_tys.push(ipt);
             }
-            let mut ret = InfType::from_core(&sig.ret);
-            if lift_maybe {
-                ret = InfType::maybe(ret);
-            }
+            let ret_base = InfType::from_core(&sig.ret);
+            let ret = self.check_host_call_types(&checked_args, &param_tys, &ret_base, span);
             return self.make_scalar(
                 ScalarIrKind::HostCall {
                     name: fname.to_string(),
@@ -9014,6 +9506,11 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 ret,
                 span,
             );
+        }
+
+        if matches!(fname, "len" | "is_empty" | "append" | "concat") {
+            self.error(name.span, format!("cannot call script function `{fname}` inside a query expression"));
+            return self.make_scalar(ScalarIrKind::Literal(Literal::Unit), InfType::Error, span);
         }
 
         self.error(name.span, format!("unknown function `{fname}` in query expression"));
@@ -9085,16 +9582,28 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         }
 
         // Resolve per-suite `import <suite>::<db>` / `import <mod>::<suite>::<db>` declarations.
+        let empty_imports: HashMap<String, ModulePath> = HashMap::new();
         let mut suite_imports: HashMap<(ModulePath, String), HashMap<String, usize>> =
             HashMap::new();
         for (mod_path, sd) in &suite_list {
             self.current_module = mod_path.clone();
+            let mod_aliases = self
+                .module_snapshots
+                .get(mod_path)
+                .map(|s| s.imported_modules.clone())
+                .unwrap_or_default();
             let mut imports_map = HashMap::new();
             for sitem in &sd.items {
                 if let ast::SuiteItem::ImportDb { path, alias, span } = sitem {
-                    if let Some(target_id) =
-                        resolve_db_path(mod_path, &sd.name.node, path, &imports_map, &db_index, false)
-                    {
+                    if let Some(target_id) = resolve_db_path(
+                        mod_path,
+                        &sd.name.node,
+                        path,
+                        &mod_aliases,
+                        &imports_map,
+                        &db_index,
+                        false,
+                    ) {
                         let local = alias
                             .as_ref()
                             .map_or_else(|| path.last().node.clone(), |a| a.node.clone());
@@ -9126,9 +9635,19 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             self.current_module = mod_path.clone();
             if let Some(p_path) = &db.parent {
                 let imports_map = &suite_imports[&(mod_path.clone(), suite_name.clone())];
-                if let Some(pid) =
-                    resolve_db_path(mod_path, suite_name, p_path, imports_map, &db_index, true)
-                {
+                let mod_aliases = self
+                    .module_snapshots
+                    .get(mod_path)
+                    .map_or(&empty_imports, |s| &s.imported_modules);
+                if let Some(pid) = resolve_db_path(
+                    mod_path,
+                    suite_name,
+                    p_path,
+                    mod_aliases,
+                    imports_map,
+                    &db_index,
+                    true,
+                ) {
                     parents[*id] = Some(pid);
                 } else {
                     self.error(
@@ -9244,6 +9763,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         mod_path,
                         &sd.name.node,
                         u_path,
+                        &self.imported_modules,
                         imports_map,
                         &db_index,
                         true,
@@ -9932,6 +10452,7 @@ fn resolve_db_path(
     cur_mod: &ModulePath,
     cur_suite: &str,
     path: &ast::TypePath,
+    imported_modules: &HashMap<String, ModulePath>,
     suite_imports: &HashMap<String, usize>,
     db_index: &HashMap<(ModulePath, String, String), usize>,
     allow_local: bool,
@@ -9950,11 +10471,20 @@ fn resolve_db_path(
         }
     }
     if segs.len() >= 3 {
-        // Cross-module `<mod...>::<suite>::<db>`.
-        let target_mod = segs[..segs.len() - 2].to_vec();
+        // Cross-module `<mod...>::<suite>::<db>`, expanding any leading imported module alias.
+        let mod_prefix = &segs[..segs.len() - 2];
         let target_suite = segs[segs.len() - 2].clone();
         let target_db = segs[segs.len() - 1].clone();
-        if let Some(&id) = db_index.get(&(target_mod, target_suite, target_db)) {
+        if let Some(mapped) = imported_modules.get(&mod_prefix[0]) {
+            let mut aliased_mod = mapped.clone();
+            aliased_mod.extend_from_slice(&mod_prefix[1..]);
+            if let Some(&id) =
+                db_index.get(&(aliased_mod, target_suite.clone(), target_db.clone()))
+            {
+                return Some(id);
+            }
+        }
+        if let Some(&id) = db_index.get(&(mod_prefix.to_vec(), target_suite, target_db)) {
             return Some(id);
         }
     }

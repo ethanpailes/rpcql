@@ -22,6 +22,7 @@ impl Dialect for SqliteDialect {
         rpcql_core::Capabilities {
             row_locking: false,
             row_lock_share_modifiers: false,
+            row_lock_outer_join: false,
             ..rpcql_core::Capabilities::default()
         }
     }

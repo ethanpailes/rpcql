@@ -1361,7 +1361,7 @@ impl<'a> Analyzer<'a> {
                     {
                         let rows = single_row_map(&lit.param, &base_rel);
                         let expected_base = match &lit.param {
-                            QueryParamIr::Row(r) => Some(*r),
+                            QueryParamIr::Row(r) => Some(ExpectedBase::Row(*r)),
                             _ => None,
                         };
                         self.check_and_mark_updater(
@@ -1441,7 +1441,10 @@ impl<'a> Analyzer<'a> {
                     {
                         let rows = pair_row_map(&lit.param, &base_rel, &src_rel);
                         let expected_base = match &lit.param {
-                            QueryParamIr::Tuple(rs) if rs.len() == 2 => Some(rs[0]),
+                            QueryParamIr::Tuple(rs) if rs.len() == 2 => {
+                                Some(ExpectedBase::Row(rs[0]))
+                            }
+                            QueryParamIr::Row(r) => Some(ExpectedBase::TupleElem(*r, 0)),
                             _ => None,
                         };
                         self.check_and_mark_updater(
@@ -1570,7 +1573,10 @@ impl<'a> Analyzer<'a> {
                         {
                             let rows = pair_row_map(&lit.param, &tbl_rel, &tbl_rel);
                             let expected_base = match &lit.param {
-                                QueryParamIr::Tuple(rs) if rs.len() == 2 => Some(rs[0]),
+                                QueryParamIr::Tuple(rs) if rs.len() == 2 => {
+                                    Some(ExpectedBase::Row(rs[0]))
+                                }
+                                QueryParamIr::Row(r) => Some(ExpectedBase::TupleElem(*r, 0)),
                                 _ => None,
                             };
                             self.check_and_mark_updater(
@@ -1995,7 +2001,7 @@ impl<'a> Analyzer<'a> {
         s: &ScalarIr,
         cb: &QueryCallbackIr,
         cb_sum: &CallbackSummary<'a>,
-        rows: &HashMap<RowId, &RelInfo>,
+        rows: &HashMap<RowId, RowBinding<'_>>,
         locals: &HashMap<LocalId, AbsVal<'a>>,
     ) -> RelInfo {
         match &s.kind {
@@ -2003,14 +2009,7 @@ impl<'a> Analyzer<'a> {
                 let mut cols = BTreeMap::new();
                 for (name, expr) in items {
                     self.mark_scalar(expr, cb, cb_sum, rows, locals);
-                    let origins = match &expr.kind {
-                        ScalarIrKind::Col { row, field } => rows
-                            .get(row)
-                            .and_then(|r| r.cols.get(field))
-                            .cloned()
-                            .unwrap_or_default(),
-                        _ => BTreeSet::new(),
-                    };
+                    let origins = scalar_field_origins(expr, rows);
                     cols.insert(name.clone(), origins);
                 }
                 RelInfo {
@@ -2019,10 +2018,12 @@ impl<'a> Analyzer<'a> {
                     origin: RelOrigin::Derived,
                 }
             }
-            ScalarIrKind::Row(rid) => rows
-                .get(rid)
-                .map(|r| (*r).clone())
-                .unwrap_or_else(RelInfo::implicit_empty),
+            ScalarIrKind::Row(_) | ScalarIrKind::TupleIndex { .. } => {
+                match resolve_scalar_binding(s, rows) {
+                    Some(RowBinding::Single(r)) => r.clone(),
+                    _ => RelInfo::implicit_empty(),
+                }
+            }
             ScalarIrKind::RecordUpdate {
                 base,
                 assigns,
@@ -2044,49 +2045,83 @@ impl<'a> Analyzer<'a> {
                 }
                 for (k, expr) in assigns {
                     self.mark_scalar(expr, cb, cb_sum, rows, locals);
-                    let origins = match &expr.kind {
-                        ScalarIrKind::Col { row, field } => rows
-                            .get(row)
-                            .and_then(|r| r.cols.get(field))
-                            .cloned()
-                            .unwrap_or_default(),
-                        _ => BTreeSet::new(),
-                    };
+                    let origins = scalar_field_origins(expr, rows);
                     info.cols.insert(k.clone(), origins);
                 }
                 info
             }
             ScalarIrKind::CallbackCall { capture, args } => {
                 if let Some(callee) = cb_sum.lookup_capture(cb, *capture, locals) {
-                    if args.len() == 1
-                        && let ScalarIrKind::Row(rid) = args[0].kind
-                        && let Some(r) = rows.get(&rid)
-                    {
-                        if let Some(lit) = callee.literal {
-                            let inner_rows = single_row_map(&lit.param, r);
-                            return self.eval_proj_scalar(&lit.body, lit, callee, &inner_rows, locals);
-                        }
-                        if callee.reads_all {
-                            self.mark_all(r);
-                        } else {
-                            for f in &callee.single_fields {
-                                self.mark_field(r, f);
+                    if args.len() == 1 {
+                        match resolve_scalar_binding(&args[0], rows) {
+                            Some(RowBinding::Single(r)) => {
+                                if let Some(lit) = callee.literal {
+                                    let inner_rows = single_row_map(&lit.param, r);
+                                    return self.eval_proj_scalar(
+                                        &lit.body,
+                                        lit,
+                                        callee,
+                                        &inner_rows,
+                                        locals,
+                                    );
+                                }
+                                if callee.reads_all {
+                                    self.mark_all(r);
+                                } else {
+                                    for f in &callee.single_fields {
+                                        self.mark_field(r, f);
+                                    }
+                                }
+                                return RelInfo {
+                                    cols: BTreeMap::new(),
+                                    shape: if callee.explicit_proj {
+                                        RelShape::Explicit
+                                    } else {
+                                        RelShape::Implicit
+                                    },
+                                    origin: RelOrigin::Derived,
+                                };
                             }
+                            Some(RowBinding::Pair(lr, rr_info)) => {
+                                if let Some(lit) = callee.literal {
+                                    let inner_rows = pair_row_map(&lit.param, lr, rr_info);
+                                    return self.eval_proj_scalar(
+                                        &lit.body,
+                                        lit,
+                                        callee,
+                                        &inner_rows,
+                                        locals,
+                                    );
+                                }
+                                if callee.reads_all {
+                                    self.mark_all(lr);
+                                    self.mark_all(rr_info);
+                                } else {
+                                    for f in &callee.pair_fields.0 {
+                                        self.mark_field(lr, f);
+                                    }
+                                    for f in &callee.pair_fields.1 {
+                                        self.mark_field(rr_info, f);
+                                    }
+                                }
+                                return RelInfo {
+                                    cols: BTreeMap::new(),
+                                    shape: if callee.explicit_proj {
+                                        RelShape::Explicit
+                                    } else {
+                                        RelShape::Implicit
+                                    },
+                                    origin: RelOrigin::Derived,
+                                };
+                            }
+                            None => {}
                         }
-                        return RelInfo {
-                            cols: BTreeMap::new(),
-                            shape: if callee.explicit_proj {
-                                RelShape::Explicit
-                            } else {
-                                RelShape::Implicit
-                            },
-                            origin: RelOrigin::Derived,
-                        };
                     }
                     if args.len() == 2
-                        && let (ScalarIrKind::Row(l), ScalarIrKind::Row(rr)) =
-                            (args[0].kind.clone(), args[1].kind.clone())
-                        && let (Some(lr), Some(rr_info)) = (rows.get(&l), rows.get(&rr))
+                        && let (Some(RowBinding::Single(lr)), Some(RowBinding::Single(rr_info))) = (
+                            resolve_scalar_binding(&args[0], rows),
+                            resolve_scalar_binding(&args[1], rows),
+                        )
                     {
                         if let Some(lit) = callee.literal {
                             let inner_rows = pair_row_map(&lit.param, lr, rr_info);
@@ -2139,18 +2174,40 @@ impl<'a> Analyzer<'a> {
         s: &ScalarIr,
         cb: &QueryCallbackIr,
         cb_sum: &CallbackSummary<'a>,
-        rows: &HashMap<RowId, &RelInfo>,
+        rows: &HashMap<RowId, RowBinding<'_>>,
         locals: &HashMap<LocalId, AbsVal<'a>>,
     ) {
         match &s.kind {
             ScalarIrKind::Col { row, field } => {
-                if let Some(r) = rows.get(row) {
+                if let Some(RowBinding::Single(r)) = rows.get(row) {
                     self.mark_field(r, field);
                 }
             }
-            ScalarIrKind::Row(rid) => {
-                if let Some(r) = rows.get(rid) {
+            ScalarIrKind::Field { expr, field } => {
+                if let Some(RowBinding::Single(r)) = resolve_scalar_binding(expr, rows) {
+                    self.mark_field(r, field);
+                } else {
+                    self.mark_scalar(expr, cb, cb_sum, rows, locals);
+                }
+            }
+            ScalarIrKind::Row(rid) => match rows.get(rid) {
+                Some(RowBinding::Single(r)) => self.mark_all(r),
+                Some(RowBinding::Pair(l, r)) => {
+                    self.mark_all(l);
                     self.mark_all(r);
+                }
+                None => {}
+            },
+            ScalarIrKind::Tuple(elems) => {
+                for e in elems {
+                    self.mark_scalar(e, cb, cb_sum, rows, locals);
+                }
+            }
+            ScalarIrKind::TupleIndex { expr, .. } => {
+                if let Some(RowBinding::Single(r)) = resolve_scalar_binding(s, rows) {
+                    self.mark_all(r);
+                } else {
+                    self.mark_scalar(expr, cb, cb_sum, rows, locals);
                 }
             }
             ScalarIrKind::Literal(_) | ScalarIrKind::Capture(_) | ScalarIrKind::Param(_) => {}
@@ -2193,23 +2250,40 @@ impl<'a> Analyzer<'a> {
             }
             ScalarIrKind::CallbackCall { capture, args } => {
                 if let Some(callee) = cb_sum.lookup_capture(cb, *capture, locals) {
-                    if args.len() == 1
-                        && let ScalarIrKind::Row(rid) = args[0].kind
-                        && let Some(r) = rows.get(&rid)
-                    {
-                        if callee.reads_all {
-                            self.mark_all(r);
-                        } else {
-                            for f in &callee.single_fields {
-                                self.mark_field(r, f);
+                    if args.len() == 1 {
+                        match resolve_scalar_binding(&args[0], rows) {
+                            Some(RowBinding::Single(r)) => {
+                                if callee.reads_all {
+                                    self.mark_all(r);
+                                } else {
+                                    for f in &callee.single_fields {
+                                        self.mark_field(r, f);
+                                    }
+                                }
+                                return;
                             }
+                            Some(RowBinding::Pair(lr, rr_info)) => {
+                                if callee.reads_all {
+                                    self.mark_all(lr);
+                                    self.mark_all(rr_info);
+                                } else {
+                                    for f in &callee.pair_fields.0 {
+                                        self.mark_field(lr, f);
+                                    }
+                                    for f in &callee.pair_fields.1 {
+                                        self.mark_field(rr_info, f);
+                                    }
+                                }
+                                return;
+                            }
+                            None => {}
                         }
-                        return;
                     }
                     if args.len() == 2
-                        && let (ScalarIrKind::Row(l), ScalarIrKind::Row(rr)) =
-                            (args[0].kind.clone(), args[1].kind.clone())
-                        && let (Some(lr), Some(rr_info)) = (rows.get(&l), rows.get(&rr))
+                        && let (Some(RowBinding::Single(lr)), Some(RowBinding::Single(rr_info))) = (
+                            resolve_scalar_binding(&args[0], rows),
+                            resolve_scalar_binding(&args[1], rows),
+                        )
                     {
                         if callee.reads_all {
                             self.mark_all(lr);
@@ -2243,6 +2317,13 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn emit_wrong_update_target(&mut self) {
+        self.errors.push(Diagnostic::error(
+            self.current_span,
+            "`update` callback must update the target/existing row (first parameter)",
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_and_mark_updater(
         &mut self,
@@ -2250,19 +2331,24 @@ impl<'a> Analyzer<'a> {
         cb: &'a QueryCallbackIr,
         cb_sum: &CallbackSummary<'a>,
         table: &str,
-        expected_base: Option<RowId>,
-        rows: &HashMap<RowId, &RelInfo>,
+        expected_base: Option<ExpectedBase>,
+        rows: &HashMap<RowId, RowBinding<'_>>,
         locals: &HashMap<LocalId, AbsVal<'a>>,
     ) {
         match &scalar.kind {
             ScalarIrKind::Row(rid) => {
                 if let Some(exp) = expected_base
-                    && *rid != exp
+                    && exp != ExpectedBase::Row(*rid)
                 {
-                    self.errors.push(Diagnostic::error(
-                        self.current_span,
-                        "`update` callback must update the target/existing row (first parameter)",
-                    ));
+                    self.emit_wrong_update_target();
+                }
+            }
+            ScalarIrKind::TupleIndex { expr, index } => {
+                if let Some(exp) = expected_base
+                    && let ScalarIrKind::Row(rid) = expr.kind
+                    && exp != ExpectedBase::TupleElem(rid, *index)
+                {
+                    self.emit_wrong_update_target();
                 }
             }
             ScalarIrKind::RecordUpdate {
@@ -2307,31 +2393,52 @@ impl<'a> Analyzer<'a> {
             }
             ScalarIrKind::CallbackCall { capture, args } => {
                 if let Some(callee) = cb_sum.lookup_capture(cb, *capture, locals) {
+                    let fallback = RelInfo::implicit_empty();
                     if args.len() == 2
-                        && let (ScalarIrKind::Row(l), ScalarIrKind::Row(r)) =
-                            (args[0].kind.clone(), args[1].kind.clone())
+                        && let (Some(l_ref), Some(r_ref)) =
+                            (scalar_expected_base(&args[0]), scalar_expected_base(&args[1]))
                     {
-                        let fallback = RelInfo::implicit_empty();
-                        let lr = rows.get(&l).copied().unwrap_or(&fallback);
-                        let rr = rows.get(&r).copied().unwrap_or(&fallback);
+                        let lr = match resolve_scalar_binding(&args[0], rows) {
+                            Some(RowBinding::Single(r)) => r,
+                            _ => &fallback,
+                        };
+                        let rr = match resolve_scalar_binding(&args[1], rows) {
+                            Some(RowBinding::Single(r)) => r,
+                            _ => &fallback,
+                        };
                         if let Some(lit) = callee.literal {
                             let inner_rows = pair_row_map(&lit.param, lr, rr);
                             let inner_exp = match (&lit.param, expected_base) {
                                 (QueryParamIr::Tuple(rs), Some(exp)) if rs.len() == 2 => {
-                                    if exp == l {
-                                        Some(rs[0])
-                                    } else if exp == r {
-                                        Some(rs[1])
+                                    if exp == l_ref {
+                                        Some(ExpectedBase::Row(rs[0]))
+                                    } else if exp == r_ref {
+                                        Some(ExpectedBase::Row(rs[1]))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                (QueryParamIr::Row(ir), Some(exp)) => {
+                                    if exp == l_ref {
+                                        Some(ExpectedBase::TupleElem(*ir, 0))
+                                    } else if exp == r_ref {
+                                        Some(ExpectedBase::TupleElem(*ir, 1))
                                     } else {
                                         None
                                     }
                                 }
                                 _ => None,
                             };
+                            if expected_base.is_some() && inner_exp.is_none() {
+                                self.emit_wrong_update_target();
+                            }
                             self.check_and_mark_updater(
                                 &lit.body, lit, callee, table, inner_exp, &inner_rows, locals,
                             );
                         } else {
+                            if expected_base.is_some_and(|exp| exp != l_ref && exp != r_ref) {
+                                self.emit_wrong_update_target();
+                            }
                             for f in &callee.pair_fields.0 {
                                 self.mark_field(lr, f);
                             }
@@ -2341,30 +2448,87 @@ impl<'a> Analyzer<'a> {
                         }
                         return;
                     }
-                    if args.len() == 1
-                        && let ScalarIrKind::Row(rid) = args[0].kind
-                    {
-                        let fallback = RelInfo::implicit_empty();
-                        let rinfo = rows.get(&rid).copied().unwrap_or(&fallback);
-                        if let Some(lit) = callee.literal {
-                            let inner_rows = single_row_map(&lit.param, rinfo);
-                            let inner_exp = match (&lit.param, expected_base) {
-                                (QueryParamIr::Row(ir), Some(exp)) if exp == rid => Some(*ir),
-                                _ => None,
-                            };
-                            self.check_and_mark_updater(
-                                &lit.body, lit, callee, table, inner_exp, &inner_rows, locals,
-                            );
-                        } else {
-                            for f in &callee.single_fields {
-                                self.mark_field(rinfo, f);
+                    if args.len() == 1 {
+                        if let ScalarIrKind::Row(rid) = args[0].kind
+                            && let Some(RowBinding::Pair(lr, rr)) = rows.get(&rid).copied()
+                        {
+                            if let Some(lit) = callee.literal {
+                                let inner_rows = pair_row_map(&lit.param, lr, rr);
+                                let inner_exp = match (&lit.param, expected_base) {
+                                    (QueryParamIr::Tuple(rs), Some(ExpectedBase::TupleElem(er, idx)))
+                                        if er == rid && idx < rs.len() =>
+                                    {
+                                        Some(ExpectedBase::Row(rs[idx]))
+                                    }
+                                    (QueryParamIr::Row(ir), Some(ExpectedBase::TupleElem(er, idx)))
+                                        if er == rid =>
+                                    {
+                                        Some(ExpectedBase::TupleElem(*ir, idx))
+                                    }
+                                    _ => None,
+                                };
+                                if expected_base.is_some() && inner_exp.is_none() {
+                                    self.emit_wrong_update_target();
+                                }
+                                self.check_and_mark_updater(
+                                    &lit.body, lit, callee, table, inner_exp, &inner_rows, locals,
+                                );
+                            } else {
+                                if expected_base.is_some_and(|exp| {
+                                    !matches!(exp, ExpectedBase::TupleElem(er, _) if er == rid)
+                                }) {
+                                    self.emit_wrong_update_target();
+                                }
+                                for f in &callee.pair_fields.0 {
+                                    self.mark_field(lr, f);
+                                }
+                                for f in &callee.pair_fields.1 {
+                                    self.mark_field(rr, f);
+                                }
                             }
+                            return;
                         }
-                        return;
+                        if let Some(arg_ref) = scalar_expected_base(&args[0]) {
+                            let rinfo = match resolve_scalar_binding(&args[0], rows) {
+                                Some(RowBinding::Single(r)) => r,
+                                _ => &fallback,
+                            };
+                            if let Some(lit) = callee.literal {
+                                let inner_rows = single_row_map(&lit.param, rinfo);
+                                let inner_exp = match (&lit.param, expected_base) {
+                                    (QueryParamIr::Row(ir), Some(exp)) if exp == arg_ref => {
+                                        Some(ExpectedBase::Row(*ir))
+                                    }
+                                    _ => None,
+                                };
+                                if expected_base.is_some() && inner_exp.is_none() {
+                                    self.emit_wrong_update_target();
+                                }
+                                self.check_and_mark_updater(
+                                    &lit.body, lit, callee, table, inner_exp, &inner_rows, locals,
+                                );
+                            } else {
+                                if expected_base.is_some_and(|exp| exp != arg_ref) {
+                                    self.emit_wrong_update_target();
+                                }
+                                for f in &callee.single_fields {
+                                    self.mark_field(rinfo, f);
+                                }
+                            }
+                            return;
+                        }
                     }
                 }
+                if let Some(exp) = expected_base
+                    && !args.iter().any(|a| scalar_may_carry_base(a, exp))
+                {
+                    self.emit_wrong_update_target();
+                }
                 for arg in args {
-                    if !matches!(arg.kind, ScalarIrKind::Row(_)) {
+                    if !matches!(
+                        arg.kind,
+                        ScalarIrKind::Row(_) | ScalarIrKind::TupleIndex { .. }
+                    ) {
                         self.mark_scalar(arg, cb, cb_sum, rows, locals);
                     }
                 }
@@ -2380,9 +2544,100 @@ impl<'a> Analyzer<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RowBinding<'a> {
+    Single(&'a RelInfo),
+    Pair(&'a RelInfo, &'a RelInfo),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedBase {
+    Row(RowId),
+    TupleElem(RowId, usize),
+}
+
+fn scalar_expected_base(s: &ScalarIr) -> Option<ExpectedBase> {
+    match &s.kind {
+        ScalarIrKind::Row(rid) => Some(ExpectedBase::Row(*rid)),
+        ScalarIrKind::TupleIndex { expr, index } => match expr.kind {
+            ScalarIrKind::Row(rid) => Some(ExpectedBase::TupleElem(rid, *index)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn scalar_may_carry_base(s: &ScalarIr, exp: ExpectedBase) -> bool {
+    match &s.kind {
+        ScalarIrKind::Row(rid) => match exp {
+            ExpectedBase::Row(e) | ExpectedBase::TupleElem(e, _) => *rid == e,
+        },
+        ScalarIrKind::TupleIndex { expr, index } => match &expr.kind {
+            ScalarIrKind::Row(rid) => exp == ExpectedBase::TupleElem(*rid, *index),
+            ScalarIrKind::Tuple(elems) => elems
+                .get(*index)
+                .is_some_and(|e| scalar_may_carry_base(e, exp)),
+            _ => scalar_may_carry_base(expr, exp),
+        },
+        ScalarIrKind::RecordUpdate { base, .. } => scalar_may_carry_base(base, exp),
+        ScalarIrKind::Tuple(elems) => elems.iter().any(|e| scalar_may_carry_base(e, exp)),
+        ScalarIrKind::If {
+            then_expr,
+            else_expr,
+            ..
+        } => scalar_may_carry_base(then_expr, exp) || scalar_may_carry_base(else_expr, exp),
+        ScalarIrKind::CallbackCall { args, .. } => {
+            args.iter().any(|a| scalar_may_carry_base(a, exp))
+        }
+        _ => false,
+    }
+}
+
+fn resolve_scalar_binding<'a>(
+    s: &ScalarIr,
+    rows: &HashMap<RowId, RowBinding<'a>>,
+) -> Option<RowBinding<'a>> {
+    match &s.kind {
+        ScalarIrKind::Row(rid) => rows.get(rid).copied(),
+        ScalarIrKind::Tuple(elems) if elems.len() == 2 => match (
+            resolve_scalar_binding(&elems[0], rows),
+            resolve_scalar_binding(&elems[1], rows),
+        ) {
+            (Some(RowBinding::Single(l)), Some(RowBinding::Single(r))) => {
+                Some(RowBinding::Pair(l, r))
+            }
+            _ => None,
+        },
+        ScalarIrKind::TupleIndex { expr, index } => match resolve_scalar_binding(expr, rows) {
+            Some(RowBinding::Pair(l, _)) if *index == 0 => Some(RowBinding::Single(l)),
+            Some(RowBinding::Pair(_, r)) if *index == 1 => Some(RowBinding::Single(r)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn scalar_field_origins(
+    expr: &ScalarIr,
+    rows: &HashMap<RowId, RowBinding<'_>>,
+) -> BTreeSet<(String, String)> {
+    match &expr.kind {
+        ScalarIrKind::Col { row, field } => match rows.get(row) {
+            Some(RowBinding::Single(r)) => r.cols.get(field).cloned().unwrap_or_default(),
+            _ => BTreeSet::new(),
+        },
+        ScalarIrKind::Field { expr: base, field } => match resolve_scalar_binding(base, rows) {
+            Some(RowBinding::Single(r)) => r.cols.get(field).cloned().unwrap_or_default(),
+            _ => BTreeSet::new(),
+        },
+        _ => BTreeSet::new(),
+    }
+}
+
 fn is_inline_empty_updater(scalar: &ScalarIr) -> bool {
     match &scalar.kind {
         ScalarIrKind::Row(_) => true,
+        ScalarIrKind::TupleIndex { expr, .. } => matches!(expr.kind, ScalarIrKind::Row(_)),
         ScalarIrKind::RecordUpdate {
             base,
             assigns,
@@ -2398,10 +2653,13 @@ fn is_inline_empty_updater(scalar: &ScalarIr) -> bool {
     }
 }
 
-fn single_row_map<'a>(param: &QueryParamIr, base: &'a RelInfo) -> HashMap<RowId, &'a RelInfo> {
+fn single_row_map<'a>(
+    param: &QueryParamIr,
+    base: &'a RelInfo,
+) -> HashMap<RowId, RowBinding<'a>> {
     let mut map = HashMap::new();
     if let QueryParamIr::Row(rid) = param {
-        map.insert(*rid, base);
+        map.insert(*rid, RowBinding::Single(base));
     }
     map
 }
@@ -2410,13 +2668,17 @@ fn pair_row_map<'a>(
     param: &QueryParamIr,
     left: &'a RelInfo,
     right: &'a RelInfo,
-) -> HashMap<RowId, &'a RelInfo> {
+) -> HashMap<RowId, RowBinding<'a>> {
     let mut map = HashMap::new();
-    if let QueryParamIr::Tuple(rids) = param
-        && rids.len() == 2
-    {
-        map.insert(rids[0], left);
-        map.insert(rids[1], right);
+    match param {
+        QueryParamIr::Tuple(rids) if rids.len() == 2 => {
+            map.insert(rids[0], RowBinding::Single(left));
+            map.insert(rids[1], RowBinding::Single(right));
+        }
+        QueryParamIr::Row(rid) => {
+            map.insert(*rid, RowBinding::Pair(left, right));
+        }
+        _ => {}
     }
     map
 }
@@ -2490,6 +2752,21 @@ fn collect_cb_fields<'a>(
             }
             _ => {}
         },
+        ScalarIrKind::Field { expr, field } => {
+            if let ScalarIrKind::TupleIndex { expr: inner, index } = &expr.kind
+                && let ScalarIrKind::Row(row) = &inner.kind
+                && let QueryParamIr::Row(r) = &cb.param
+                && r == row
+            {
+                if *index == 0 {
+                    out.pair_fields.0.insert(field.clone());
+                } else if *index == 1 {
+                    out.pair_fields.1.insert(field.clone());
+                }
+                return;
+            }
+            collect_cb_fields(expr, cb, locals, out);
+        }
         ScalarIrKind::Row(_) => {
             out.reads_all = true;
         }
@@ -2500,31 +2777,53 @@ fn collect_cb_fields<'a>(
                 if callee.reads_all {
                     out.reads_all = true;
                 }
-                if args.len() == 1
-                    && let ScalarIrKind::Row(rid) = args[0].kind
-                {
-                    match &cb.param {
-                        QueryParamIr::Row(r) if *r == rid => {
-                            out.single_fields.extend(callee.single_fields.iter().cloned());
-                        }
-                        QueryParamIr::Tuple(rs) if rs.len() == 2 => {
-                            if rs[0] == rid {
-                                out.pair_fields.0.extend(callee.single_fields.iter().cloned());
-                            } else if rs[1] == rid {
-                                out.pair_fields.1.extend(callee.single_fields.iter().cloned());
+                if args.len() == 1 {
+                    if let ScalarIrKind::Row(rid) = args[0].kind {
+                        match &cb.param {
+                            QueryParamIr::Row(r) if *r == rid => {
+                                out.single_fields.extend(callee.single_fields.iter().cloned());
+                                out.pair_fields.0.extend(callee.pair_fields.0.iter().cloned());
+                                out.pair_fields.1.extend(callee.pair_fields.1.iter().cloned());
                             }
+                            QueryParamIr::Tuple(rs) if rs.len() == 2 => {
+                                if rs[0] == rid {
+                                    out.pair_fields.0.extend(callee.single_fields.iter().cloned());
+                                } else if rs[1] == rid {
+                                    out.pair_fields.1.extend(callee.single_fields.iter().cloned());
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                        return;
                     }
-                    return;
+                    if let ScalarIrKind::TupleIndex { expr, index } = &args[0].kind
+                        && let ScalarIrKind::Row(rid) = expr.kind
+                        && let QueryParamIr::Row(r) = &cb.param
+                        && *r == rid
+                    {
+                        if *index == 0 {
+                            out.pair_fields.0.extend(callee.single_fields.iter().cloned());
+                        } else if *index == 1 {
+                            out.pair_fields.1.extend(callee.single_fields.iter().cloned());
+                        }
+                        return;
+                    }
                 }
                 if args.len() == 2
-                    && let (ScalarIrKind::Row(l), ScalarIrKind::Row(r)) =
-                        (args[0].kind.clone(), args[1].kind.clone())
-                    && let QueryParamIr::Tuple(rs) = &cb.param
-                    && rs.len() == 2
+                    && let (Some(l_ref), Some(r_ref)) =
+                        (scalar_expected_base(&args[0]), scalar_expected_base(&args[1]))
                 {
-                    if rs[0] == l && rs[1] == r {
+                    let (p0, p1) = match &cb.param {
+                        QueryParamIr::Tuple(rs) if rs.len() == 2 => {
+                            (Some(ExpectedBase::Row(rs[0])), Some(ExpectedBase::Row(rs[1])))
+                        }
+                        QueryParamIr::Row(r) => (
+                            Some(ExpectedBase::TupleElem(*r, 0)),
+                            Some(ExpectedBase::TupleElem(*r, 1)),
+                        ),
+                        _ => (None, None),
+                    };
+                    if Some(l_ref) == p0 && Some(r_ref) == p1 {
                         out.pair_fields
                             .0
                             .extend(callee.pair_fields.0.iter().cloned());
@@ -2533,7 +2832,7 @@ fn collect_cb_fields<'a>(
                             .extend(callee.pair_fields.1.iter().cloned());
                         return;
                     }
-                    if rs[0] == r && rs[1] == l {
+                    if Some(r_ref) == p0 && Some(l_ref) == p1 {
                         out.pair_fields
                             .0
                             .extend(callee.pair_fields.1.iter().cloned());
@@ -2552,7 +2851,13 @@ fn collect_cb_fields<'a>(
         | ScalarIrKind::IsUnknown(expr)
         | ScalarIrKind::Cast { expr, .. }
         | ScalarIrKind::InCapture { expr, .. }
-        | ScalarIrKind::InParam { expr, .. } => collect_cb_fields(expr, cb, locals, out),
+        | ScalarIrKind::InParam { expr, .. }
+        | ScalarIrKind::TupleIndex { expr, .. } => collect_cb_fields(expr, cb, locals, out),
+        ScalarIrKind::Tuple(elems) => {
+            for e in elems {
+                collect_cb_fields(e, cb, locals, out);
+            }
+        }
         ScalarIrKind::Binary { left, right, .. } => {
             collect_cb_fields(left, cb, locals, out);
             collect_cb_fields(right, cb, locals, out);

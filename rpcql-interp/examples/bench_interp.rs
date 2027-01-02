@@ -171,7 +171,11 @@ fn count_scalar_nodes(s: &ScalarIr) -> usize {
         } => count_scalar_nodes(cond) + count_scalar_nodes(then_expr) + count_scalar_nodes(else_expr),
         ScalarIrKind::HostCall { args, .. }
         | ScalarIrKind::CallbackCall { args, .. }
-        | ScalarIrKind::WindowCall { args, .. } => args.iter().map(count_scalar_nodes).sum(),
+        | ScalarIrKind::WindowCall { args, .. }
+        | ScalarIrKind::Tuple(args) => args.iter().map(count_scalar_nodes).sum(),
+        ScalarIrKind::TupleIndex { expr, .. } | ScalarIrKind::Field { expr, .. } => {
+            count_scalar_nodes(expr)
+        }
         ScalarIrKind::Agg { arg: Some(a), .. } => count_scalar_nodes(a),
         ScalarIrKind::Agg { arg: None, .. } => 0,
         ScalarIrKind::RecordLit(fs) => fs.iter().map(|(_, e)| count_scalar_nodes(e)).sum(),
@@ -186,7 +190,10 @@ fn assert_graph_pure(graph: &RelGraph) {
         match &s.kind {
             ScalarIrKind::Capture(_)
             | ScalarIrKind::InCapture { .. }
-            | ScalarIrKind::CallbackCall { .. } => {
+            | ScalarIrKind::CallbackCall { .. }
+            | ScalarIrKind::Tuple(_)
+            | ScalarIrKind::TupleIndex { .. }
+            | ScalarIrKind::Field { .. } => {
                 panic!("un-eliminated staging node in RelGraph: {s:?}");
             }
             ScalarIrKind::Unary { expr, .. }

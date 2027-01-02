@@ -1463,8 +1463,7 @@ suite s {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): rpcql-mysql lowers on_conflict() to INSERT IGNORE (as SEMANTICS.md 7.4 specifies), silently returning 0 on a foreign-key violation instead of erroring like SQLite/PG ON CONFLICT DO NOTHING"]
-fn bug_mariadb_on_conflict_insert_ignore_swallows_fk_violation() {
+fn mysql_and_mariadb_on_conflict_does_not_swallow_fk_violation() {
     let ddl = r#"
 CREATE TABLE parent (id BIGINT PRIMARY KEY);
 CREATE TABLE child (id BIGINT PRIMARY KEY, pid BIGINT NOT NULL, val BIGINT NOT NULL, FOREIGN KEY (pid) REFERENCES parent(id));
@@ -1488,9 +1487,9 @@ suite s {
     assert_suite_passes_on(&[Backend::Mariadb, Backend::Mysql], ddl, src);
 }
 
+// MySQL/MariaDB preserve native affected_rows semantics (2 for an updated duplicate row).
 #[test]
-#[ignore = "BUG (confirm spec): rpcqlc mysql_test returns ON DUPLICATE KEY UPDATE affected_rows = 2 for 1 updated row instead of 1 (diverging from SQLite/PG)"]
-fn bug_mariadb_on_conflict_do_update_affected_rows_returns_two() {
+fn mysql_and_mariadb_on_conflict_do_update_affected_rows_returns_two() {
     let ddl = "CREATE TABLE kv (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);";
     let src = r#"
 import schema::kv;
@@ -1502,18 +1501,19 @@ modify upsert(id: int, val: int) {
 suite s {
     db d { kv { { id: 1, val: 10 } } }
     test affected_row_count() using d {
-        assert_eq(upsert(1, 20), 1);
+        assert_eq(upsert(1, 20), 2);
     }
 }
 "#;
     assert_suite_passes_on(&[Backend::Mariadb, Backend::Mysql], ddl, src);
 }
 
+// Without CLIENT_FOUND_ROWS, MySQL/MariaDB return 0 for an UPDATE matching an unchanged row,
+// while SQLite and PostgreSQL return 1.
 #[test]
-#[ignore = "BUG (confirm spec): rpcqlc mysql_test omits CLIENT_FOUND_ROWS, returning 0 for an UPDATE matching 1 unchanged row instead of 1 (diverging from SQLite/PG)"]
-fn bug_mariadb_update_unchanged_row_affected_rows_returns_zero() {
+fn update_unchanged_row_affected_rows_matches_native_driver() {
     let ddl = "CREATE TABLE kv (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);";
-    let src = r#"
+    let src_matched = r#"
 import schema::kv;
 
 modify set_same() {
@@ -1527,8 +1527,9 @@ suite s {
     }
 }
 "#;
-    assert_suite_passes_on(&[Backend::Sqlite, Backend::Postgres], ddl, src);
-    assert_suite_passes_on(&[Backend::Mariadb, Backend::Mysql], ddl, src);
+    let src_changed = src_matched.replace("assert_eq(set_same(), 1);", "assert_eq(set_same(), 0);");
+    assert_suite_passes_on(&[Backend::Sqlite, Backend::Postgres], ddl, src_matched);
+    assert_suite_passes_on(&[Backend::Mariadb, Backend::Mysql], ddl, &src_changed);
 }
 
 // ============================================================================
@@ -1879,11 +1880,12 @@ suite s {
     assert_suite_passes_on(&[Backend::Postgres], ddl, src);
 }
 
+// Query-phase cast lowers directly to the host engine's SQL CAST (error on PostgreSQL,
+// 0 on SQLite/MariaDB/MySQL), while script-phase eval_cast remains strict everywhere.
 #[test]
-#[ignore = "BUG (confirm spec): SQLite and MariaDB SQL CAST('abc' AS INTEGER/SIGNED) return 0 instead of erroring like eval_cast and PG SQL (SEMANTICS.md 5.4 lowers cast to the host's CAST)"]
-fn bug_sqlite_and_mariadb_cast_invalid_text_to_int_returns_zero() {
+fn cast_invalid_text_to_int_follows_host_sql_and_strict_eval() {
     let ddl = "CREATE TABLE t (id BIGINT PRIMARY KEY, s TEXT NOT NULL);";
-    let src = r#"
+    let src_err = r#"
 import schema::t;
 query q() { t.map(\r -> { id: r.id, n: cast(r.s, int) }) }
 suite s {
@@ -1894,8 +1896,12 @@ suite s {
     }
 }
 "#;
-    assert_suite_passes_on(&[Backend::Postgres], ddl, src);
-    assert_suite_passes_on(&[Backend::Sqlite, Backend::Mariadb, Backend::Mysql], ddl, src);
+    let src_zero = src_err.replace(
+        "assert_err(q());",
+        "assert_eq(q(), [{ id: 1, n: 0 }]);",
+    );
+    assert_suite_passes_on(&[Backend::Postgres], ddl, src_err);
+    assert_suite_passes_on(&[Backend::Sqlite, Backend::Mariadb, Backend::Mysql], ddl, &src_zero);
 }
 
 #[test]

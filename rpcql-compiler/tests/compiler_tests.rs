@@ -524,8 +524,8 @@ fn only_active(q: typeof(users)) {
 }
 
 query q() {
-    import schema::*;
-    // Explicit local shadows wildcard table `orders`.
+    import schema::orders;
+    // Explicit local shadows imported table `orders`.
     let orders = 5;
     only_active(users).limit(orders).map(\u -> { id: u.id })
 }
@@ -1398,7 +1398,7 @@ modify delete_user(id: int) {
         "query bad() { schema::users }",
         "explicit",
     );
-    // Wildcard is only valid in `import schema::*;`, not inline.
+    // Wildcard is not valid on `schema::` inline either.
     assert_err_contains(
         "query bad() { schema::* }",
         "",

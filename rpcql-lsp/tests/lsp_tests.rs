@@ -460,7 +460,7 @@ query list_users(min_id: int) {
         panic!("expected array");
     };
     assert!(sitems.iter().any(|i| i.label == "users"));
-    assert!(sitems.iter().any(|i| i.label == "*"));
+    assert!(!sitems.iter().any(|i| i.label == "*"));
 
     // Restore valid source, then remove `name` column from `schema.sql` and notify watcher.
     client_conn

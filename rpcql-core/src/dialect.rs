@@ -25,6 +25,9 @@ pub struct Capabilities {
     pub row_locking: bool,
     /// Supports `nowait` / `skip_locked` contention modifiers on `.lock_for_share(...)`.
     pub row_lock_share_modifiers: bool,
+    /// Supports `.lock_for_update(...)` / `.lock_for_share(...)` on outer joins
+    /// (`left_join`, `right_join`, `outer_join`).
+    pub row_lock_outer_join: bool,
 }
 
 impl Default for Capabilities {
@@ -36,6 +39,7 @@ impl Default for Capabilities {
             framed_ranking_windows: true,
             row_locking: true,
             row_lock_share_modifiers: true,
+            row_lock_outer_join: true,
         }
     }
 }

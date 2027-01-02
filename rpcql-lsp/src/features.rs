@@ -741,38 +741,31 @@ pub fn goto_definition(doc: &Document, pos: Position) -> Option<GotoDefinitionRe
 }
 
 fn imported_table_names_at(doc: &Document, offset: Option<usize>) -> Vec<String> {
-    let mut wildcard = false;
     let mut explicit = BTreeSet::new();
     for item in &doc.analysis.program.items {
         match item {
             Item::Import(ast::ImportDecl::Table { name, .. }) => {
                 explicit.insert(name.node.clone());
             }
-            Item::Import(ast::ImportDecl::SchemaWildcard { .. }) => wildcard = true,
-            Item::Fn(fd) => collect_imports_block(&fd.body, offset, &mut wildcard, &mut explicit),
-            Item::Query(qd) => collect_imports_block(&qd.body, offset, &mut wildcard, &mut explicit),
-            Item::Modify(md) => collect_imports_block(&md.body, offset, &mut wildcard, &mut explicit),
+            Item::Fn(fd) => collect_imports_block(&fd.body, offset, &mut explicit),
+            Item::Query(qd) => collect_imports_block(&qd.body, offset, &mut explicit),
+            Item::Modify(md) => collect_imports_block(&md.body, offset, &mut explicit),
             Item::Suite(sd) => {
                 for si in &sd.items {
                     if let ast::SuiteItem::Test(t) = si {
-                        collect_imports_block(&t.body, offset, &mut wildcard, &mut explicit);
+                        collect_imports_block(&t.body, offset, &mut explicit);
                     }
                 }
             }
             _ => {}
         }
     }
-    if wildcard {
-        doc.catalog.tables.keys().cloned().collect()
-    } else {
-        explicit.into_iter().collect()
-    }
+    explicit.into_iter().collect()
 }
 
 fn collect_imports_block(
     block: &Block,
     offset: Option<usize>,
-    wildcard: &mut bool,
     explicit: &mut BTreeSet<String>,
 ) {
     if let Some(off) = offset
@@ -787,36 +780,30 @@ fn collect_imports_block(
                     explicit.insert(name.node.clone());
                 }
             }
-            Stmt::Import(ast::ImportDecl::SchemaWildcard { span }) => {
-                if offset.is_none_or(|off| span.start <= off) {
-                    *wildcard = true;
-                }
-            }
             Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
-                collect_imports_expr(value, offset, wildcard, explicit);
+                collect_imports_expr(value, offset, explicit);
             }
             Stmt::LetElse {
                 value, else_block, ..
             } => {
-                collect_imports_expr(value, offset, wildcard, explicit);
-                collect_imports_block(else_block, offset, wildcard, explicit);
+                collect_imports_expr(value, offset, explicit);
+                collect_imports_block(else_block, offset, explicit);
             }
             Stmt::Return { value: Some(v), .. } => {
-                collect_imports_expr(v, offset, wildcard, explicit);
+                collect_imports_expr(v, offset, explicit);
             }
-            Stmt::Expr { expr, .. } => collect_imports_expr(expr, offset, wildcard, explicit),
+            Stmt::Expr { expr, .. } => collect_imports_expr(expr, offset, explicit),
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_imports_expr(tail, offset, wildcard, explicit);
+        collect_imports_expr(tail, offset, explicit);
     }
 }
 
 fn collect_imports_expr(
     expr: &Expr,
     offset: Option<usize>,
-    wildcard: &mut bool,
     explicit: &mut BTreeSet<String>,
 ) {
     if let Some(off) = offset
@@ -825,16 +812,16 @@ fn collect_imports_expr(
         return;
     }
     match &expr.kind {
-        ExprKind::Block(b) => collect_imports_block(b, offset, wildcard, explicit),
+        ExprKind::Block(b) => collect_imports_block(b, offset, explicit),
         ExprKind::If {
             cond,
             then_block,
             else_expr,
         } => {
-            collect_imports_expr(cond, offset, wildcard, explicit);
-            collect_imports_block(then_block, offset, wildcard, explicit);
+            collect_imports_expr(cond, offset, explicit);
+            collect_imports_block(then_block, offset, explicit);
             if let Some(eb) = else_expr {
-                collect_imports_expr(eb, offset, wildcard, explicit);
+                collect_imports_expr(eb, offset, explicit);
             }
         }
         ExprKind::IfLet {
@@ -843,71 +830,71 @@ fn collect_imports_expr(
             else_expr,
             ..
         } => {
-            collect_imports_expr(value, offset, wildcard, explicit);
-            collect_imports_block(then_block, offset, wildcard, explicit);
+            collect_imports_expr(value, offset, explicit);
+            collect_imports_block(then_block, offset, explicit);
             if let Some(eb) = else_expr {
-                collect_imports_expr(eb, offset, wildcard, explicit);
+                collect_imports_expr(eb, offset, explicit);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            collect_imports_expr(scrutinee, offset, wildcard, explicit);
+            collect_imports_expr(scrutinee, offset, explicit);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_imports_expr(g, offset, wildcard, explicit);
+                    collect_imports_expr(g, offset, explicit);
                 }
-                collect_imports_expr(&arm.body, offset, wildcard, explicit);
+                collect_imports_expr(&arm.body, offset, explicit);
             }
         }
         ExprKind::While { cond, body } => {
-            collect_imports_expr(cond, offset, wildcard, explicit);
-            collect_imports_block(body, offset, wildcard, explicit);
+            collect_imports_expr(cond, offset, explicit);
+            collect_imports_block(body, offset, explicit);
         }
         ExprKind::For { iter, body, .. } => {
-            collect_imports_expr(iter, offset, wildcard, explicit);
-            collect_imports_block(body, offset, wildcard, explicit);
+            collect_imports_expr(iter, offset, explicit);
+            collect_imports_block(body, offset, explicit);
         }
         ExprKind::ScriptLambda { body, .. } => {
-            collect_imports_expr(body, offset, wildcard, explicit);
+            collect_imports_expr(body, offset, explicit);
         }
         ExprKind::Call { callee, args } => {
-            collect_imports_expr(callee, offset, wildcard, explicit);
+            collect_imports_expr(callee, offset, explicit);
             for a in args {
-                collect_imports_expr(a, offset, wildcard, explicit);
+                collect_imports_expr(a, offset, explicit);
             }
         }
         ExprKind::RelOp { base, op } => {
-            collect_imports_expr(base, offset, wildcard, explicit);
+            collect_imports_expr(base, offset, explicit);
             match op {
                 RelOpCall::Named { args, .. } => {
                     for a in args {
-                        collect_imports_expr(a, offset, wildcard, explicit);
+                        collect_imports_expr(a, offset, explicit);
                     }
                 }
                 RelOpCall::Insert {
                     source: ast::InsertSource::Expr(e),
                     ..
-                } => collect_imports_expr(e, offset, wildcard, explicit),
+                } => collect_imports_expr(e, offset, explicit),
                 RelOpCall::OnConflict {
                     updater: Some(u), ..
-                } => collect_imports_expr(u, offset, wildcard, explicit),
+                } => collect_imports_expr(u, offset, explicit),
                 _ => {}
             }
         }
         ExprKind::StructLit { fields, .. } => {
             for f in fields {
                 if let Some(val) = &f.value {
-                    collect_imports_expr(val, offset, wildcard, explicit);
+                    collect_imports_expr(val, offset, explicit);
                 }
             }
         }
         ExprKind::RecordLit(fields) => {
             for (_, val) in fields {
-                collect_imports_expr(val, offset, wildcard, explicit);
+                collect_imports_expr(val, offset, explicit);
             }
         }
         ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
             for it in items {
-                collect_imports_expr(it, offset, wildcard, explicit);
+                collect_imports_expr(it, offset, explicit);
             }
         }
         ExprKind::Ascribe { expr: e, .. }
@@ -915,10 +902,10 @@ fn collect_imports_expr(
         | ExprKind::TupleAccess { base: e, .. }
         | ExprKind::Unary { expr: e, .. }
         | ExprKind::AddrOf(e)
-        | ExprKind::Deref(e) => collect_imports_expr(e, offset, wildcard, explicit),
+        | ExprKind::Deref(e) => collect_imports_expr(e, offset, explicit),
         ExprKind::Binary { left, right, .. } => {
-            collect_imports_expr(left, offset, wildcard, explicit);
-            collect_imports_expr(right, offset, wildcard, explicit);
+            collect_imports_expr(left, offset, explicit);
+            collect_imports_expr(right, offset, explicit);
         }
         _ => {}
     }
@@ -1403,19 +1390,6 @@ pub fn document_symbols(doc: &Document) -> DocumentSymbolResponse {
                     children: None,
                 });
             }
-            Item::Import(ast::ImportDecl::SchemaWildcard { span }) => {
-                let r = span_to_range(&doc.line_index, &doc.text, *span);
-                symbols.push(DocumentSymbol {
-                    name: "schema::*".to_string(),
-                    detail: None,
-                    kind: LspSymbolKind::NAMESPACE,
-                    tags: None,
-                    deprecated: None,
-                    range: r,
-                    selection_range: r,
-                    children: None,
-                });
-            }
             Item::Import(ast::ImportDecl::ModuleOrSymbol { path, alias, span }) => {
                 let label = match alias {
                     Some(a) => format!("{} as {}", path.display(), a.node),
@@ -1659,25 +1633,9 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
         .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
         .strip_suffix("::")
     {
-        let (segments, before_path) = trailing_path_segments(before_colons);
+        let (segments, _) = trailing_path_segments(before_colons);
         if segments.as_slice() == ["schema"] {
             let mut items = Vec::new();
-            let in_import = before_path
-                .trim_end()
-                .strip_suffix("import")
-                .is_some_and(|head| {
-                    head.chars()
-                        .next_back()
-                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-                });
-            if in_import {
-                items.push(CompletionItem {
-                    label: "*".to_string(),
-                    kind: Some(CompletionItemKind::KEYWORD),
-                    detail: Some("Import all tables".to_string()),
-                    ..CompletionItem::default()
-                });
-            }
             for (tname, ts) in &doc.catalog.tables {
                 items.push(CompletionItem {
                     label: tname.clone(),

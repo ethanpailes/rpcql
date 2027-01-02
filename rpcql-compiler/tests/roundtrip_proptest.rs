@@ -451,7 +451,6 @@ fn arb_cb() -> BoxedStrategy<QueryCallback> {
 fn arb_import() -> impl Strategy<Value = ImportDecl> {
     prop_oneof![
         arb_ident().prop_map(|name| ImportDecl::Table { name, span: z() }),
-        Just(ImportDecl::SchemaWildcard { span: z() }),
         (arb_type_path(true), prop::option::of(arb_ident())).prop_map(|(path, alias)| {
             ImportDecl::ModuleOrSymbol {
                 path,

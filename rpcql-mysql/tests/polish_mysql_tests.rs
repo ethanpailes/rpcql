@@ -494,6 +494,7 @@ fn dialect_metadata_and_capabilities_mysql_vs_mariadb() {
             framed_ranking_windows: false,
             row_locking: true,
             row_lock_share_modifiers: true,
+            row_lock_outer_join: true,
         }
     );
     assert_eq!(
@@ -505,6 +506,7 @@ fn dialect_metadata_and_capabilities_mysql_vs_mariadb() {
             framed_ranking_windows: false,
             row_locking: true,
             row_lock_share_modifiers: false,
+            row_lock_outer_join: true,
         }
     );
 
@@ -1029,6 +1031,7 @@ fn unsupported_capabilities_rejected_on_mariadb_and_direct_lowering() {
     let ret_mod = ModPlan {
         table: "items".into(),
         row_type: RecordType::new(fields.clone()),
+        generated: Default::default(),
         kind: ModPlanKind::Delete {
             predicates: vec![],
             exists_filters: vec![],
@@ -1047,6 +1050,7 @@ fn unsupported_capabilities_rejected_on_mariadb_and_direct_lowering() {
     let targeted_mod = ModPlan {
         table: "items".into(),
         row_type: RecordType::new(fields),
+        generated: Default::default(),
         kind: ModPlanKind::InsertValues {
             columns: vec![],
             values: vec![],
@@ -1067,6 +1071,7 @@ fn mariadb_insert_rel_propagates_flavor_to_subquery() {
     let plan = ModPlan {
         table: "dst".into(),
         row_type: RecordType::new(fields),
+        generated: Default::default(),
         kind: ModPlanKind::InsertRel {
             columns: vec!["id".into()],
             source: simple_scan_graph(
@@ -1231,6 +1236,7 @@ fn self_referencing_detection_handles_mixed_case_scan_in_raw_ir() {
     let plan = ModPlan {
         table: "users".into(),
         row_type: RecordType::new(fields),
+        generated: Default::default(),
         kind: ModPlanKind::Delete {
             predicates: vec![],
             exists_filters: vec![ModExistsFilter {
@@ -1623,12 +1629,19 @@ modify from_rel_upsert(min_q: int, bonus: int) {
     let planner = MysqlPlanner::new();
 
     let ei = planner.plan_mod_json(&m, "empty_ignore", &json!([])).unwrap().unwrap();
-    assert_eq!(ei.sql, "INSERT IGNORE INTO `items` () VALUES ()");
+    assert_eq!(
+        ei.sql,
+        "INSERT INTO `items` () VALUES () ON DUPLICATE KEY UPDATE `id` = `items`.`id`"
+    );
 
-    // Dynamic empty updater becomes INSERT IGNORE (per SEMANTICS.md).
+    // Dynamic empty updater becomes a no-op ON DUPLICATE KEY UPDATE (per SEMANTICS.md).
     let d0 = planner.plan_mod_json(&m, "dyn_upsert", &json!(["A", "One", 1, null])).unwrap().unwrap();
-    assert!(d0.sql.starts_with("INSERT IGNORE INTO `items`"), "{}", d0.sql);
-    assert!(!d0.sql.contains("ON DUPLICATE KEY"), "{}", d0.sql);
+    assert!(d0.sql.starts_with("INSERT INTO `items`"), "{}", d0.sql);
+    assert!(
+        d0.sql.ends_with("ON DUPLICATE KEY UPDATE `sku` = `items`.`sku`"),
+        "{}",
+        d0.sql
+    );
     assert_eq!(d0.params.len(), 3);
 
     // Dynamic non-empty updater emits ON DUPLICATE KEY UPDATE with RHS param trailing insert params.
@@ -1650,14 +1663,24 @@ modify from_rel_upsert(min_q: int, bonus: int) {
         )
         .unwrap()
         .unwrap();
-    assert!(bi.sql.starts_with("INSERT IGNORE INTO `items`"), "{}", bi.sql);
+    assert!(bi.sql.starts_with("INSERT INTO `items`"), "{}", bi.sql);
+    assert!(
+        bi.sql.ends_with("ON DUPLICATE KEY UPDATE `sku` = `items`.`sku`"),
+        "{}",
+        bi.sql
+    );
     assert_eq!(bi.params.len(), 6);
 
     let bd0 = planner
         .plan_mod_json(&m, "bulk_dyn_upsert", &json!([[{"sku": "A", "name": "One", "qty": 1}], false]))
         .unwrap()
         .unwrap();
-    assert!(bd0.sql.starts_with("INSERT IGNORE INTO `items`"), "{}", bd0.sql);
+    assert!(bd0.sql.starts_with("INSERT INTO `items`"), "{}", bd0.sql);
+    assert!(
+        bd0.sql.ends_with("ON DUPLICATE KEY UPDATE `sku` = `items`.`sku`"),
+        "{}",
+        bd0.sql
+    );
 
     // InsertRel variants and param order.
     let rp = planner.plan_mod_json(&m, "from_rel_plain", &json!([5])).unwrap().unwrap();
@@ -1666,7 +1689,12 @@ modify from_rel_upsert(min_q: int, bonus: int) {
     assert_eq!(rp.params, vec![Some(MysqlScalar::Int(5))]);
 
     let ri = planner.plan_mod_json(&m, "from_rel_ignore", &json!([5])).unwrap().unwrap();
-    assert!(ri.sql.starts_with("INSERT IGNORE INTO `items` ("), "{}", ri.sql);
+    assert!(ri.sql.starts_with("INSERT INTO `items` ("), "{}", ri.sql);
+    assert!(
+        ri.sql.ends_with("ON DUPLICATE KEY UPDATE `name` = `items`.`name`"),
+        "{}",
+        ri.sql
+    );
 
     let ru = planner.plan_mod_json(&m, "from_rel_upsert", &json!([5, 11])).unwrap().unwrap();
     assert!(ru.sql.contains("ON DUPLICATE KEY UPDATE `qty` = (VALUES(`qty`) + ?)"), "{}", ru.sql);
@@ -1678,6 +1706,7 @@ fn insert_rel_empty_columns_does_not_emit_invalid_select_1() {
     let plan = ModPlan {
         table: "def_t".into(),
         row_type: RecordType::new(BTreeMap::new()),
+        generated: Default::default(),
         kind: ModPlanKind::InsertRel {
             columns: vec![],
             source: simple_scan_graph("src", None),
@@ -2459,7 +2488,6 @@ query set_kinds() {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): MysqlDialect::scalar_fn_sig declares `concat(text, text)`, but checker.rs rejects `concat` in queries because SEMANTICS 5.4 reserves it as a script-only list builtin; either allow it or drop it from the dialect"]
 fn mysql_concat_host_fn_callable_in_query() {
     let ddl = "CREATE TABLE t (a VARCHAR(16) NOT NULL, b VARCHAR(16) NOT NULL);";
     let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
@@ -2471,6 +2499,66 @@ fn mysql_concat_host_fn_callable_in_query() {
         .unwrap()
         .sql;
     assert!(sql.contains("concat("), "{sql}");
+}
+
+#[test]
+fn mysql_and_mariadb_allow_left_join_row_lock_and_skip_generated_col_in_on_conflict() {
+    let ddl = r#"
+CREATE TABLE a (id BIGINT AUTO_INCREMENT PRIMARY KEY, a_gen BIGINT GENERATED ALWAYS AS (id + 1) STORED);
+CREATE TABLE b (id BIGINT PRIMARY KEY, aid BIGINT NOT NULL);
+"#;
+    let cat = MysqlDialect.load_schema_ddl(ddl).unwrap();
+    let lock_src = "query q() { schema::a.left_join(schema::b, \\(a, b) -> a.id == b.aid, \\(a, _b) -> { id: a.id }).lock_for_update() }";
+    assert!(rpcql_compiler::compile(lock_src, &cat, &MysqlDialect).is_ok());
+    assert!(rpcql_compiler::compile(lock_src, &cat, &MariadbDialect).is_ok());
+
+    let ins_src = "modify m() { schema::a.insert({}).on_conflict() }";
+    let compiled = rpcql_compiler::compile(ins_src, &cat, &MysqlDialect).unwrap();
+    let sql = MysqlPlanner::new()
+        .plan_mod_json(&compiled.module, "m", &json!([]))
+        .unwrap()
+        .unwrap()
+        .sql;
+    assert_eq!(
+        sql,
+        "INSERT INTO `a` () VALUES () ON DUPLICATE KEY UPDATE `id` = `a`.`id`"
+    );
+}
+
+#[test]
+fn raw_ir_noop_update_skips_generated_inserted_columns() {
+    let mut fields = BTreeMap::new();
+    fields.insert("a_gen".to_string(), Type::int());
+    fields.insert("b".to_string(), Type::int());
+    fields.insert("c_fallback".to_string(), Type::int());
+    let plan = ModPlan {
+        table: "t".into(),
+        row_type: RecordType::new(fields),
+        generated: std::collections::BTreeSet::from(["a_gen".to_string()]),
+        kind: ModPlanKind::InsertValues {
+            columns: vec!["a_gen".into(), "b".into()],
+            values: vec![
+                ScalarIr {
+                    kind: ScalarIrKind::Literal(Literal::Int(1)),
+                    ty: Type::int(),
+                },
+                ScalarIr {
+                    kind: ScalarIrKind::Literal(Literal::Int(2)),
+                    ty: Type::int(),
+                },
+            ],
+            on_conflict: Some(OnConflictClause {
+                target: vec![],
+                action: OnConflictAction::DoNothing,
+            }),
+        },
+        returning: None,
+    };
+    let sql = lower_mod(&plan, &[]).unwrap().unwrap().sql;
+    assert_eq!(
+        sql,
+        "INSERT INTO `t` (`a_gen`, `b`) VALUES (1, 2) ON DUPLICATE KEY UPDATE `b` = `t`.`b`"
+    );
 }
 
 #[test]

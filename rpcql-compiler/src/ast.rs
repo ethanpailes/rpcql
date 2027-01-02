@@ -138,9 +138,6 @@ pub enum ImportDecl {
         name: Ident,
         span: Span,
     },
-    SchemaWildcard {
-        span: Span,
-    },
     ModuleOrSymbol {
         path: TypePath,
         alias: Option<Ident>,
@@ -151,9 +148,7 @@ pub enum ImportDecl {
 impl ImportDecl {
     pub fn span(&self) -> Span {
         match self {
-            ImportDecl::Table { span, .. }
-            | ImportDecl::SchemaWildcard { span }
-            | ImportDecl::ModuleOrSymbol { span, .. } => *span,
+            ImportDecl::Table { span, .. } | ImportDecl::ModuleOrSymbol { span, .. } => *span,
         }
     }
 }

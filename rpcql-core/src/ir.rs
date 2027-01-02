@@ -6,6 +6,7 @@ use crate::types::{
     Type,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledModule {
@@ -615,6 +616,19 @@ pub enum ScalarIrKind {
         removes: Vec<String>,
         renames: Vec<(String, String)>,
     },
+    /// Tuple of staged query expressions (eliminated during beta-reduction before SQL lowering).
+    Tuple(Vec<ScalarIr>),
+    /// Tuple projection on a staged query expression (eliminated during beta-reduction before SQL lowering).
+    TupleIndex {
+        expr: Box<ScalarIr>,
+        index: usize,
+    },
+    /// Field projection on a staged non-row expression such as a tuple element
+    /// (eliminated during beta-reduction before SQL lowering).
+    Field {
+        expr: Box<ScalarIr>,
+        field: String,
+    },
 }
 
 /// Final callback-free relational algebra DAG produced by `rpcql-interp`.
@@ -726,6 +740,9 @@ pub enum RelNodeKind {
 pub struct ModPlan {
     pub table: String,
     pub row_type: RecordType,
+    /// Read-only generated columns on `table` (excluded when picking a MySQL no-op upsert column).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub generated: BTreeSet<String>,
     pub kind: ModPlanKind,
     pub returning: Option<ReturningClause>,
 }
@@ -789,7 +806,7 @@ pub struct ModUpdateFrom {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OnConflictClause {
     /// Conflict target column names (empty for untargeted `ON CONFLICT DO NOTHING` or MySQL
-    /// `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`).
+    /// `ON DUPLICATE KEY UPDATE`).
     pub target: Vec<String>,
     pub action: OnConflictAction,
 }

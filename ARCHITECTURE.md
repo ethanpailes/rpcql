@@ -118,7 +118,7 @@ The compile-time and script-execution contract is split into two traits in `rpcq
 
 Requires no database connection. Supplies:
 - **Scalar types**: Lowercase type names (including required `bool` and `int`), literal compatibility, `==`/orderability, numeric/arithmetic operator signatures, `avg` return type, and `can_cast(from, to)`.
-- **`Capabilities`**: Compile-time feature flags checked by both `rpcql-compiler` and `rpcql-lsp` (all default to `true`): `returning`, `full_outer_join`, `targeted_on_conflict`, `framed_ranking_windows`, `row_locking`, and `row_lock_share_modifiers`.
+- **`Capabilities`**: Compile-time feature flags checked by both `rpcql-compiler` and `rpcql-lsp` (all default to `true`): `returning`, `full_outer_join`, `targeted_on_conflict`, `framed_ranking_windows`, `row_locking`, `row_lock_share_modifiers`, and `row_lock_outer_join`.
 - **Schema loading**: Converts backend DDL into a canonical `Catalog` (mapping tables to `RecordType`s with nullable columns as `Maybe<T>`, `DEFAULT` and `GENERATED ALWAYS` flags, and custom type names such as PostgreSQL `ENUM`s).
 - **Host functions**: Type signatures for engine-provided scalar functions and custom aggregates.
 - **SQL lowering**: Lowers `RelGraph` and `ModPlan` into parameterized `SqlQuery` strings matching the target dialect (placeholder syntax, `NULLS FIRST`/`NULLS LAST`, `IN (...)` vs. `= ANY(...)`, `WITH` CTEs, identifier quoting, row locking clauses, etc.).
@@ -214,7 +214,7 @@ Every serialized artifact includes a top-level integer `format_version` (current
 
 - Pure-Rust client-side SQL planner (`MysqlPlanner`) exposing `plan_query_json`, `plan_query_value_json`, and `plan_mod_json`, plus a C ABI (`librpcql_mysql`) wrapped by `go/rpcqlmysql`, `java/rpcqlmysql`, `node/rpcqlmysql`, and `python/rpcqlmysql`. Applications execute the emitted SQL directly on their chosen driver (and handle transactions directly on their connection/pool).
 - Houses both **`MysqlDialect`** (`"mysql"`, MySQL 8+) and **`MariadbDialect`** (`"mariadb"`, MariaDB 10.6+). `MysqlPlanner` selects the flavor automatically from `module.dialect`, so both share the DDL parser, C ABI, FFI wrappers, and `rpcql-gen` client templates.
-- Both set `returning = false`, `full_outer_join = false`, `targeted_on_conflict = false`, `framed_ranking_windows = false`, and `row_locking = true`. They differ on `row_lock_share_modifiers`: `mysql` (`true`) emits `FOR SHARE [NOWAIT | SKIP LOCKED]`, while `mariadb` (`false`) emits `LOCK IN SHARE MODE` for bare `lock_for_share()` and rejects `nowait`/`skip_locked` on `lock_for_share` at compile time. Both emit `UPDATE t INNER JOIN (...) ON (...) SET t.col = ...` for `update_from_join` with parameters ordered to match `?` placeholders.
+- Both set `returning = false`, `full_outer_join = false`, `targeted_on_conflict = false`, `framed_ranking_windows = false`, `row_locking = true`, and `row_lock_outer_join = true`. They differ on `row_lock_share_modifiers`: `mysql` (`true`) emits `FOR SHARE [NOWAIT | SKIP LOCKED]`, while `mariadb` (`false`) emits `LOCK IN SHARE MODE` for bare `lock_for_share()` and rejects `nowait`/`skip_locked` on `lock_for_share` at compile time. Both emit `UPDATE t INNER JOIN (...) ON (...) SET t.col = ...` for `update_from_join` with parameters ordered to match `?` placeholders.
 
 ---
 

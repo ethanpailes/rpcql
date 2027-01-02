@@ -322,6 +322,7 @@ struct SubprocessDialect {
     scalars: HashMap<String, ScalarTypeInfo>,
     scalar_fn_map: HashMap<String, FnSig>,
     agg_fn_map: HashMap<String, FnSig>,
+    can_cast_cache: Mutex<HashMap<(ScalarType, ScalarType), bool>>,
     pipe: Arc<Mutex<ChildPipe>>,
 }
 
@@ -350,6 +351,7 @@ impl SubprocessDialect {
             scalars,
             scalar_fn_map,
             agg_fn_map,
+            can_cast_cache: Mutex::new(HashMap::new()),
             pipe,
         }
     }
@@ -386,6 +388,40 @@ impl Dialect for SubprocessDialect {
 
     fn is_equatable(&self, ty: &ScalarType) -> bool {
         self.scalars.get(ty.as_str()).is_some_and(|s| s.equatable)
+    }
+
+    fn can_cast(&self, from: &ScalarType, to: &ScalarType) -> bool {
+        if !self.is_scalar(from.as_str()) || !self.is_scalar(to.as_str()) {
+            return false;
+        }
+        let key = (from.clone(), to.clone());
+        if let Ok(cache) = self.can_cast_cache.lock()
+            && let Some(&allowed) = cache.get(&key)
+        {
+            return allowed;
+        }
+        #[derive(Serialize)]
+        struct Params<'a> {
+            from: &'a str,
+            to: &'a str,
+        }
+        let allowed = match self.pipe.lock() {
+            Ok(mut guard) => match guard.call::<_, bool>(
+                "can_cast",
+                &Params {
+                    from: from.as_str(),
+                    to: to.as_str(),
+                },
+            ) {
+                Ok(allowed) => allowed,
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        if let Ok(mut cache) = self.can_cast_cache.lock() {
+            cache.insert(key, allowed);
+        }
+        allowed
     }
 
     fn int_literal_type(&self) -> ScalarType {

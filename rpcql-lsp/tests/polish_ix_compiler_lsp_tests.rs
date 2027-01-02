@@ -799,8 +799,8 @@ query list_inline() {
     base.left_join(schema::orders, \\(u, o) -> u.id == o.user_id, \\(u, o) -> { id: u.id, total: o.total })
 }
 
-query via_wildcard() {
-    import schema::*;
+query via_block_import() {
+    import schema::users;
     users.map(\\u -> { id: u.id })
 }
 ";
@@ -830,20 +830,20 @@ query other_q() {
     let loc2 = goto_scalar(features::goto_definition(qdoc, pos_of(q_src, "typeof(schema::users)", 16)));
     assert_eq!(loc2.uri, schema_uri);
 
-    // References unify inline `schema::users`, `typeof(schema::users)`, wildcard `users`, and closed `import schema::users;` + use.
+    // References unify inline `schema::users`, `typeof(schema::users)`, block-imported `users` (import + use), and closed `import schema::users;` + use.
     let refs = features::references(&state, qdoc, pos_of(q_src, "base = schema::users", 16), true).unwrap();
-    assert_eq!(refs.iter().filter(|l| l.uri == q_uri).count(), 3, "{refs:?}");
+    assert_eq!(refs.iter().filter(|l| l.uri == q_uri).count(), 4, "{refs:?}");
     assert_eq!(refs.iter().filter(|l| l.uri == closed_uri).count(), 2, "{refs:?}");
 
-    // Document highlight finds all 3 `users` occurrences in `queries.rpcql`.
+    // Document highlight finds all 4 `users` occurrences in `queries.rpcql`.
     let hl = features::document_highlight(qdoc, pos_of(q_src, "base = schema::users", 16)).unwrap();
-    assert_eq!(hl.len(), 3, "{hl:?}");
+    assert_eq!(hl.len(), 4, "{hl:?}");
 
     // Rename is rejected on inline `schema::users`.
     assert!(features::prepare_rename(qdoc, pos_of(q_src, "base = schema::users", 16)).is_none());
     assert!(features::rename(&state, qdoc, pos_of(q_src, "base = schema::users", 16), "accounts").is_err());
 
-    // Inline `schema::` completion omits `*`, `import schema::` includes `*`, `schema::users.` gives rel ops,
+    // Both inline `schema::` and `import schema::` completions omit `*`, `schema::users.` gives rel ops,
     // `left_join` right-hand side `o.` gives `Maybe<...>`, and `*Filter` auto-derefs on `p.`.
     // Test each incomplete snippet separately so parse errors in one item don't mask another.
     let imp_src = "import schema::\n";
@@ -852,7 +852,7 @@ query other_q() {
         state.get(&q_uri).unwrap(),
         pos_of(imp_src, "import schema::", 15),
     ));
-    assert!(imp_labels.contains(&"*".to_string()));
+    assert!(!imp_labels.contains(&"*".to_string()), "{imp_labels:?}");
     assert!(imp_labels.contains(&"users".to_string()));
     assert!(imp_labels.contains(&"orders".to_string()));
 
@@ -1097,7 +1097,7 @@ ALTER TABLE notes ADD COLUMN pinned boolean NOT NULL DEFAULT false;
     let pg_schema_uri = path_to_uri(&pg_proj.write("schema.sql", pg_schema)).unwrap();
     let pg_src = "\
 query pg_all() {
-    let joined = schema::accounts.outer_join(
+    let _joined = schema::accounts.outer_join(
         schema::notes,
         \\(a, n) -> a.id == n.account_id,
         \\(a, n) -> { role: a.role, pinned: n.pinned }
@@ -1107,7 +1107,7 @@ query pg_all() {
         rows(..=@),
         \\a -> { id: a.id, rn: row_number(), lo: ilike(a.role, \"a%\"), u: gen_random_uuid() }
     );
-    joined.lock_for_share(nowait)
+    schema::accounts.map(\\a -> { id: a.id }).lock_for_share(nowait)
 }
 
 modify pg_upsert(ext_id: uuid, role: text) {

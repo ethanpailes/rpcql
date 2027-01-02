@@ -130,6 +130,7 @@ fn dialect_metadata_and_capabilities() {
     let caps = d.capabilities();
     assert!(!caps.row_locking);
     assert!(!caps.row_lock_share_modifiers);
+    assert!(!caps.row_lock_outer_join);
     assert!(caps.returning);
     assert!(caps.full_outer_join);
     assert!(caps.targeted_on_conflict);
@@ -1840,6 +1841,7 @@ fn direct_lowering_error_paths() {
     let plan_empty = ModPlan {
         table: "t".into(),
         row_type: base_rec.clone(),
+        generated: Default::default(),
         kind: ModPlanKind::InsertMany {
             columns: vec!["id".into()],
             rows: vec![],
@@ -1853,6 +1855,7 @@ fn direct_lowering_error_paths() {
     let plan_noop = ModPlan {
         table: "t".into(),
         row_type: base_rec,
+        generated: Default::default(),
         kind: ModPlanKind::Update {
             predicates: vec![],
             exists_filters: vec![],

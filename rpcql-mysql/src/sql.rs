@@ -278,28 +278,47 @@ pub(crate) fn lower_mod_with_flavor(
         saved_row_cols: None,
     };
 
-    let classify_on_conflict = |oc: Option<&OnConflictClause>,
-                                emitter: &mut Emitter<'_>,
-                                table: &str,
-                                row_type: &rpcql_core::RecordType|
-     -> Result<(bool, String), DialectError> {
+    let format_on_conflict = |oc: Option<&OnConflictClause>,
+                              emitter: &mut Emitter<'_>,
+                              table: &str,
+                              row_type: &rpcql_core::RecordType,
+                              inserted_columns: &[String]|
+     -> Result<String, DialectError> {
         let Some(oc) = oc else {
-            return Ok((false, String::new()));
+            return Ok(String::new());
         };
         if !oc.target.is_empty() {
             return Err(DialectError(
                 "MySQL does not support column-targeted `on_conflict(:col, ...)`; omit target columns (`on_conflict(...)`) to handle any PRIMARY KEY or UNIQUE conflict".to_string(),
             ));
         }
+        let noop_update = || -> Result<String, DialectError> {
+            let col = inserted_columns
+                .iter()
+                .find(|c| !plan.generated.contains(*c))
+                .or_else(|| {
+                    row_type
+                        .fields
+                        .keys()
+                        .find(|c| !plan.generated.contains(*c))
+                })
+                .ok_or_else(|| {
+                    DialectError(format!(
+                        "MySQL `on_conflict()` requires at least one non-generated column on table `{table}`"
+                    ))
+                })?;
+            let col_sql = quote_ident(col);
+            Ok(format!(" ON DUPLICATE KEY UPDATE {col_sql} = {table_sql}.{col_sql}"))
+        };
         match &oc.action {
-            OnConflictAction::DoNothing => Ok((true, String::new())),
+            OnConflictAction::DoNothing => noop_update(),
             OnConflictAction::DoUpdate {
                 existing_row,
                 excluded_row,
                 assignments,
             } => {
                 if assignments.is_empty() {
-                    return Ok((true, String::new()));
+                    return noop_update();
                 }
                 let mut rows = HashMap::new();
                 rows.insert(*existing_row, table.to_string());
@@ -315,10 +334,7 @@ pub(crate) fn lower_mod_with_flavor(
                 );
                 emitter.excluded_row = prev_excl;
                 let set_parts = set_res?;
-                Ok((
-                    false,
-                    format!(" ON DUPLICATE KEY UPDATE {}", set_parts.join(", ")),
-                ))
+                Ok(format!(" ON DUPLICATE KEY UPDATE {}", set_parts.join(", ")))
             }
         }
     };
@@ -340,14 +356,14 @@ pub(crate) fn lower_mod_with_flavor(
                 }
                 format!("({}) VALUES ({})", cols_sql.join(", "), vals_sql.join(", "))
             };
-            let (ignore, suffix) = classify_on_conflict(
+            let suffix = format_on_conflict(
                 on_conflict.as_ref(),
                 &mut emitter,
                 &plan.table,
                 &plan.row_type,
+                columns,
             )?;
-            let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
-            format!("{kw} {table_sql} {body}{suffix}")
+            format!("INSERT INTO {table_sql} {body}{suffix}")
         }
         ModPlanKind::InsertMany {
             columns,
@@ -367,15 +383,15 @@ pub(crate) fn lower_mod_with_flavor(
                 }
                 tuples_sql.push(format!("({})", vals_sql.join(", ")));
             }
-            let (ignore, suffix) = classify_on_conflict(
+            let suffix = format_on_conflict(
                 on_conflict.as_ref(),
                 &mut emitter,
                 &plan.table,
                 &plan.row_type,
+                columns,
             )?;
-            let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
             format!(
-                "{kw} {table_sql} ({}) VALUES {}{suffix}",
+                "INSERT INTO {table_sql} ({}) VALUES {}{suffix}",
                 cols_sql.join(", "),
                 tuples_sql.join(", ")
             )
@@ -397,15 +413,15 @@ pub(crate) fn lower_mod_with_flavor(
                 .iter()
                 .map(|c| format!("`_src`.{}", quote_ident(c)))
                 .collect();
-            let (ignore, suffix) = classify_on_conflict(
+            let suffix = format_on_conflict(
                 on_conflict.as_ref(),
                 &mut emitter,
                 &plan.table,
                 &plan.row_type,
+                columns,
             )?;
-            let kw = if ignore { "INSERT IGNORE INTO" } else { "INSERT INTO" };
             format!(
-                "{kw} {table_sql} ({}) SELECT {} FROM ({}) AS `_src`{suffix}",
+                "INSERT INTO {table_sql} ({}) SELECT {} FROM ({}) AS `_src`{suffix}",
                 cols_sql.join(", "),
                 select_sql.join(", "),
                 sub.sql
@@ -1685,8 +1701,12 @@ fn col_read_in_scalar(s: &ScalarIr, target_row: RowId, col: &str) -> bool {
         }
         ScalarIrKind::HostCall { args, .. }
         | ScalarIrKind::CallbackCall { args, .. }
-        | ScalarIrKind::WindowCall { args, .. } => {
+        | ScalarIrKind::WindowCall { args, .. }
+        | ScalarIrKind::Tuple(args) => {
             args.iter().any(|a| col_read_in_scalar(a, target_row, col))
+        }
+        ScalarIrKind::TupleIndex { expr, .. } | ScalarIrKind::Field { expr, .. } => {
+            col_read_in_scalar(expr, target_row, col)
         }
         ScalarIrKind::Agg { arg, .. } => arg
             .as_deref()
@@ -1774,7 +1794,10 @@ fn subst_row_cols(
         | ScalarIrKind::WindowCall { .. }
         | ScalarIrKind::CallbackCall { .. }
         | ScalarIrKind::RecordLit(_)
-        | ScalarIrKind::RecordUpdate { .. } => return None,
+        | ScalarIrKind::RecordUpdate { .. }
+        | ScalarIrKind::Tuple(_)
+        | ScalarIrKind::TupleIndex { .. }
+        | ScalarIrKind::Field { .. } => return None,
     };
     Some(ScalarIr {
         kind,

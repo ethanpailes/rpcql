@@ -17,6 +17,13 @@ impl Dialect for PgDialect {
         self.scalar_types().contains(&name)
     }
 
+    fn capabilities(&self) -> rpcql_core::Capabilities {
+        rpcql_core::Capabilities {
+            row_lock_outer_join: false,
+            ..rpcql_core::Capabilities::default()
+        }
+    }
+
     fn scalar_types(&self) -> Vec<&str> {
         vec![
             "bool",

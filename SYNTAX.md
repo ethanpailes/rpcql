@@ -133,19 +133,18 @@ item           = import_decl
 `import` declarations bring either database tables from the host catalog (`schema`) or other `.rpcql` modules/symbols into scope.
 
 ```ebnf
-import_decl    = "import" "schema" "::" ( IDENT | "*" ) ";"
+import_decl    = "import" "schema" "::" IDENT ";"
                | "import" type_path ( "as" IDENT )? ";" ;
 ```
 
 (`as` is a contextual keyword recognized only inside `import_decl`.)
 
-- **Table imports** (`import schema::users;`, `import schema::*;`) may appear at the top level or inside any block. Tables may also be referenced directly inline as `schema::users` without an import.
+- **Table imports** (`import schema::users;`) may appear at the top level or inside any block. Tables may also be referenced directly inline as `schema::users` without an import. Wildcard imports (`*`) are not supported.
 - **Module and symbol imports** (`import inventory;`, `import common::pagination as page;`, `import common::Patch;`, `import common::Patch as P;`) may appear **only at the top level** and do **not** allow wildcard `*` imports.
 
 Examples:
 
 ```rust
-import schema::*;
 import schema::users;
 import inventory;
 import common::pagination as page;
@@ -604,7 +603,7 @@ old_rec {
    script_lambda = "fn" "(" lambda_param_list? ")" "->" expr
                  | "fn" "(" lambda_param_list? ")" ( "->" type_expr )? block ;
    ```
-   After `)`, if the next token is `{`, it is a block body with an inferred return type. If the next token is `->`, the parser distinguishes `-> type_expr block` from `-> expr` (a single-expression lambda body with inferred return type; note `-> { ... }` is parsed as a block expression with inferred return type).
+   After `)`, if the next token is `{`, it is a block body with an inferred return type. If the next token is `->`, `-> type_expr { ... }` **always** parses as an explicit return type followed by a block body (never as a struct-literal expression body); otherwise `-> expr` parses a single-expression body with an inferred return type (note `-> { ... }` is parsed as a block expression with an inferred return type). To return a struct literal without writing an explicit return type, wrap it in braces or parentheses: `fn(v) -> { Pair { a: v } }` or `fn(v) -> (Pair { a: v })`.
 7. **Float literal vs. tuple access**:
    `t.0.1` tokenizes as `IDENT(".") INT_LIT(".") INT_LIT`, not `IDENT(".") FLOAT_LIT`, whenever `.` immediately precedes a digit in `postfix_op`.
 8. **Enum unit variants vs. bindings in `match_pattern`**:

@@ -41,6 +41,7 @@ requests (e.g. for the lifetime of an `rpcqlc` invocation or an `rpcql-lsp` work
 | Method | Params | Result | Notes |
 | --- | --- | --- | --- |
 | `info` | `{}` | `DialectInfo` | Called once immediately after spawn; cached in memory for typechecking and LSP. |
+| `can_cast` | `{"from":"<scalar>","to":"<scalar>"}` | `bool` | Called only when both `from` and `to` are declared scalar types. Responses are cached for the lifetime of the backend session, so `can_cast` must be pure and deterministic. |
 | `load_ddl` | `{"ddl":"..."}` | `Catalog` | Parses DDL text into an `rpcql-core` `Catalog` offline. |
 | `lower_query` | `{"graph":RelGraph,"param_shapes":[ParamShape]}` | `SqlQuery` | Lowers a callback-free `RelGraph` into parameterized SQL. |
 | `lower_mod` | `{"plan":ModPlan,"param_shapes":[ParamShape]}` | `SqlQuery \| null` | Lowers a `ModPlan` (`null` for a dynamic zero-column no-op `update`). |
@@ -74,7 +75,8 @@ requests (e.g. for the lifetime of an `rpcqlc` invocation or an `rpcql-lsp` work
     "targeted_on_conflict": true,
     "framed_ranking_windows": true,
     "row_locking": true,
-    "row_lock_share_modifiers": true
+    "row_lock_share_modifiers": true,
+    "row_lock_outer_join": true
   }
 }
 ```
@@ -88,3 +90,4 @@ requests (e.g. for the lifetime of an `rpcqlc` invocation or an `rpcql-lsp` work
   - `framed_ranking_windows` — explicit `rows(...)` / `range(...)` frames with ranking or navigation window functions (`row_number`, `rank`, `dense_rank`, `ntile`, `percent_rank`, `cume_dist`, `lag`, `lead`).
   - `row_locking` — `.lock_for_update(...)` and `.lock_for_share(...)` (`false` on SQLite).
   - `row_lock_share_modifiers` — `nowait` and `skip_locked` modifiers on `.lock_for_share(...)` (`false` on MariaDB, where bare `.lock_for_share()` lowers to `LOCK IN SHARE MODE`).
+  - `row_lock_outer_join` — `.lock_for_update(...)` / `.lock_for_share(...)` on outer joins (`left_join`, `right_join`, `outer_join`; `false` on PostgreSQL and SQLite, `true` on MySQL/MariaDB).

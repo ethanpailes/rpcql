@@ -248,7 +248,12 @@ fn plans_delete_and_on_conflict_and_rejects_targeted_conflict() {
         .plan_mod_json(&compiled.module, "ins_ignore", &json!([1, "A", "Item", 2]))
         .unwrap()
         .unwrap();
-    assert!(ign.sql.starts_with("INSERT IGNORE INTO `items`"), "{}", ign.sql);
+    assert!(ign.sql.starts_with("INSERT INTO `items`"), "{}", ign.sql);
+    assert!(
+        ign.sql.ends_with("ON DUPLICATE KEY UPDATE `id` = `items`.`id`"),
+        "{}",
+        ign.sql
+    );
 
     let up = planner
         .plan_mod_json(&compiled.module, "upsert", &json!([1, "A", "Item", 2]))

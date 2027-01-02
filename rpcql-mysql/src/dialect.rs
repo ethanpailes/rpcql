@@ -36,6 +36,7 @@ impl Dialect for MysqlDialect {
             framed_ranking_windows: false,
             row_locking: true,
             row_lock_share_modifiers: true,
+            row_lock_outer_join: true,
         }
     }
 
@@ -234,6 +235,7 @@ impl Dialect for MariadbDialect {
             framed_ranking_windows: false,
             row_locking: true,
             row_lock_share_modifiers: false,
+            row_lock_outer_join: true,
         }
     }
 

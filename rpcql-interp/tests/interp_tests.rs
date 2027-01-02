@@ -72,7 +72,12 @@ fn assert_graph_pure(graph: &RelGraph) {
 
 fn assert_scalar_pure(s: &ScalarIr) {
     match &s.kind {
-        ScalarIrKind::Capture(_) | ScalarIrKind::InCapture { .. } | ScalarIrKind::CallbackCall { .. } => {
+        ScalarIrKind::Capture(_)
+        | ScalarIrKind::InCapture { .. }
+        | ScalarIrKind::CallbackCall { .. }
+        | ScalarIrKind::Tuple(_)
+        | ScalarIrKind::TupleIndex { .. }
+        | ScalarIrKind::Field { .. } => {
             panic!("un-eliminated staging node leaked into RelGraph: {s:?}");
         }
         ScalarIrKind::Unary { expr, .. }

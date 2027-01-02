@@ -364,7 +364,10 @@ impl Audit<'_> {
             }
             ScalarIrKind::Capture(_)
             | ScalarIrKind::InCapture { .. }
-            | ScalarIrKind::CallbackCall { .. } => {
+            | ScalarIrKind::CallbackCall { .. }
+            | ScalarIrKind::Tuple(_)
+            | ScalarIrKind::TupleIndex { .. }
+            | ScalarIrKind::Field { .. } => {
                 self.problems
                     .insert(format!("{ctx}: staging node left in plan"));
             }
@@ -992,7 +995,12 @@ fn format_diags(src: &str, ds: &[rpcql_compiler::Diagnostic]) -> String {
 
 /// Compiles `src` with every catalog table imported.
 fn module(src: &str) -> CompiledModule {
-    let src = format!("import schema::*;\n{src}");
+    let imports: String = catalog()
+        .tables
+        .keys()
+        .map(|t| format!("import schema::{t};\n"))
+        .collect();
+    let src = format!("{imports}{src}");
     compile_multi(&src, &[]).unwrap_or_else(|e| panic!("compile failed:\n{e}"))
 }
 
@@ -2093,7 +2101,8 @@ query ctor() -> Ev { let c = Ev::Y; c(ids(1), 2) }
 
 // ---- Suites ----
 
-const SUITE_TYPES: &str = r#"import schema::*;
+const SUITE_TYPES: &str = r#"import schema::users;
+import schema::archive;
 struct Page { rows: rel { id: int }, top: First<{ id: int }>, only: One<{ id: int }>, ev: Ev, inner: Maybe<Inner>, list: List<Inner>, n: int }
 struct Inner { xs: rel { id: int }, tag: string }
 struct Wrap<T> { v: T, n: int }
@@ -2273,7 +2282,7 @@ query tables() { schema::users.inner_join(schema::orders, \(u, o) -> u.id == o.u
 
 #[test]
 fn same_named_items_stay_distinct_across_modules() {
-    let entry = r#"import schema::*;
+    let entry = r#"import schema::users;
 import m1;
 import m2 as other;
 struct S { a: int }
@@ -2295,12 +2304,12 @@ query event() -> m2::Ev { m2::ev() }
         &[
             (
                 "m1",
-                "import schema::*;\nstruct S { a: int }\nenum E { A(int) }\nfn go(s: S) -> int { s.a * 10 }\n\
+                "import schema::archive;\nstruct S { a: int }\nenum E { A(int) }\nfn go(s: S) -> int { s.a * 10 }\n\
                  fn read(e: E) -> int { match e { E::A(n) => n } }\nquery q() { archive.map(\\a -> { a.id }) }",
             ),
             (
                 "m2",
-                "import schema::*;\nstruct S { b: int }\nenum E { Z, A((int, int)) }\nenum Ev { Q { zz: rel { id: int }, aa: One<{ id: int }> } }\n\
+                "import schema::archive;\nimport schema::orders;\nstruct S { b: int }\nenum E { Z, A((int, int)) }\nenum Ev { Q { zz: rel { id: int }, aa: One<{ id: int }> } }\n\
                  fn go(s: S) -> int { s.b * 100 }\nfn read(e: E) -> int { match e { E::Z => 0, E::A((a, b)) => a * 10 + b } }\n\
                  fn ev() -> Ev { let r = archive.map(\\a -> { a.id }); Ev::Q { aa: r.one(), zz: r } }\n\
                  query q() { orders.map(\\o -> { o.amount }) }\nmodify w() { orders.filter(\\o -> o.order_id == 1).delete() }",
@@ -2337,8 +2346,7 @@ query event() -> m2::Ev { m2::ev() }
 #[test]
 fn suite_calls_reach_other_modules() {
     let plan = compile_plan(
-        r#"import schema::*;
-import inv;
+        r#"import inv;
 import inv::sub::deep as dq;
 import inv::Page;
 query top() { inv::helper() }
@@ -2358,7 +2366,7 @@ suite s {
         &[
             (
                 "inv",
-                "import schema::*;\nstruct Page { r: rel { id: int } }\nfn helper() -> rel { id: int } { archive.map(\\a -> { a.id }) }\n\
+                "import schema::archive;\nstruct Page { r: rel { id: int } }\nfn helper() -> rel { id: int } { archive.map(\\a -> { a.id }) }\n\
                  query q() { helper() }\nquery page() -> Page { Page { r: helper() } }\n\
                  suite fx { db base { archive { { id: 1, name: \"a\" } } } test inner() using base { assert_eq(len(q()), 1); } }",
             ),
@@ -2520,26 +2528,72 @@ query q() { let ids = [1, 2]; users.filter(negate(\u -> u.id in ids)).map(\u -> 
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): forwarding a whole pair, `\\x -> p(x)` with `p: \\(A, B) -> bool`, compiles but fails at runtime (`callback expected 2 argument(s), found 1`); expected it to equal `p`"]
 fn whole_pair_parameter_can_be_forwarded_to_a_pair_callback() {
     let m = module(
         r#"
-query q() {
+query q_fwd() {
     let p = \(u, o) -> u.id == o.user_id;
     users.inner_join(orders, \x -> p(x), \(u, o) -> { u.id, o.amount })
 }
+query q_idx() {
+    users.inner_join(orders, \x -> x.0.id == x.1.user_id, \x -> { id: x.0.id, amount: x.1.amount })
+}
+query q_rev() {
+    let p = \x -> x.0.id == x.1.user_id;
+    users.inner_join(orders, \(u, o) -> p(u, o), \(u, o) -> { u.id, o.amount })
+}
+query q_poly() {
+    let p = \(u, o) -> u.id == o.user_id;
+    let id_cb = \x -> p(x);
+    users.inner_join(orders, id_cb, \(u, o) -> { u.id, o.amount })
+}
 "#,
     );
-    let out = Interpreter::new(&m, &MockRuntime)
-        .eval_query("q", vec![])
-        .map(|o| o.graph);
-    let problems = out.as_ref().map(|g| audit_graphs(&m, [g]));
-    assert_eq!(problems, Ok(vec![]));
+    let interp = Interpreter::new(&m, &MockRuntime);
+    for q in ["q_fwd", "q_idx", "q_rev", "q_poly"] {
+        let out = interp.eval_query(q, vec![]).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(audit_graphs(&m, [&out.graph]), Vec::<String>::new(), "{q}");
+    }
+    // Footprint stays exact (only referenced columns).
+    let ref_users = m.referenced_schema.get("users").unwrap();
+    assert_eq!(ref_users.columns.keys().cloned().collect::<Vec<_>>(), vec!["id"]);
+    let ref_orders = m.referenced_schema.get("orders").unwrap();
+    assert_eq!(
+        ref_orders.columns.keys().cloned().collect::<Vec<_>>(),
+        vec!["amount", "user_id"]
+    );
+
+    // Whole-pair forwarding in `update_from_join` preserves target-row checks and reduces cleanly.
+    let m_upd = module(
+        r#"
+type UserRow = { id: int, name: string, active: bool, age: Maybe<int>, score: int };
+type OrderRow = { order_id: int, user_id: int, amount: int, note: Maybe<string> };
+modify ok_upd() {
+    let pred = \x -> x.0.id == x.1.user_id;
+    let upd: \(UserRow, OrderRow) -> UserRow = \(u, o) -> u { score: o.amount };
+    users.update_from_join(orders, pred, \x -> upd(x))
+}
+"#,
+    );
+    let plan = Interpreter::new(&m_upd, &MockRuntime)
+        .eval_modify("ok_upd", vec![])
+        .unwrap()
+        .plan;
+    if let ModPlanKind::Update { from: Some(f), .. } = plan.kind {
+        assert_eq!(audit_graphs(&m_upd, [&f.source]), Vec::<String>::new());
+    } else {
+        panic!("expected update_from_join plan");
+    }
+    let bad_upd_fwd = compile_multi(
+        "import schema::users;\ntype U = { id: int, name: string, active: bool, age: Maybe<int>, score: int };\nmodify bad() { let b: \\(U, U) -> U = \\(_a, r) -> r { score: 1 }; users.update_from_join(users, \\x -> x.0.id == x.1.id, \\x -> b(x)) }",
+        &[],
+    );
+    assert!(bad_upd_fwd.is_err(), "expected forwarded update of second tuple element to be rejected");
 }
 
 #[test]
 fn record_valued_if_projection_is_usable() {
-    let src = r#"import schema::*;
+    let src = r#"import schema::users;
 query q() { users.map(\u -> if u.active { { id: u.id } } else { { id: 0 } }).map(\r -> { r.id }) }
 "#;
     // Rejecting the program at compile time would also be a valid fix.
@@ -2553,7 +2607,7 @@ query q() { users.map(\u -> if u.active { { id: u.id } } else { { id: 0 } }).map
 
 #[test]
 fn group_by_projection_can_update_a_callback_result() {
-    let src = r#"import schema::*;
+    let src = r#"import schema::orders;
 query q() {
     let f = \(k, c) -> { k: k, c: c };
     orders.group_by(:user_id, \o -> f(o.user_id, sum(o.amount)) { n: count() }).map(\r -> { r.k, r.n })

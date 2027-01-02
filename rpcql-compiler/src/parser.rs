@@ -228,11 +228,19 @@ impl Parser {
         let start = self.expect(&TokenKind::Import)?.span;
         if self.eat(&TokenKind::Schema).is_some() {
             self.expect(&TokenKind::ColonColon)?;
-            if self.eat(&TokenKind::Star).is_some() {
-                let end = self.expect(&TokenKind::Semi)?.span;
-                return Some(ImportDecl::SchemaWildcard {
-                    span: start.merge(end),
-                });
+            if let Some(star) = self.eat(&TokenKind::Star) {
+                self.error(
+                    star.span,
+                    "wildcard imports (`import schema::*;`) are not supported; use explicit `import schema::<table>;` or inline `schema::<table>`",
+                );
+                if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "as") {
+                    self.bump();
+                    if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                        self.bump();
+                    }
+                }
+                self.eat(&TokenKind::Semi);
+                return None;
             }
             let name = self.expect_ident()?;
             let end = self.expect(&TokenKind::Semi)?.span;
@@ -246,7 +254,7 @@ impl Parser {
             if let Some(star) = self.eat(&TokenKind::Star) {
                 self.error(
                     star.span,
-                    "wildcard imports are only allowed for `schema` (e.g. `import schema::*;`)",
+                    "wildcard imports are not supported; import specific modules, symbols, or tables explicitly",
                 );
                 self.eat(&TokenKind::Semi);
                 return None;
@@ -1342,7 +1350,22 @@ impl Parser {
             self.suppress_errors = prev_suppress;
 
             if let Some(ty) = spec_ty {
-                let block = self.parse_block()?;
+                let brace_span = self.peek().span;
+                let looks_like_struct_lit = matches!(
+                    (&self.peek_at(1).kind, &self.peek_at(2).kind),
+                    (TokenKind::Ident(_), TokenKind::Colon)
+                );
+                let errs_before = self.errors.len();
+                let block_opt = self.parse_block();
+                if looks_like_struct_lit
+                    && (block_opt.is_none() || self.errors.len() > errs_before)
+                {
+                    self.error(
+                        ty.span.merge(brace_span),
+                        "hint: `-> Type { ... }` always parses as a return type followed by a block; write `-> { Type { ... } }` or `-> (Type { ... })` to return a struct literal",
+                    );
+                }
+                let block = block_opt?;
                 let span = block.span;
                 (
                     Some(ty),

@@ -7,7 +7,7 @@ It intentionally contains **no TCP/network client dependencies**: applications e
 ## Responsibilities
 
 - **Dialect & offline DDL interpreter (`src/dialect.rs`, `src/ddl.rs`)**: Implements `rpcql_core::Dialect` (`MysqlDialect`) and uses `sqlparser` to interpret MySQL/MariaDB DDL (`CREATE TABLE`, `AUTO_INCREMENT`, `ENUM`, generated columns, `ALTER TABLE`, backtick-quoted identifiers) into a `Catalog` without connecting to a server.
-- **SQL lowering (`src/sql.rs`)**: Lowers `RelGraph` and `ModPlan` into parameterized MySQL SQL (`?` placeholders, backtick quoting, window functions/frames, `ON DUPLICATE KEY UPDATE` / `INSERT IGNORE`; rejects unsupported `RETURNING` and `FULL OUTER JOIN`).
+- **SQL lowering (`src/sql.rs`)**: Lowers `RelGraph` and `ModPlan` into parameterized MySQL SQL (`?` placeholders, backtick quoting, window functions/frames, `ON DUPLICATE KEY UPDATE`; rejects unsupported `RETURNING` and `FULL OUTER JOIN`).
 - **Plan-only runtime (`src/runtime.rs`)**:
   - `MysqlRuntime` / `MysqlScalar` implementing `rpcql_core::HostRuntime`.
   - `MysqlPlanner` evaluates a `CompiledModule` via `rpcql-interp` and returns `PlannedSql` (`sql` + typed `params`) for queries and modifications (`None` for dynamic zero-column no-op updates), or `PlannedQueryValue` (`queries` slots + `template` JSON) for composite and single-row queries (with `materialize` to splice executed slot rows back in and enforce `First`/`One` cardinality).

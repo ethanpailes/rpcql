@@ -180,7 +180,10 @@ fn assert_scalar_pure(s: &ScalarIr) {
     match &s.kind {
         ScalarIrKind::Capture(_)
         | ScalarIrKind::InCapture { .. }
-        | ScalarIrKind::CallbackCall { .. } => {
+        | ScalarIrKind::CallbackCall { .. }
+        | ScalarIrKind::Tuple(_)
+        | ScalarIrKind::TupleIndex { .. }
+        | ScalarIrKind::Field { .. } => {
             panic!("un-eliminated staging node leaked into IR: {s:?}");
         }
         ScalarIrKind::Unary { expr, .. }

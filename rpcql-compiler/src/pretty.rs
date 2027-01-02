@@ -266,9 +266,6 @@ impl Printer<'_> {
                 self.out.push_str(&name.node);
                 self.out.push(';');
             }
-            ImportDecl::SchemaWildcard { .. } => {
-                self.out.push_str("import schema::*;");
-            }
             ImportDecl::ModuleOrSymbol { path, alias, .. } => {
                 self.out.push_str("import ");
                 self.print_type_path(path);
@@ -1649,7 +1646,6 @@ fn zero_import(imp: &mut ImportDecl) {
             zero_ident(name);
             *span = z();
         }
-        ImportDecl::SchemaWildcard { span } => *span = z(),
         ImportDecl::ModuleOrSymbol { path, alias, span } => {
             zero_path(path);
             if let Some(a) = alias {

@@ -71,13 +71,14 @@ When shared mutable reference semantics are desired in the script phase, rpcql p
 Database tables are **not** implicitly in scope; they may be referenced inline via `schema::name` (which yields the base table `name` from the host catalog with type `rel R_name`, without needing an `import`), or imported into scope via:
 
 - `import schema::name;` — binds the value `name` in the current scope (module-level or block-level) to the base table `name` from the host catalog, with type `rel R_name` where `R_name` is the table's schema. It is a compile-time error if `name` does not exist in the catalog.
-- `import schema::*;` — brings all tables in the host catalog into the current scope as ambient bindings.
+
+Wildcard table imports (`import schema::*;`) are not supported; import tables explicitly or reference them inline as `schema::name`.
 
 **Precedence and shadowing**:
-- Explicit bindings (`let`, `var`, parameters, and explicit `import schema::name;`) shadow tables imported via `import schema::*;` without error.
+- Top-level `import schema::name;` declarations (and top-level value imports in general) share the top-level value namespace with `fn`, `query`, and `modify`; colliding names in the same module are a compile-time error.
 - Two explicit `import schema::name;` declarations for the same name in the same scope are a compile-time error.
-- A table imported inside a block is scoped to that block and follows normal shadowing rules.
-- Imported table bindings are immutable (they cannot be assigned to, though they may be shadowed).
+- A table imported inside a block is scoped to that block and follows normal shadowing rules (it may shadow outer bindings).
+- Imported table bindings are immutable (they cannot be assigned to, though they may be shadowed by inner bindings).
 
 ### 2.3 Cross-File Modules & Imports
 
@@ -87,7 +88,7 @@ rpcql has a file-based, root-relative module system with **no** `mod` declaratio
   - `foo.rpcql` defines module `foo`.
   - `foo/bar.rpcql` defines submodule `foo::bar` (a directory `foo/` may exist without `foo.rpcql` as a pure namespace container, in which case `foo::bar` is valid while importing `foo` itself is an error).
   - `schema` is reserved for the database catalog; a file named `schema.rpcql` is a compile-time error.
-- **Imports**: Non-`schema` imports are top-level only and do not support `*` wildcards:
+- **Imports**: Module and symbol imports are top-level only and do not support `*` wildcards:
   - `import a::b;` imports module `a::b` and binds it to `b` (or `c` with `as c`).
   - `import a::b::Sym;` imports symbol `Sym` (`type`, `struct`, `enum`, `fn`, `query`, or `modify`) from module `a::b` and binds it to `Sym` (or `S` with `as S`).
   - Circular module imports (direct or indirect) are a compile-time error.
@@ -373,6 +374,9 @@ Because scripts do not have method syntax, core operations are provided as free 
 | `append<T>(xs: List<T>, x: T) -> List<T>` | script | Returns a new list with `x` appended at the end |
 | `concat<T>(xs: List<T>, ys: List<T>) -> List<T>` | script | Returns a new list with elements of `xs` followed by `ys` |
 
+- **`cast` target lookup & invalid inputs**: The target `T` in `cast(x, T)` resolves user `type` aliases before dialect scalar names (matching type annotations in §3.3). In script phase, `HostRuntime::eval_cast` is strict and rejects invalid inputs; in query phase, `cast` lowers directly to the host engine's SQL `CAST`, so invalid-input handling follows the host engine (for example, `cast("abc", int)` errors on PostgreSQL but may return `0` on SQLite, MySQL, and MariaDB).
+- **List builtins vs. dialect scalar functions**: The list builtins (`len`, `is_empty`, `append`, `concat`) are script-only. Inside query expressions, dialects are consulted via `Dialect::scalar_fn_sig` first, so a dialect may expose a query-phase scalar function with the same name (for example, MySQL and MariaDB `concat(text, text)`).
+
 ---
 
 ## 6. Query-Phase Operations
@@ -536,7 +540,7 @@ Each of `partition(...)`, `sort(...)`, and `rows(...)` / `range(...)` is optiona
 - **Allowed functions**:
   - Standard aggregates (`count`, `sum`, `avg`, `min`, `max`) and dialect custom aggregates work without requiring `sort(...)`. (`count_distinct` is rejected inside `window`.)
   - Order-sensitive window functions **require** a `sort(...)` clause: `row_number() -> int`, `rank() -> int`, `dense_rank() -> int`, `ntile(n: int) -> int`, `percent_rank() -> float`, `cume_dist() -> float`, `lag(x [, offset [, default]])`, `lead(x [, offset [, default]])`, `first_value(x) -> Maybe<T>`, `last_value(x) -> Maybe<T>`, `nth_value(x, n: int) -> Maybe<T>`.
-  - `lag` and `lead` return `Maybe<T>` unless both `x` and `default` are non-`Maybe`, in which case they return `T`.
+  - `lag` and `lead` return `Maybe<T>` unless both `x` and `default` are non-`Maybe`, in which case they return `T`. Negative literal offsets (such as `lag(x, -1)` or `lead(x, -1)`) are rejected at compile time (use `lead` instead of a negative `lag`, and vice versa).
   - Nesting window or aggregate calls inside another window or aggregate call (e.g. `sum(row_number())`, `lag(sum(x), 1)`) is a compile-time error; chain `.window(...).window(...)` instead.
 - **Order**: Preserves no guaranteed output order; follow with `.sort(...)` if a specific final row order is needed.
 
@@ -607,11 +611,11 @@ q.lock_for_share(skip_locked)
 - **Type**: Preserves the receiver type `T`, where `T` is `rel R`, `First<R>`, or `One<R>`.
 - **Placement & scoping**:
   - Allowed **only** directly inside a `query` entry point (not inside helper `fn`s, closures, `modify` blocks, or `suite` tests). This ensures row locking is always visible at the entry point.
-  - **Strictly terminal**: must appear after `limit`, `offset`, `first`, and `one` (e.g. `q.first().lock_for_update()`), and no relational or cardinality operator may be chained after it. Double-locking and locking directly on `distinct`, `group_by`, `aggregate`, `window`, or set operations are rejected at compile time.
+  - **Strictly terminal**: must appear after `limit`, `offset`, `first`, and `one` (e.g. `q.first().lock_for_update()`), and no relational or cardinality operator may be chained after it. Double-locking and locking directly on `distinct`, `group_by`, `aggregate`, `window`, or set operations are rejected at compile time. When `Capabilities::row_lock_outer_join` is `false` (PostgreSQL), locking a query involving an outer join (`left_join`, `right_join`, or `outer_join`) is also rejected at compile time (including through `let` bindings), while `inner_join`, `cross_join`, `filter_join`, and `exclude_join` remain allowed.
 - **Modifiers**: `nowait` and `skip_locked` are bare contextual identifiers (not reserved keywords).
 - **Transactions**: `rpcql` preserves its explicit transaction model; callers are responsible for wrapping locking queries in `BEGIN`/`COMMIT` (or host driver transactions).
-- **Dialect support & lowering** (gated by `Capabilities::row_locking` and `Capabilities::row_lock_share_modifiers`):
-  - **PostgreSQL**: emits `FOR UPDATE` / `FOR SHARE` with optional `NOWAIT` / `SKIP LOCKED`. Generated SQL wrappers for queries containing row locking are emitted as `VOLATILE` (executing via mutable SPI) rather than `STABLE`.
+- **Dialect support & lowering** (gated by `Capabilities::row_locking`, `Capabilities::row_lock_share_modifiers`, and `Capabilities::row_lock_outer_join`):
+  - **PostgreSQL**: emits `FOR UPDATE` / `FOR SHARE` with optional `NOWAIT` / `SKIP LOCKED`; sets `row_lock_outer_join = false` (PostgreSQL forbids `FOR UPDATE` / `FOR SHARE` on the nullable side of an outer join). Generated SQL wrappers for queries containing row locking are emitted as `VOLATILE` (executing via mutable SPI) rather than `STABLE`.
   - **MySQL (`mysql`, 8+)**: emits `FOR UPDATE` / `FOR SHARE` with optional `NOWAIT` / `SKIP LOCKED`.
   - **MariaDB (`mariadb`, 10.6+)**: emits `FOR UPDATE [NOWAIT | SKIP LOCKED]` and `LOCK IN SHARE MODE` for bare `lock_for_share()`. Passing `nowait` or `skip_locked` to `lock_for_share` is rejected at compile time.
   - **SQLite**: unsupported (`row_locking = false`); rejected at compile time.
@@ -659,7 +663,7 @@ target.update(updater)
   - Simultaneous semantics (§3.6) apply within a `record_update` block: in `r { a: r.b, b: r.a }`, both right-hand sides read the pre-update row (matching SQL `SET a = b, b = a`).
   - Only columns actually assigned appear in the emitted `SET` clause; untouched columns are left unchanged (and not added to the module's referenced schema footprint unless read).
   - **Empty update**: An inline empty updater (`\r -> r` or `\r -> r {}`) is a compile-time error. If a dynamically composed updater assigns zero columns at runtime (for example, a PATCH handler where every optional field is skipped), no `UPDATE` statement is executed and the modification evaluates to `0` (for `mod int`) or an empty relation (for `mod rel S`).
-- **Type**: `mod int` (evaluates to the number of updated rows).
+- **Type**: `mod int` (evaluates to the driver's native affected-row count: matched rows on PostgreSQL and SQLite, and changed rows on MySQL/MariaDB unless `CLIENT_FOUND_ROWS` is enabled on the caller's connection, so an `UPDATE` whose matched row already has the new values returns `0` on MySQL/MariaDB).
 
 ### 7.2b `update_from_join`
 
@@ -673,7 +677,7 @@ Updates rows of `target` using values joined from another relation `source: rel 
 - **Arguments**: `source: rel S`, `pred: \(R, S) -> Bool3`, and `updater: \(R, S) -> R`. `updater` follows the same rules as `update` (§7.2) and must update the **target** row parameter `t` (`t { col: expr, ... }`), with both `t` and `s` in scope on the right-hand side.
 - **Multi-match behavior**: If multiple rows of `source` match the same row of `target`, which source row's values take effect is unspecified (matching SQL `UPDATE ... FROM` / `UPDATE ... JOIN`).
 - **Lowering & `returning`**: Lowers to `UPDATE table SET ... FROM (source) AS _r WHERE ...` on PostgreSQL and SQLite (3.33+), and `UPDATE table INNER JOIN (source) AS _r ON (...) SET table.col = ... [WHERE ...]` on MySQL and MariaDB. Chaining `.returning(\r -> ...)` is supported on dialects with `Capabilities::returning` and exposes the updated target table row `R`.
-- **Type**: `mod int` (evaluates to the number of updated rows).
+- **Type**: `mod int` (evaluates to the driver's native affected-row count: matched rows on PostgreSQL and SQLite, and changed rows on MySQL/MariaDB unless `CLIENT_FOUND_ROWS` is enabled on the caller's connection, so an `UPDATE` whose matched row already has the new values returns `0` on MySQL/MariaDB).
 
 ### 7.3 `delete`
 
@@ -700,7 +704,7 @@ insert_expr.on_conflict(updater)
   - **With `updater` (`DO UPDATE`)**: `updater` must have type `\(R, R) -> R`, where the first element is the existing conflicting row (`existing`) and the second is the proposed row (`excluded`, SQL `EXCLUDED` / MySQL `VALUES(...)`). The same `record_update` rules as `update` apply (must return `existing { ... }` without removals, renames, unknown columns, or generated columns; inline empty updater is a compile-time error). If a dynamically composed `updater` assigns zero columns at runtime, non-conflicting rows are still inserted and conflicts become `DO NOTHING`.
 - **Dialect support**:
   - **PostgreSQL & SQLite**: Lower to `ON CONFLICT [(cols)] DO NOTHING` / `ON CONFLICT (cols) DO UPDATE SET ...`. At least one `:col` target is required when `updater` is supplied.
-  - **MySQL**: MySQL does not support column-targeted conflict clauses; target columns must be omitted (`on_conflict()` lowers to `INSERT IGNORE INTO ...`, and `on_conflict(updater)` lowers to `INSERT INTO ... ON DUPLICATE KEY UPDATE ...` using `VALUES(col)` for `excluded`). Supplying `:col` targets on MySQL is a lowering error.
+  - **MySQL & MariaDB**: MySQL and MariaDB do not support column-targeted conflict clauses; target columns must be omitted (`on_conflict()` and dynamically empty updaters lower to `INSERT INTO t ... ON DUPLICATE KEY UPDATE col = t.col` using a non-generated column — **not** `INSERT IGNORE`, so foreign-key and other constraint violations still fail — and `on_conflict(updater)` lowers to `INSERT INTO t ... ON DUPLICATE KEY UPDATE ...` using `VALUES(col)` for `excluded`). Supplying `:col` targets on MySQL/MariaDB is rejected. The returned `int` preserves MySQL/MariaDB's native `affected_rows` semantics (`1` for an inserted row, `2` for an updated row, and `0` for an unchanged or skipped duplicate when `CLIENT_FOUND_ROWS` is off).
 - **Type**: `mod int` (may be followed by `.returning(proj)` to yield `mod rel S`).
 
 ### 7.5 `returning`
@@ -753,6 +757,7 @@ Built-in dialects are `sqlite`, `postgres`, `mysql` (MySQL 8+), and `mariadb` (M
    - `framed_ranking_windows` — explicit `rows`/`range` frames on ranking/navigation window functions (`false` on `mysql`/`mariadb`).
    - `row_locking` — `.lock_for_update` / `.lock_for_share` (`false` on `sqlite`).
    - `row_lock_share_modifiers` — `nowait` / `skip_locked` on `.lock_for_share` (`false` on `mariadb`).
+   - `row_lock_outer_join` — row locking on `left_join` / `right_join` / `outer_join` (`false` on `postgres` and `sqlite`, `true` on `mysql`/`mariadb`).
 3. **Table catalog**: Mapping from table names to record types `R` (with nullable columns represented as `Maybe<T>`), plus per-column metadata indicating whether each column has a `DEFAULT`, whether it is `GENERATED ALWAYS`, and any dialect custom type names (e.g. PostgreSQL `ENUM`s).
 4. **Scalar functions**: Signatures of host-provided functions callable inside `qexpr` (e.g. `lower`, `like`, `abs`, `now`).
 5. **Aggregate functions**: Implementations of the standard aggregates in §6.5, plus any engine-specific aggregates.

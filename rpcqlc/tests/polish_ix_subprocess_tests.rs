@@ -158,6 +158,18 @@ fn dialect_info_json(dialect: &dyn Dialect) -> JsonValue {
     })
 }
 
+fn can_cast_map_json(dialect: &dyn Dialect) -> JsonValue {
+    let mut entries = serde_json::Map::new();
+    for from in dialect.scalar_types() {
+        let tf = ScalarType::new(from);
+        for to in dialect.scalar_types() {
+            let tt = ScalarType::new(to);
+            entries.insert(format!("{from}->{to}"), JsonValue::Bool(dialect.can_cast(&tf, &tt)));
+        }
+    }
+    json!({ "__map__": true, "entries": entries })
+}
+
 fn minimal_info_json(name: &str) -> JsonValue {
     json!({
         "protocol_version": BACKEND_PROTOCOL_VERSION,
@@ -247,6 +259,9 @@ for raw in sys.stdin:
                 item = items.pop(0)
             else:
                 item = {{"__error__": f"queue exhausted for {{method}}"}}
+        elif isinstance(entry, dict) and entry.get("__map__") is True:
+            key = f"{{params.get('from')}}->{{params.get('to')}}"
+            item = entry["entries"].get(key, False)
         else:
             item = entry
         if isinstance(item, dict) and "__error__" in item:
@@ -401,7 +416,10 @@ fn parity_sqlite_can_cast_matrix_and_compile_with_cast() {
     let driver = write_fixture_driver(
         dir.path(),
         "sqlite_cast.py",
-        json!({ "info": dialect_info_json(&SqliteDialect) }),
+        json!({
+            "info": dialect_info_json(&SqliteDialect),
+            "can_cast": can_cast_map_json(&SqliteDialect),
+        }),
         None,
         None,
     );
@@ -902,6 +920,7 @@ fn compile_enforces_remaining_capability_flags_from_subprocess_info() {
         framed_ranking_windows: true,
         row_locking: false,
         row_lock_share_modifiers: false,
+        row_lock_outer_join: false,
     });
     let driver = write_fixture_driver(dir.path(), "capdb.py", json!({ "info": info }), None, None);
     let backend = spawn_backend("capdb", &driver).unwrap();
@@ -2053,25 +2072,47 @@ fn bug_subprocess_load_ddl_rejects_mismatched_catalog_format_version() {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): SubprocessDialect inherits default Dialect::can_cast (all known scalar pairs allowed) because protocol v1 has no can_cast field/RPC, so can_cast(uuid, int) returns true instead of false like PgDialect"]
-fn bug_subprocess_can_cast_parity_with_postgres_restricted_casts() {
+fn subprocess_can_cast_parity_with_postgres_and_caches_rpc() {
     let dir = TempDir::new("bug_pg_cast");
+    let log_path = dir.path().join("rpc.jsonl");
     let drv = write_fixture_driver(
         dir.path(),
         "pg_cast.py",
-        json!({ "info": dialect_info_json(&PgDialect) }),
-        None,
+        json!({
+            "info": dialect_info_json(&PgDialect),
+            "can_cast": can_cast_map_json(&PgDialect),
+        }),
+        Some(&log_path),
         None,
     );
     let backend = spawn_backend("postgres", &drv).unwrap();
+    let d = backend.dialect();
     let uuid = ScalarType::new("uuid");
     let int = ScalarType::new("int");
+    let text = ScalarType::new("text");
+    let bogus = ScalarType::new("bogus");
     assert!(!PgDialect.can_cast(&uuid, &int));
-    assert_eq!(
-        backend.dialect().can_cast(&uuid, &int),
-        PgDialect.can_cast(&uuid, &int),
-        "expected SubprocessBackend wrapping PgDialect to reject uuid -> int cast"
-    );
+    assert_eq!(d.can_cast(&uuid, &int), PgDialect.can_cast(&uuid, &int));
+    // Repeated calls for the same pair must hit the session cache (only 1 RPC sent).
+    assert_eq!(d.can_cast(&uuid, &int), false);
+    assert_eq!(d.can_cast(&uuid, &int), false);
+    assert!(d.can_cast(&int, &text));
+    assert!(d.can_cast(&int, &text));
+    // Unknown scalar short-circuits without sending an RPC.
+    assert!(!d.can_cast(&bogus, &int));
+    assert!(!d.can_cast(&bogus, &bogus));
+
+    let log = read_jsonl_log(&log_path);
+    let cast_calls: Vec<_> = log
+        .iter()
+        .filter(|e| e["method"] == "can_cast")
+        .collect();
+    assert_eq!(cast_calls.len(), 2, "expected 2 cached can_cast RPCs, got: {cast_calls:?}");
+    let uuid_int_calls = cast_calls
+        .iter()
+        .filter(|e| e["params"]["from"] == "uuid" && e["params"]["to"] == "int")
+        .count();
+    assert_eq!(uuid_int_calls, 1, "expected 1 can_cast(uuid, int) RPC, got: {cast_calls:?}");
 }
 
 #[test]

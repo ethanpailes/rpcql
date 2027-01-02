@@ -1,5 +1,5 @@
 use crate::error::RuntimeError;
-use crate::subst::{AstBudget, inline_callback, normalize_record_scalar};
+use crate::subst::{AstBudget, inline_callback, normalize_record_scalar, project_field};
 use crate::value::{CallbackValue, CellId, Closure, EnumPayload, Ptr, Value, drop_value};
 use rpcql_core::{
     BinOp, BlockIr, BuiltinFn, CaptureKind, CompiledModule, EnumId, EnumVariantInitIr,
@@ -1916,9 +1916,16 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 }
             }
         };
+        let generated = self
+            .module
+            .schema
+            .get(&table)
+            .map(|t| t.generated.clone())
+            .unwrap_or_default();
         Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
+            generated,
             kind,
             returning: None,
         })))
@@ -2009,6 +2016,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
+            generated: BTreeSet::new(),
             kind: ModPlanKind::Update {
                 predicates,
                 exists_filters,
@@ -2040,26 +2048,15 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         let upd_cb = self.expect_callback(updater)?;
         let (row, source_row) = self.pair_rows(&pred_cb.param);
         let src_ty = self.rel_nodes[src_id.0 as usize].row_type.clone();
-        let aligned_upd = inline_callback(
-            &upd_cb,
-            vec![
-                ScalarIr {
-                    kind: ScalarIrKind::Row(row),
-                    ty: Type::Record(row_type.clone()),
-                },
-                ScalarIr {
-                    kind: ScalarIrKind::Row(source_row),
-                    ty: src_ty,
-                },
-            ],
-            &mut self.ast_budget,
-        )?;
+        let target_ty = Type::Record(row_type.clone());
+        let pred_body = self.unpack_pair_callback(pred_cb, row, source_row, &target_ty, &src_ty)?;
+        let aligned_upd = self.unpack_pair_callback(upd_cb, row, source_row, &target_ty, &src_ty)?;
         let mut assigned = BTreeMap::new();
         collect_update_assignments(&aligned_upd, Some(row), "update_from_join", &mut assigned)
             .map_err(Flow::Error)?;
         let assignments: Vec<(String, ScalarIr)> = assigned.into_iter().collect();
         let mut used = BTreeSet::new();
-        collect_scalar_row_cols(&pred_cb.body, source_row, &mut used);
+        collect_scalar_row_cols(&pred_body, source_row, &mut used);
         for (_, e) in &assignments {
             collect_scalar_row_cols(e, source_row, &mut used);
         }
@@ -2067,11 +2064,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         let from = rpcql_core::ModUpdateFrom {
             source: src_graph,
             source_row,
-            pred: pred_cb.body,
+            pred: pred_body,
         };
         Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
+            generated: BTreeSet::new(),
             kind: ModPlanKind::Update {
                 predicates,
                 exists_filters,
@@ -2089,6 +2087,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         Ok(Value::Mod(Box::new(ModPlan {
             table,
             row_type,
+            generated: BTreeSet::new(),
             kind: ModPlanKind::Delete {
                 predicates,
                 exists_filters,
@@ -2119,14 +2118,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             Some(upd_expr) => {
                 let cb = self.expect_callback(upd_expr)?;
                 let (existing_row, excluded_row) = self.pair_rows(&cb.param);
+                let tbl_ty = Type::Record(plan.row_type.clone());
+                let body =
+                    self.unpack_pair_callback(cb, existing_row, excluded_row, &tbl_ty, &tbl_ty)?;
                 let mut assigned = BTreeMap::new();
-                collect_update_assignments(
-                    &cb.body,
-                    Some(existing_row),
-                    "on_conflict",
-                    &mut assigned,
-                )
-                .map_err(Flow::Error)?;
+                collect_update_assignments(&body, Some(existing_row), "on_conflict", &mut assigned)
+                    .map_err(Flow::Error)?;
                 OnConflictAction::DoUpdate {
                     existing_row,
                     excluded_row,
@@ -2273,33 +2270,20 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     JoinKind::Left | JoinKind::Outer => nullable_type(&right_ty),
                     _ => right_ty.clone(),
                 };
-                let pred_ir = pred_cb.map(|mut cb| {
+                let pred_ir = if let Some(cb) = pred_cb {
+                    let mut body =
+                        self.unpack_pair_callback(cb, left_row, right_row, &left_ty, &right_ty)?;
                     concretize_scalar_row_types(
-                        &mut cb.body,
+                        &mut body,
                         &[(left_row, left_ty.clone()), (right_row, right_ty.clone())],
                     );
-                    cb.body
-                });
+                    Some(body)
+                } else {
+                    None
+                };
                 let proj_ir = if let Some(cb) = proj_cb {
-                    let mut p = if pred_ir.is_some() {
-                        // Align projection's row IDs with the predicate's `(left_row, right_row)`.
-                        inline_callback(
-                            &cb,
-                            vec![
-                                ScalarIr {
-                                    kind: ScalarIrKind::Row(left_row),
-                                    ty: l_adj.clone(),
-                                },
-                                ScalarIr {
-                                    kind: ScalarIrKind::Row(right_row),
-                                    ty: r_adj.clone(),
-                                },
-                            ],
-                            &mut self.ast_budget,
-                        )?
-                    } else {
-                        cb.body
-                    };
+                    let mut p =
+                        self.unpack_pair_callback(cb, left_row, right_row, &l_adj, &r_adj)?;
                     concretize_scalar_row_types(&mut p, &[(left_row, l_adj), (right_row, r_adj)]);
                     Some(normalize_record_scalar(&p, &mut self.ast_budget)?)
                 } else {
@@ -2500,6 +2484,37 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             _ => (self.fresh_row_id(), self.fresh_row_id()),
         }
     }
+
+    fn unpack_pair_callback(
+        &mut self,
+        cb: CallbackValue,
+        left_row: RowId,
+        right_row: RowId,
+        left_ty: &Type,
+        right_ty: &Type,
+    ) -> Result<ScalarIr, Flow<R::Scalar>> {
+        if let QueryParamIr::Tuple(rs) = &cb.param
+            && rs.len() == 2
+            && rs[0] == left_row
+            && rs[1] == right_row
+        {
+            return Ok(cb.body);
+        }
+        Ok(inline_callback(
+            &cb,
+            vec![
+                ScalarIr {
+                    kind: ScalarIrKind::Row(left_row),
+                    ty: left_ty.clone(),
+                },
+                ScalarIr {
+                    kind: ScalarIrKind::Row(right_row),
+                    ty: right_ty.clone(),
+                },
+            ],
+            &mut self.ast_budget,
+        )?)
+    }
 }
 
 fn materialize_scalar(
@@ -2631,6 +2646,34 @@ fn materialize_scalar(
             removes: removes.clone(),
             renames: renames.clone(),
         },
+        ScalarIrKind::Tuple(elems) => ScalarIrKind::Tuple(
+            elems
+                .iter()
+                .map(|e| materialize_scalar(e, caps, row_map, budget))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        ScalarIrKind::TupleIndex { expr, index } => {
+            let inner = materialize_scalar(expr, caps, row_map, budget)?;
+            match inner.kind {
+                ScalarIrKind::Tuple(mut elems) if *index < elems.len() => {
+                    return Ok(elems.swap_remove(*index));
+                }
+                ScalarIrKind::Tuple(elems) => {
+                    return Err(RuntimeError::InternalTypeError(format!(
+                        "tuple index {index} out of bounds for tuple of length {}",
+                        elems.len()
+                    )));
+                }
+                _ => ScalarIrKind::TupleIndex {
+                    expr: Box::new(inner),
+                    index: *index,
+                },
+            }
+        }
+        ScalarIrKind::Field { expr, field } => {
+            let inner = materialize_scalar(expr, caps, row_map, budget)?;
+            return project_field(&inner, field, &s.ty, budget);
+        }
     };
     Ok(ScalarIr {
         kind,
@@ -2776,10 +2819,14 @@ fn concretize_scalar_row_types(s: &mut ScalarIr, rows: &[(RowId, Type)]) {
         }
         ScalarIrKind::HostCall { args, .. }
         | ScalarIrKind::CallbackCall { args, .. }
-        | ScalarIrKind::WindowCall { args, .. } => {
+        | ScalarIrKind::WindowCall { args, .. }
+        | ScalarIrKind::Tuple(args) => {
             for a in args {
                 concretize_scalar_row_types(a, rows);
             }
+        }
+        ScalarIrKind::TupleIndex { expr, .. } | ScalarIrKind::Field { expr, .. } => {
+            concretize_scalar_row_types(expr, rows);
         }
         ScalarIrKind::Agg { arg: Some(a), .. } => concretize_scalar_row_types(a, rows),
         ScalarIrKind::RecordLit(fs) => {
@@ -2836,10 +2883,14 @@ fn collect_scalar_row_cols(s: &ScalarIr, target: RowId, out: &mut BTreeSet<Strin
         }
         ScalarIrKind::HostCall { args, .. }
         | ScalarIrKind::CallbackCall { args, .. }
-        | ScalarIrKind::WindowCall { args, .. } => {
+        | ScalarIrKind::WindowCall { args, .. }
+        | ScalarIrKind::Tuple(args) => {
             for a in args {
                 collect_scalar_row_cols(a, target, out);
             }
+        }
+        ScalarIrKind::TupleIndex { expr, .. } | ScalarIrKind::Field { expr, .. } => {
+            collect_scalar_row_cols(expr, target, out);
         }
         ScalarIrKind::Agg { arg: Some(a), .. } => collect_scalar_row_cols(a, target, out),
         ScalarIrKind::RecordLit(fs) => {

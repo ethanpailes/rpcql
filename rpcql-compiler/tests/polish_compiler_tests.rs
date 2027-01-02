@@ -584,13 +584,23 @@ fn h() -> int { let p = (1, 2); pair(p) + pair((3, 4)) }
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): the grammar allows `fn(v) -> Pair { a: v }` as a `-> expr` lambda with a struct-literal body, but it is parsed as return type + block and rejected; SYNTAX 7.3/8.6 do not say which form wins"]
-fn lambda_expression_body_may_be_a_struct_literal() {
-    ok(r#"
+fn lambda_arrow_type_brace_parses_as_return_type_and_block() {
+    fails(
+        r#"
 struct Pair { a: int, b: string }
 fn f() -> int {
     let mk = fn(v: int) -> Pair { a: v, b: "x" };
     mk(1).a
+}
+"#,
+        "-> { Type { ... } }",
+    );
+    ok(r#"
+struct Pair { a: int, b: string }
+fn f() -> int {
+    let mk1 = fn(v: int) -> { Pair { a: v, b: "x" } };
+    let mk2 = fn(v: int) -> (Pair { a: v, b: "x" });
+    mk1(1).a + mk2(2).a
 }
 "#);
 }
@@ -765,9 +775,20 @@ fn inline_submodule_path_works_when_parent_is_also_imported() {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): SEMANTICS 2.1 requires unique top-level value names; `import schema::kv;` plus `fn kv()` is accepted and the function is silently shadowed, but the spec does not say whether imports count as top-level names"]
 fn top_level_function_may_not_collide_with_imported_table() {
     rejected("import schema::kv;\nfn kv() -> int { 1 }");
+    rejected("fn kv() -> int { 1 }\nimport schema::kv;");
+    rejected("import schema::kv;\nquery kv() -> int { 1 }");
+    rejected("import schema::kv;\nmodify kv() { schema::kv.insert({ k: 1, v: \"a\" }) }");
+    // Block-level table imports may still shadow top-level functions.
+    ok("fn kv() -> int { 1 }\nquery q() { import schema::kv; kv.map(\\r -> { r.k }) }");
+}
+
+#[test]
+fn wildcard_schema_import_is_rejected() {
+    fails("import schema::*;", "wildcard imports (`import schema::*;`) are not supported");
+    fails("import schema::* as x;", "wildcard imports (`import schema::*;`) are not supported");
+    fails("query q() { import schema::*; schema::kv.map(\\r -> { r.k }) }", "wildcard imports");
 }
 
 #[test]
@@ -1090,9 +1111,47 @@ fn nested_lambda_captures_propagate_to_enclosing_lambda() {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): comparisons lift over `Maybe` (SEMANTICS 4.3), but `let p = \\u -> u.age > 5; users.filter(p)` fails because the deferred field is fixed to `int` before the nullable column type is known"]
 fn deferred_callback_field_may_be_nullable() {
     ok(r"query q() { let p = \u -> u.age > 5; schema::users.filter(p).map(\u -> { u.id }) }");
+    ok(r"query q() -> rel { flag: Maybe<bool> } { let p = \u -> u.age > 5; schema::users.map(\u -> { flag: p(u) }) }");
+    ok(r"query q() -> rel { flag: bool } { let p = \u -> u.id > 5; schema::users.map(\u -> { flag: p(u) }) }");
+    ok(r"query q() -> rel { n: Maybe<int> } { let p = \u -> u.age + 1; schema::users.map(\u -> { n: p(u) }) }");
+    // Soundness: deferred comparison on a nullable column yields `Maybe<bool>`, not `bool`.
+    rejected(r"query q() -> rel { flag: bool } { let p = \u -> u.age > 5; schema::users.map(\u -> { flag: p(u) }) }");
+
+    // Host scalar calls on deferred callback fields defer `Maybe`-lifting.
+    ok(r#"query q() { let p = \o -> lower(o.note) == "a"; schema::orders.filter(p).map(\o -> { o.order_id }) }"#);
+    ok(r"query q() -> rel { s: Maybe<string> } { let p = \o -> lower(o.note); schema::orders.map(\o -> { s: p(o) }) }");
+    ok(r"query q() -> rel { s: string } { let p = \u -> lower(u.name); schema::users.map(\u -> { s: p(u) }) }");
+    ok(r#"query q() -> rel { flag: Maybe<bool> } { let p = \o -> lower(o.note) == "a"; schema::orders.map(\o -> { flag: p(o) }) }"#);
+    ok(r#"query q() -> rel { flag: bool } { let p = \u -> lower(u.name) == "a"; schema::users.map(\u -> { flag: p(u) }) }"#);
+    ok(r#"query q() { let p = \o -> like(o.note, "%a%"); schema::orders.filter(p).map(\o -> { o.order_id }) }"#);
+    ok(r"query q() -> rel { flag: Maybe<bool> } { let p = \o -> like(o.note, unknown); schema::orders.map(\o -> { flag: p(o) }) }");
+    ok(r#"query q() -> rel { s: string } { let p = \o -> lower(o.note) ?? "d"; schema::orders.map(\o -> { s: p(o) }) }"#);
+    rejected(r"query q() -> rel { s: string } { let p = \o -> lower(o.note); schema::orders.map(\o -> { s: p(o) }) }");
+    rejected(r#"query q() -> rel { flag: bool } { let p = \o -> lower(o.note) == "a"; schema::orders.map(\o -> { flag: p(o) }) }"#);
+    rejected(r"query q() { let p = \u -> lower(u.age); schema::users.map(\u -> { s: p(u) }) }");
+
+    // `cast` on deferred callback fields preserves `Maybe`-lifting soundness.
+    ok(r#"query q() { let p = \u -> cast(u.age, string) == "1"; schema::users.filter(p).map(\u -> { u.id }) }"#);
+    ok(r"query q() -> rel { s: Maybe<string> } { let p = \u -> cast(u.age, string); schema::users.map(\u -> { s: p(u) }) }");
+    ok(r"query q() -> rel { s: string } { let p = \u -> cast(u.id, string); schema::users.map(\u -> { s: p(u) }) }");
+    ok(r#"query q() -> rel { flag: Maybe<bool> } { let p = \u -> cast(u.age, string) == "1"; schema::users.map(\u -> { flag: p(u) }) }"#);
+    ok(r#"query q() -> rel { flag: bool } { let p = \u -> cast(u.id, string) == "1"; schema::users.map(\u -> { flag: p(u) }) }"#);
+    ok(r"query q() -> rel { s: Maybe<string> } { let p = \u -> lower(cast(u.age, string)); schema::users.map(\u -> { s: p(u) }) }");
+    rejected(r"query q() -> rel { s: string } { let p = \u -> cast(u.age, string); schema::users.map(\u -> { s: p(u) }) }");
+    rejected(r#"query q() -> rel { flag: bool } { let p = \u -> cast(u.age, string) == "1"; schema::users.map(\u -> { flag: p(u) }) }"#);
+    rejected(r"query q() -> rel { s: string } { let p = \u -> lower(cast(u.age, string)); schema::users.map(\u -> { s: p(u) }) }");
+
+    // Unresolved deferred calls report the missing record type without cascading mismatches.
+    fails(
+        r"query q() -> int { let _p = \o -> lower(o.note); 1 }",
+        "cannot infer record type",
+    );
+    fails(
+        r"query q() -> int { let _p = \u -> cast(u.age, string); 1 }",
+        "cannot infer record type",
+    );
 }
 
 // ---- Nullability ----
@@ -1224,7 +1283,6 @@ query q() -> rel { user_id: int, avg_x: Maybe<float64>, n: float64 } {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): a user alias `type uuid = string;` shadows the scalar in annotations but not in `cast(x, uuid)` (SEMANTICS 3.3 makes aliases interchangeable, but 5.4 defines the cast target as a dialect scalar)"]
 fn cast_target_resolves_user_alias_before_dialect_scalar() {
     ok("type uuid = string;\nfn f() -> uuid { cast(1, uuid) }");
 }
@@ -1354,10 +1412,13 @@ fn window_function_integer_arguments_are_typechecked() {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): the checker's `offset must be non-negative` error never fires for `lag(x, -1)` because `-1` is a unary expression, not a literal; SEMANTICS 6.6b does not state the rule"]
 fn window_negative_literal_offset_is_rejected() {
     fails(
         r"query q() { schema::orders.window(sort(:amount), \o -> { x: lag(o.amount, -1) }) }",
+        "must be non-negative",
+    );
+    fails(
+        r"query q() { schema::orders.window(sort(:amount), \o -> { x: lead(o.amount, -2) }) }",
         "must be non-negative",
     );
 }
@@ -1549,6 +1610,57 @@ modify sync(floor: int) {
 fn update_from_join_updater_must_update_the_target_row() {
     rejected(
         r#"modify m() { schema::kv.update_from_join(schema::kv_archive, \(t, s) -> t.k == s.k, \(t, s) -> s { v: "x" }) }"#,
+    );
+}
+
+#[test]
+fn updater_forwarding_rejects_non_target_row_at_compile_time() {
+    let wrap = |upd: &str| {
+        format!(
+            r#"
+type K = {{ k: int, v: string }};
+modify m() {{
+    let upd_single: \K -> K = \r -> r {{ v: "x" }};
+    let upd_pair: \(K, K) -> K = \(a, b) -> a {{ v: b.v }};
+    let upd_pair_second: \(K, K) -> K = \(_a, b) -> b {{ v: "x" }};
+    let upd_with_val: \(K, string) -> K = \(r, s) -> r {{ v: s }};
+    schema::kv.update_from_join(schema::kv_archive, \(t, s) -> t.k == s.k, {upd})
+}}
+"#
+        )
+    };
+    for valid in [
+        r"\x -> upd_single(x.0)",
+        r"\(a, b) -> upd_pair(a, b)",
+        r"\(a, b) -> upd_single(a)",
+        r"\x -> upd_pair(x)",
+        r"\(a, b) -> upd_pair_second(b, a)",
+        r"\(a, b) -> upd_with_val(a, b.v)",
+        r#"\(a, _b) -> upd_single(a { v: "y" })"#,
+    ] {
+        ok(&wrap(valid));
+    }
+    for invalid in [
+        r"\x -> upd_single(x.1)",
+        r"\(_a, b) -> upd_pair(b, b)",
+        r"\(_a, b) -> upd_single(b)",
+        r"\x -> upd_pair(x.1, x.1)",
+        r"\(a, b) -> upd_with_val(b, a.v)",
+        r#"\(_a, b) -> upd_single(b { v: "y" })"#,
+        r#"\(a, _b) -> upd_single({ k: a.k, v: "y" })"#,
+        r"\(a, b) -> upd_pair_second(a, b)",
+    ] {
+        fails(&wrap(invalid), "must update the target/existing row");
+    }
+    fails(
+        r#"
+type K = { k: int, v: string };
+modify m() {
+    let upd_single: \K -> K = \r -> r { v: "x" };
+    schema::kv.insert({ k: 1, v: "a" }).on_conflict(:k, \(_e, x) -> upd_single(x))
+}
+"#,
+        "must update the target/existing row",
     );
 }
 
@@ -2394,11 +2506,13 @@ fn suite_tests_see_module_level_table_imports() {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): module aliases apply to multi-segment paths (SEMANTICS 2.3), but `import fixtures as fx;` then `using fx::s::base` is an unknown test db"]
 fn suite_db_paths_resolve_module_aliases() {
     let l = modules(&[("fixtures", "suite s { db base {} }")]);
-    let src =
-        |p: &str| format!("import fixtures as fx;\nsuite t {{ test a() using {p}::s::base {{}} }}");
+    let src = |p: &str| {
+        format!(
+            "import fixtures as fx;\nsuite t {{\n  import {p}::s::base as b;\n  db derived from {p}::s::base {{}}\n  test a() using {p}::s::base {{}}\n  test c() using b {{}}\n  test d() using derived {{}}\n}}"
+        )
+    };
     let run = |s: &str| compile_for_tests(s, Vec::new(), &l, &catalog(), &MockDialect);
     let direct = run(&src("fixtures"));
     assert!(direct.is_ok(), "{}", render(&direct));

@@ -1649,6 +1649,7 @@ fn capabilities_serde_defaults_and_partial_overrides() {
     assert!(default_caps.framed_ranking_windows);
     assert!(default_caps.row_locking);
     assert!(default_caps.row_lock_share_modifiers);
+    assert!(default_caps.row_lock_outer_join);
 
     let from_empty: Capabilities = serde_json::from_str("{}").unwrap();
     assert_eq!(from_empty, default_caps);
@@ -1665,6 +1666,7 @@ fn capabilities_serde_defaults_and_partial_overrides() {
     assert!(partial.framed_ranking_windows);
     assert!(partial.row_locking);
     assert!(!partial.row_lock_share_modifiers);
+    assert!(partial.row_lock_outer_join);
 
     let roundtrip: Capabilities =
         serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
@@ -2230,6 +2232,7 @@ fn mod_plan_serde_round_trip_all_variants() {
         ModPlan {
             table: "t".to_string(),
             row_type: row_type.clone(),
+            generated: Default::default(),
             kind: ModPlanKind::InsertValues {
                 columns: vec!["id".to_string()],
                 values: vec![lit_int(1)],
@@ -2251,6 +2254,7 @@ fn mod_plan_serde_round_trip_all_variants() {
         ModPlan {
             table: "t".to_string(),
             row_type: row_type.clone(),
+            generated: Default::default(),
             kind: ModPlanKind::InsertMany {
                 columns: vec!["id".to_string()],
                 rows: vec![],
@@ -2264,6 +2268,7 @@ fn mod_plan_serde_round_trip_all_variants() {
         ModPlan {
             table: "t".to_string(),
             row_type: row_type.clone(),
+            generated: Default::default(),
             kind: ModPlanKind::InsertRel {
                 columns: vec!["id".to_string()],
                 source: sub_graph.clone(),
@@ -2274,6 +2279,7 @@ fn mod_plan_serde_round_trip_all_variants() {
         ModPlan {
             table: "t".to_string(),
             row_type: row_type.clone(),
+            generated: Default::default(),
             kind: ModPlanKind::Update {
                 predicates: vec![(RowId(0), lit_bool(true))],
                 exists_filters: vec![ModExistsFilter {
@@ -2296,6 +2302,7 @@ fn mod_plan_serde_round_trip_all_variants() {
         ModPlan {
             table: "t".to_string(),
             row_type: row_type.clone(),
+            generated: Default::default(),
             kind: ModPlanKind::Delete {
                 predicates: vec![(RowId(0), lit_bool(false))],
                 exists_filters: vec![ModExistsFilter {
@@ -2320,6 +2327,7 @@ fn mod_plan_serde_round_trip_all_variants() {
     let minimal_insert = ModPlan {
         table: "t".to_string(),
         row_type,
+        generated: Default::default(),
         kind: ModPlanKind::InsertValues {
             columns: vec!["id".to_string()],
             values: vec![lit_int(1)],

@@ -590,6 +590,7 @@ fn dialect_metadata_is_self_consistent() {
     assert!(caps.framed_ranking_windows);
     assert!(caps.row_locking);
     assert!(caps.row_lock_share_modifiers);
+    assert!(!caps.row_lock_outer_join);
 
     let scalars = PgDialect.scalar_types();
     assert_eq!(scalars.len(), 15);
@@ -2012,6 +2013,7 @@ modify update_from_cte(tag: int) {
     let del_all = ModPlan {
         table: "kv".into(),
         row_type: kv_rec.clone(),
+        generated: Default::default(),
         kind: ModPlanKind::Delete {
             predicates: vec![],
             exists_filters: vec![],
@@ -2023,6 +2025,7 @@ modify update_from_cte(tag: int) {
     let upd_all = ModPlan {
         table: "kv".into(),
         row_type: kv_rec.clone(),
+        generated: Default::default(),
         kind: ModPlanKind::Update {
             predicates: vec![],
             exists_filters: vec![],
@@ -2046,6 +2049,7 @@ modify update_from_cte(tag: int) {
     let empty_from = ModPlan {
         table: "kv".into(),
         row_type: kv_rec.clone(),
+        generated: Default::default(),
         kind: ModPlanKind::Update {
             predicates: vec![],
             exists_filters: vec![],
@@ -2075,6 +2079,7 @@ modify update_from_cte(tag: int) {
     let empty_do_update = ModPlan {
         table: "kv".into(),
         row_type: kv_rec,
+        generated: Default::default(),
         kind: ModPlanKind::InsertValues {
             columns: vec!["k1".into(), "k2".into(), "v".into()],
             values: vec![
@@ -2132,6 +2137,7 @@ fn bug_sql_insert_many_empty_columns_nonempty_rows_valid_sql() {
     let plan = ModPlan {
         table: "defs".into(),
         row_type: RecordType::new(BTreeMap::from([("id".into(), Type::int())])),
+        generated: Default::default(),
         kind: ModPlanKind::InsertMany {
             columns: vec![],
             rows: vec![vec![], vec![]],
@@ -2149,6 +2155,7 @@ fn bug_sql_insert_rel_empty_columns_valid_sql() {
     let plan = ModPlan {
         table: "defs".into(),
         row_type: RecordType::new(BTreeMap::from([("id".into(), Type::int())])),
+        generated: Default::default(),
         kind: ModPlanKind::InsertRel {
             columns: vec![],
             source: RelGraph {
@@ -2211,26 +2218,39 @@ fn bug_sql_non_finite_float_literal_valid_pg_sql() {
 }
 
 #[test]
-#[ignore = "BUG (confirm spec): left_join(...).lock_for_update() compiles and lowers to LEFT JOIN ... FOR UPDATE, which PostgreSQL rejects (0A000: nullable side of outer join); SEMANTICS 6.11 does not list joins among unlockable operations"]
-fn bug_sql_left_join_lock_for_update_rejected_for_pg() {
+fn sql_outer_join_lock_rejected_for_pg() {
     let cat = PgDialect
         .load_schema_ddl("CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (id INT PRIMARY KEY, aid INT);")
         .unwrap();
-    let src = r#"
-query q() {
-    schema::a.left_join(schema::b, \(a, b) -> a.id == b.aid, \(a, _b) -> { id: a.id }).lock_for_update()
-}
-"#;
-    let res = compile(src, &cat, &PgDialect);
-    if let Ok(compiled) = res {
-        let interp = Interpreter::new(&compiled.module, &PgRuntime);
-        let ev = interp.eval_query("q", vec![]).unwrap();
-        let lowered = PgDialect.lower_to_sql(&ev.graph, &[]);
-        assert!(
-            lowered.is_err(),
-            "expected error for outer join + FOR UPDATE, got: {lowered:?}"
-        );
+    for join in ["left_join", "right_join", "outer_join"] {
+        for lock in ["lock_for_update()", "lock_for_share()"] {
+            let direct = format!(
+                "query q() {{ schema::a.{join}(schema::b, \\(a, b) -> a.id == b.aid, \\(a, _b) -> {{ id: a.id }}).{lock} }}"
+            );
+            assert!(
+                compile(&direct, &cat, &PgDialect).is_err(),
+                "expected compile error for PG {join} + {lock}"
+            );
+            let via_let = format!(
+                "query q() {{ let j = schema::a.{join}(schema::b, \\(a, b) -> a.id == b.aid, \\(a, _b) -> {{ id: a.id }}); j.{lock} }}"
+            );
+            assert!(
+                compile(&via_let, &cat, &PgDialect).is_err(),
+                "expected compile error for PG let-bound {join} + {lock}"
+            );
+        }
     }
+    let allowed = r#"
+query q_inner() { schema::a.inner_join(schema::b, \(a, b) -> a.id == b.aid, \(a, _b) -> { id: a.id }).lock_for_update() }
+query q_cross() { schema::a.cross_join(schema::b, \(a, _b) -> { id: a.id }).lock_for_update() }
+query q_filter() { schema::a.filter_join(schema::b, \(a, b) -> a.id == b.aid).map(\a -> { id: a.id }).lock_for_update() }
+query q_exclude() { schema::a.exclude_join(schema::b, \(a, b) -> a.id == b.aid).map(\a -> { id: a.id }).lock_for_update() }
+"#;
+    assert!(
+        compile(allowed, &cat, &PgDialect).is_ok(),
+        "expected non-outer joins to remain lockable on PG: {:?}",
+        compile(allowed, &cat, &PgDialect).err()
+    );
 }
 
 // ============================================================================

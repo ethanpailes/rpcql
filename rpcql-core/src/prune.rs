@@ -262,10 +262,14 @@ fn collect_scalar_cols(s: &ScalarIr, target_row: RowId, out: &mut BTreeSet<Strin
         }
         ScalarIrKind::HostCall { args, .. }
         | ScalarIrKind::CallbackCall { args, .. }
-        | ScalarIrKind::WindowCall { args, .. } => {
+        | ScalarIrKind::WindowCall { args, .. }
+        | ScalarIrKind::Tuple(args) => {
             for a in args {
                 collect_scalar_cols(a, target_row, out);
             }
+        }
+        ScalarIrKind::TupleIndex { expr, .. } | ScalarIrKind::Field { expr, .. } => {
+            collect_scalar_cols(expr, target_row, out);
         }
         ScalarIrKind::Agg { arg: Some(a), .. } => collect_scalar_cols(a, target_row, out),
         ScalarIrKind::RecordLit(items) => {

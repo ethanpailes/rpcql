@@ -169,25 +169,23 @@ pub fn gen_program(u: &mut Unstructured<'_>) -> Result<Program> {
 }
 
 fn gen_import(u: &mut Unstructured<'_>) -> Result<ImportDecl> {
-    match u.int_in_range(0..=2)? {
-        0 => Ok(ImportDecl::Table {
+    if u.arbitrary()? {
+        Ok(ImportDecl::Table {
             name: gen_ident(u)?,
             span: z(),
-        }),
-        1 => Ok(ImportDecl::SchemaWildcard { span: z() }),
-        _ => {
-            let path = gen_type_path(u, true)?;
-            let alias = if u.arbitrary()? {
-                Some(gen_ident(u)?)
-            } else {
-                None
-            };
-            Ok(ImportDecl::ModuleOrSymbol {
-                path,
-                alias,
-                span: z(),
-            })
-        }
+        })
+    } else {
+        let path = gen_type_path(u, true)?;
+        let alias = if u.arbitrary()? {
+            Some(gen_ident(u)?)
+        } else {
+            None
+        };
+        Ok(ImportDecl::ModuleOrSymbol {
+            path,
+            alias,
+            span: z(),
+        })
     }
 }
 
