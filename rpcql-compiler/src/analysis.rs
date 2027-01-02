@@ -1266,7 +1266,8 @@ impl<'a> Analyzer<'a> {
                             supplied.extend(rec.fields.keys().cloned());
                         }
                     }
-                    InsertSourceIr::List { expr, columns } => {
+                    InsertSourceIr::Struct { expr, columns }
+                    | InsertSourceIr::List { expr, columns } => {
                         let _ = self.eval_expr(expr, locals, escaped, return_val);
                         for (col, _) in columns {
                             supplied.insert(col.clone());
@@ -1650,6 +1651,12 @@ impl<'a> Analyzer<'a> {
                     has_returning: true,
                 }
             }
+            ExprIrKind::ModNoop => AbsVal::Mod {
+                table: None,
+                is_insert: false,
+                has_on_conflict: false,
+                has_returning: false,
+            },
             ExprIrKind::ExecQuery { .. }
             | ExprIrKind::ExecModify { .. }
             | ExprIrKind::SeedTable { .. }

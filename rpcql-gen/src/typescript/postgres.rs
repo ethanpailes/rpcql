@@ -3,7 +3,7 @@ use super::{
     ts_method_name, ts_param_ident, ts_prop_name, ts_string_literal, ValueDecoder,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
+use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType, RowCardinality};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -65,6 +65,7 @@ pub(super) fn emit_client(
                 q.doc.as_deref(),
                 &q.params,
                 &q.returns.fields,
+                RowCardinality::Many,
                 ctx,
                 needs_json_helper,
             )?;
@@ -73,7 +74,10 @@ pub(super) fn emit_client(
 
     for m in &ctx.interface.modifications {
         match &m.returns {
-            InterfaceModReturn::Rows { fields } => {
+            InterfaceModReturn::Rows {
+                fields,
+                cardinality,
+            } => {
                 emit_rows_method(
                     out,
                     &schema_sql,
@@ -82,6 +86,7 @@ pub(super) fn emit_client(
                     m.doc.as_deref(),
                     &m.params,
                     fields,
+                    *cardinality,
                     ctx,
                     needs_json_helper,
                 )?;
@@ -259,6 +264,7 @@ fn emit_rows_method(
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
+    cardinality: RowCardinality,
     ctx: &GenContext<'_>,
     needs_json_helper: &mut bool,
 ) -> Result<(), String> {
@@ -287,7 +293,16 @@ fn emit_rows_method(
     emit_jsdoc(out, doc, "  ");
     let method = ts_method_name(name);
     let row_name = row_interface_name(name);
-    let _ = writeln!(out, "  async {method}({sig}): Promise<{row_name}[]> {{");
+    let ret_ty = match cardinality {
+        RowCardinality::Many => format!("{row_name}[]"),
+        RowCardinality::Optional => format!("{row_name} | null"),
+        RowCardinality::One => row_name.clone(),
+    };
+    let lead = match cardinality {
+        RowCardinality::Many => "return",
+        RowCardinality::Optional | RowCardinality::One => "const _rpcqlRows =",
+    };
+    let _ = writeln!(out, "  async {method}({sig}): Promise<{ret_ty}> {{");
     let _ = writeln!(out, "    const _rpcqlSql = {};", ts_string_literal(&sql));
     let _ = writeln!(
         out,
@@ -295,11 +310,11 @@ fn emit_rows_method(
         bind_exprs.join(", ")
     );
     if fields.is_empty() {
-        let _ = writeln!(out, "    return _rpcqlRes.rows.map((): {row_name} => ({{}}));");
+        let _ = writeln!(out, "    {lead} _rpcqlRes.rows.map((): {row_name} => ({{}}));");
     } else {
         let _ = writeln!(
             out,
-            "    return _rpcqlRes.rows.map((_rpcqlRow): {row_name} => ({{"
+            "    {lead} _rpcqlRes.rows.map((_rpcqlRow): {row_name} => ({{"
         );
         for (cname, cty) in fields {
             let prop = ts_prop_name(cname);
@@ -307,6 +322,25 @@ fn emit_rows_method(
             let _ = writeln!(out, "      {prop}: {expr},");
         }
         out.push_str("    }));\n");
+    }
+    match cardinality {
+        RowCardinality::Many => {}
+        RowCardinality::Optional => {
+            out.push_str("    return _rpcqlRows[0] ?? null;\n");
+        }
+        RowCardinality::One => {
+            let err_prefix = ts_string_literal(&format!(
+                "rpcql modify `{name}`: `one()` expected exactly 1 row, got "
+            ));
+            out.push_str("    const _rpcqlFirst = _rpcqlRows[0];\n");
+            out.push_str("    if (_rpcqlRows.length !== 1 || _rpcqlFirst === undefined) {\n");
+            let _ = writeln!(
+                out,
+                "      throw new Error({err_prefix} + String(_rpcqlRows.length));"
+            );
+            out.push_str("    }\n");
+            out.push_str("    return _rpcqlFirst;\n");
+        }
     }
     out.push_str("  }\n");
     Ok(())

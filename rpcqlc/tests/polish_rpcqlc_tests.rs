@@ -1757,3 +1757,320 @@ fn test_error_in_sibling_module_includes_file_path_and_line() {
         "expected sibling file path and line 3 in stderr:\n{err}"
     );
 }
+
+#[test]
+fn test_explain_mod_noop_and_single_row_returning() {
+    let dir = TempDir::new("explain_noop_card");
+    let noop_src = dir.write(
+        "noop.rpcql",
+        r#"
+modify noop_count() -> mod int { mod::noop }
+modify noop_first() -> mod First<{ id: int }> { mod::noop }
+"#,
+    );
+    for dialect in ["sqlite", "postgres", "mysql", "mariadb"] {
+        let ddl = dir.write(&format!("{dialect}.sql"), simple_items_ddl(dialect));
+        // Omit `--db-url` and `--sql-only` to verify `mod::noop` executes no SQL or DB connection.
+        let out_count = run(&[
+            "explain",
+            noop_src.to_str().unwrap(),
+            "noop_count",
+            "--dialect",
+            dialect,
+            "--ddl",
+            ddl.to_str().unwrap(),
+        ]);
+        assert_ok(&out_count);
+        let s_count = stdout_str(&out_count);
+        assert!(
+            s_count.contains(&format!("-- modify noop_count ({dialect}): no-op (mod::noop)")),
+            "{dialect}:\n{s_count}"
+        );
+        for kw in ["INSERT", "UPDATE", "DELETE", "SELECT"] {
+            assert!(!s_count.contains(kw), "{dialect} leaked SQL {kw}:\n{s_count}");
+        }
+
+        let out_first = run(&[
+            "explain",
+            noop_src.to_str().unwrap(),
+            "noop_first",
+            "--dialect",
+            dialect,
+            "--ddl",
+            ddl.to_str().unwrap(),
+        ]);
+        assert_ok(&out_first);
+        let s_first = stdout_str(&out_first);
+        assert!(
+            s_first.contains(&format!(
+                "-- modify noop_first ({dialect}, optional): no-op (mod::noop)"
+            )),
+            "{dialect}:\n{s_first}"
+        );
+    }
+
+    let ret_src = dir.write(
+        "ret.rpcql",
+        r#"
+import schema::items;
+
+modify ins_first(id: int, name: text) {
+    items.insert({ id, name }).returning(\r -> { r.id, r.name }).first()
+}
+
+modify ins_one(id: int, name: text) {
+    items.insert({ id, name }).returning(\r -> { r.id, r.name }).one()
+}
+
+modify ins_many(id: int, name: text) {
+    items.insert({ id, name }).returning(\r -> { r.id, r.name })
+}
+"#,
+    );
+    for dialect in ["sqlite", "postgres"] {
+        let ddl = dir.path().join(format!("{dialect}.sql"));
+        for (entry, expected_header) in [
+            ("ins_first", format!("-- modify ins_first ({dialect}, optional)")),
+            ("ins_one", format!("-- modify ins_one ({dialect}, one)")),
+            ("ins_many", format!("-- modify ins_many ({dialect})")),
+        ] {
+            let out = run(&[
+                "explain",
+                ret_src.to_str().unwrap(),
+                entry,
+                "--dialect",
+                dialect,
+                "--ddl",
+                ddl.to_str().unwrap(),
+                "--sql-only",
+                "--args",
+                r#"[1, "alpha"]"#,
+            ]);
+            assert_ok(&out);
+            let s = stdout_str(&out);
+            let first_line = s.lines().next().unwrap_or("");
+            assert_eq!(first_line, expected_header, "{dialect}/{entry}:\n{s}");
+            assert!(s.contains("RETURNING"), "{dialect}/{entry}:\n{s}");
+            assert!(
+                !s.to_ascii_uppercase().contains("LIMIT"),
+                "{dialect}/{entry} unexpectedly contained LIMIT:\n{s}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_compile_interface_json_cardinality_and_diagnostics() {
+    let dir = TempDir::new("compile_card_diag");
+    let ddl = dir.write(
+        "schema.sql",
+        r#"
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE "type" (id INTEGER PRIMARY KEY, "type" TEXT NOT NULL);
+"#,
+    );
+    let src = dir.write(
+        "app.rpcql",
+        r#"
+import schema::items;
+import schema::r#type;
+
+struct NewItem { id: int, name: text }
+struct Boxed { v: Maybe<int> }
+type ItemRow = rowof(items);
+struct ListRawOut {
+    rows: rel rowof(items) { -name },
+    types: rel { id: int, r#type: text },
+    same: bool,
+}
+
+fn drop_name(r: rel ItemRow) -> rel rowof(items) { -name } {
+    r.map(\i -> i { -name })
+}
+
+query list_raw(id: int) -> ListRawOut {
+    let a = Boxed { v: unknown };
+    let b = Boxed { v: unknown };
+    ListRawOut {
+        rows: drop_name(items.filter(\i -> i.id == id).map(\i -> { i.id, i.name })),
+        types: r#type.sort(:r#type asc).map(\t -> { id: t.id, r#type: t.r#type }),
+        same: a == b,
+    }
+}
+
+modify noop_count() -> mod int { mod::noop }
+
+modify ins_struct(row: NewItem) { items.insert(row) }
+
+modify ins_many(id: int, name: text) {
+    items.insert({ id, name }).returning(\r -> { r.id, r.name })
+}
+
+modify ins_first(id: int, name: text) {
+    items.insert({ id, name }).returning(\r -> { r.id, r.name }).first()
+}
+
+modify ins_one(id: int, name: text) {
+    items.insert({ id, name }).returning(\r -> { r.id, r.name }).one()
+}
+"#,
+    );
+
+    for dialect in ["sqlite", "postgres"] {
+        let iface_path = dir.path().join(format!("interface_{dialect}.json"));
+        let out = run(&[
+            "compile",
+            src.to_str().unwrap(),
+            "--dialect",
+            dialect,
+            "--ddl",
+            ddl.to_str().unwrap(),
+            "--interface-out",
+            iface_path.to_str().unwrap(),
+        ]);
+        assert_ok(&out);
+        let iface: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&iface_path).unwrap()).unwrap();
+        let mods = iface["modifications"].as_array().unwrap();
+        let find_mod = |name: &str| {
+            mods.iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("{dialect}: missing modify `{name}`"))
+        };
+        let many_ret = find_mod("ins_many")["returns"].as_object().unwrap();
+        assert_eq!(many_ret["kind"], "rows");
+        assert!(
+            !many_ret.contains_key("cardinality"),
+            "{dialect}: expected `cardinality` omitted for mod rel, got: {many_ret:?}"
+        );
+        assert_eq!(find_mod("ins_first")["returns"]["kind"], "rows");
+        assert_eq!(find_mod("ins_first")["returns"]["cardinality"], "optional");
+        assert_eq!(find_mod("ins_one")["returns"]["kind"], "rows");
+        assert_eq!(find_mod("ins_one")["returns"]["cardinality"], "one");
+        assert_eq!(find_mod("noop_count")["returns"]["kind"], "count");
+    }
+
+    for (label, bad_src, expected_substr) in [
+        (
+            "coalesce_or",
+            "query q(a: Maybe<bool>, b: bool) { a ?? b || false }",
+            "parentheses",
+        ),
+        (
+            "coalesce_and",
+            "query q(a: Maybe<bool>, b: bool) { a ?? b && true }",
+            "parentheses",
+        ),
+        (
+            "coalesce_eq",
+            "query q(a: Maybe<int>) { a ?? 1 == 2 }",
+            "parentheses",
+        ),
+        (
+            "coalesce_in",
+            "query q(a: Maybe<int>) { a ?? 1 in [1] }",
+            "parentheses",
+        ),
+        (
+            "noop_one",
+            "modify m() -> mod One<{ id: int }> { mod::noop }",
+            "0 rows",
+        ),
+    ] {
+        let bad_path = dir.write(&format!("bad_{label}.rpcql"), bad_src);
+        let out = run(&[
+            "compile",
+            bad_path.to_str().unwrap(),
+            "--dialect",
+            "sqlite",
+            "--ddl",
+            ddl.to_str().unwrap(),
+        ]);
+        assert_err(&out);
+        let err = stderr_str(&out);
+        assert!(
+            err.contains(expected_substr),
+            "{label}: expected `{expected_substr}` in stderr:\n{err}"
+        );
+    }
+}
+
+#[test]
+fn test_sqlite_suite_end_to_end_polish_features() {
+    let dir = TempDir::new("sqlite_e2e_polish");
+    let ddl = dir.write(
+        "schema.sql",
+        r#"
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE "type" (id INTEGER PRIMARY KEY, "type" TEXT NOT NULL);
+"#,
+    );
+    let src = dir.write(
+        "suite.rpcql",
+        r#"
+import schema::items;
+import schema::r#type;
+
+struct NewItem { id: int, name: text }
+struct Wrap { v: Maybe<int> }
+type ItemRow = rowof(items);
+
+fn ordered_items() -> rel ItemRow { items.sort(:id asc) }
+query all_items() -> rel ItemRow { ordered_items().map(\r -> { r.id, r.name }) }
+query all_types() { r#type.sort(:r#type asc).map(\t -> { id: t.id, r#type: t.r#type }) }
+
+modify noop_m() -> mod int { mod::noop }
+modify add_struct(row: NewItem) { items.insert(row) }
+modify add_first(row: NewItem) -> mod First<{ id: int, name: text }> {
+    items.insert(row).on_conflict(:id).returning(\r -> { r.id, r.name }).first()
+}
+modify add_one(row: NewItem) -> mod One<{ id: int, name: text }> {
+    items.insert(row).on_conflict(:id).returning(\r -> { r.id, r.name }).one()
+}
+
+suite s {
+    db d {
+        r#type { { id: 2, r#type: "b" } }
+    }
+
+    test e2e() using d {
+        assert_eq(noop_m(), 0);
+        let id = 1;
+        let name = "seeded";
+        seed items { { id, name } };
+        seed r#type { { id: 1, r#type: "a" } };
+
+        assert_eq(add_struct(NewItem { id: 2, name: "two" }), 1);
+        assert_eq(add_first(NewItem { id: 1, name: "dup" }), unknown);
+        assert_eq(add_first(NewItem { id: 3, name: "three" }), { id: 3, name: "three" });
+        assert_err(add_one(NewItem { id: 1, name: "dup" }));
+        assert_eq(add_one(NewItem { id: 4, name: "four" }), { id: 4, name: "four" });
+
+        assert_eq(all_items(), [
+            { id: 1, name: "seeded" },
+            { id: 2, name: "two" },
+            { id: 3, name: "three" },
+            { id: 4, name: "four" },
+        ]);
+        assert_eq(all_types(), [
+            { id: 1, r#type: "a" },
+            { id: 2, r#type: "b" },
+        ]);
+        assert_eq(Wrap { v: unknown } == Wrap { v: unknown }, true);
+    }
+}
+"#,
+    );
+    let out = run(&[
+        "test",
+        src.to_str().unwrap(),
+        "--ddl",
+        ddl.to_str().unwrap(),
+    ]);
+    assert_ok(&out);
+    let s = stdout_str(&out);
+    assert!(
+        s.contains("test result: ok. 1 passed; 0 failed"),
+        "unexpected test output:\n{s}"
+    );
+}

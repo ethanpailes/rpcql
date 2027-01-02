@@ -239,25 +239,20 @@ pub fn emit_sql_wrappers_with_schema(
                     params_sql.join(", "),
                 );
             }
-            Type::Mod(inner) => {
-                let ret_fields = match inner.as_ref() {
-                    Type::Rel(rel_inner) => match rel_inner.as_ref() {
-                        Type::Record(r) => &r.fields,
-                        _ => {
-                            return Err(DialectError(format!(
-                                "modify `{}` returning type is not a record",
-                                m.name
-                            )));
-                        }
-                    },
-                    _ => {
-                        return Err(DialectError(format!(
-                            "modify `{}` return type must be `mod int` or `mod rel {{...}}`",
-                            m.name
-                        )));
-                    }
+            Type::Mod(_) => {
+                let Some((_cardinality, row_ty)) = m.return_type.mod_return_row() else {
+                    return Err(DialectError(format!(
+                        "modify `{}` return type must be `mod int`, `mod rel {{...}}`, `mod First<{{...}}>`, or `mod One<{{...}}>`",
+                        m.name
+                    )));
                 };
-                let (ret_cols_sql, extract_sql) = format_record_return_cols(ret_fields);
+                let Type::Record(r) = row_ty else {
+                    return Err(DialectError(format!(
+                        "modify `{}` returning type is not a record",
+                        m.name
+                    )));
+                };
+                let (ret_cols_sql, extract_sql) = format_record_return_cols(&r.fields);
                 let body = format!(
                     "    SELECT {extract_sql}\n    \
                      FROM rpcql._exec_mod({mod_lit}, {hash_lit}, {m_lit}, {args_array}) AS _row;\n"

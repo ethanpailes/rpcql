@@ -2,8 +2,8 @@ use crate::dialect::MysqlFlavor;
 use rpcql_core::{
     AggKind, BinOp, DialectError, JoinKind, Literal, ModPlan, ModPlanKind, OnConflictAction,
     OnConflictClause, ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId,
-    ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp, UnknownsOrder, WindowFnKind,
-    compute_needed_cols, expand_record,
+    ScalarIr, ScalarIrKind, SetOpKind, SortDir, SortKeyIr, SqlQuery, Type, UnOp, UnknownsOrder,
+    WindowFnKind, compute_needed_cols, expand_record,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -106,7 +106,9 @@ fn lower_graph_sql(
         .map(|&id| (id, format!("__cte_{}", id.0)))
         .collect();
 
-    let needed_cols = compute_needed_cols(graph)?;
+    let mut needed_cols = compute_needed_cols(graph)?;
+    let fj_orders =
+        compute_filter_join_orders(graph, &ref_counts, &cte_names, &mut needed_cols)?;
 
     let mut emitter = Emitter {
         graph,
@@ -115,6 +117,9 @@ fn lower_graph_sql(
         cte_names,
         emitted_ctes: HashSet::new(),
         needed_cols,
+        filter_join_orders: fj_orders.orders,
+        suppressed_sorts: fj_orders.suppressed_sorts,
+        extra_map_cols: fj_orders.extra_map_cols,
         bindings: std::mem::take(bindings),
         next_alias: *next_alias,
         window_over: None,
@@ -237,9 +242,10 @@ fn emit_mod_exists_filters(
 }
 
 /// Lowers a `ModPlan` into parameterized MySQL 8+ SQL (`?` placeholders), returning
-/// `Ok(None)` when a dynamically composed `update` assigns zero columns.
+/// `Ok(None)` for a no-op modification (a dynamically composed `update` assigning zero columns,
+/// an empty `InsertMany`, or `ModPlanKind::Noop`).
 ///
-/// Rejects `.returning(...)` because MySQL does not support `INSERT/UPDATE ... RETURNING`.
+/// Rejects `.returning(...)` because MySQL does not support `INSERT`/`UPDATE ... RETURNING`.
 pub fn lower_mod(
     plan: &ModPlan,
     param_shapes: &[ParamShape],
@@ -271,6 +277,9 @@ pub(crate) fn lower_mod_with_flavor(
         cte_names: HashMap::new(),
         emitted_ctes: HashSet::new(),
         needed_cols: HashMap::new(),
+        filter_join_orders: HashMap::new(),
+        suppressed_sorts: HashSet::new(),
+        extra_map_cols: HashMap::new(),
         bindings: Vec::new(),
         next_alias: 0,
         window_over: None,
@@ -566,6 +575,7 @@ pub(crate) fn lower_mod_with_flavor(
                 }
             )
         }
+        ModPlanKind::Noop => return Ok(None),
     };
 
     Ok(Some(SqlQuery {
@@ -606,6 +616,231 @@ fn count_refs(
     }
 }
 
+#[derive(Default)]
+struct FilterJoinOrderPlan {
+    orders: HashMap<RelId, Vec<SortKeyIr>>,
+    suppressed_sorts: HashSet<RelId>,
+    extra_map_cols: HashMap<RelId, BTreeMap<String, String>>,
+}
+
+/// Preserves upstream `Sort` order across `filter_join` / `exclude_join` (`EXISTS` / `NOT EXISTS`).
+/// When no `Limit`, `Offset`, `Distinct`, `Window`, or CTE boundary separates the `Sort` from a
+/// semi/anti join, the inner `Sort` (and any intermediate semi/anti join's `ORDER BY`) is
+/// suppressed so the outermost join emits a single flat `ORDER BY`. When a boundary is present,
+/// the inner `Sort` stays intact and the join re-emits `ORDER BY`, threading sort keys through
+/// `needed_cols` and injecting collision-free hidden aliases into intervening `Map` / `Window`
+/// projections that drop or overwrite a sort key.
+fn compute_filter_join_orders(
+    graph: &RelGraph,
+    ref_counts: &HashMap<RelId, usize>,
+    cte_names: &HashMap<RelId, String>,
+    needed_cols: &mut HashMap<RelId, BTreeSet<String>>,
+) -> Result<FilterJoinOrderPlan, DialectError> {
+    let mut plan = FilterJoinOrderPlan::default();
+    let has_semi_or_anti = (0..graph.nodes.len()).any(|raw_id| {
+        let id = RelId(raw_id as u32);
+        ref_counts.contains_key(&id)
+            && matches!(
+                node(graph, id).kind,
+                RelNodeKind::Join {
+                    kind: JoinKind::Filter | JoinKind::Exclude,
+                    ..
+                }
+            )
+    });
+    if !has_semi_or_anti {
+        return Ok(plan);
+    }
+
+    // MySQL/MariaDB compare SELECT aliases case-insensitively, so track lowercased names.
+    let mut used_lower: HashSet<String> = HashSet::new();
+    used_lower.insert("__empty".to_string());
+    for n in &graph.nodes {
+        if let Type::Record(rec) = &n.row_type {
+            for k in rec.fields.keys() {
+                used_lower.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+    let mut allocated_hidden: HashSet<String> = HashSet::new();
+    let mut next_hidden: u32 = 0;
+
+    for raw_id in 0..graph.nodes.len() {
+        let fj_id = RelId(raw_id as u32);
+        if !ref_counts.contains_key(&fj_id) {
+            continue;
+        }
+        let RelNodeKind::Join {
+            kind: JoinKind::Filter | JoinKind::Exclude,
+            left,
+            ..
+        } = node(graph, fj_id).kind
+        else {
+            continue;
+        };
+
+        let mut path: Vec<RelId> = Vec::new();
+        let mut suppressible_fjs: Vec<RelId> = Vec::new();
+        let mut has_barrier = false;
+        let mut cur = left;
+        let found_sort = loop {
+            if cte_names.contains_key(&cur) {
+                has_barrier = true;
+            }
+            match &node(graph, cur).kind {
+                RelNodeKind::Sort { keys, .. } => {
+                    if keys.is_empty() {
+                        break None;
+                    }
+                    break Some((cur, keys, !has_barrier));
+                }
+                RelNodeKind::Filter { input, .. } | RelNodeKind::Map { input, .. } => {
+                    path.push(cur);
+                    cur = *input;
+                }
+                RelNodeKind::Join {
+                    kind: JoinKind::Filter | JoinKind::Exclude,
+                    left: inner_left,
+                    ..
+                } => {
+                    if !has_barrier {
+                        suppressible_fjs.push(cur);
+                    }
+                    path.push(cur);
+                    cur = *inner_left;
+                }
+                RelNodeKind::Limit { input, .. }
+                | RelNodeKind::Offset { input, .. }
+                | RelNodeKind::Distinct { input }
+                | RelNodeKind::Window { input, .. } => {
+                    has_barrier = true;
+                    path.push(cur);
+                    cur = *input;
+                }
+                RelNodeKind::Scan { .. }
+                | RelNodeKind::Join { .. }
+                | RelNodeKind::GroupBy { .. }
+                | RelNodeKind::Aggregate { .. }
+                | RelNodeKind::SetOp { .. } => break None,
+            }
+        };
+
+        let Some((sort_id, sort_keys, suppress_sort)) = found_sort else {
+            continue;
+        };
+
+        path.reverse();
+        let last_distinct_idx = path
+            .iter()
+            .rposition(|&nid| matches!(node(graph, nid).kind, RelNodeKind::Distinct { .. }));
+
+        let mut resolved_keys = Vec::with_capacity(sort_keys.len());
+        for key in sort_keys {
+            let mut cur_col = key.field.clone();
+            let mut pending_needed = vec![(sort_id, cur_col.clone())];
+            let mut dropped = false;
+            for (i, &nid) in path.iter().enumerate() {
+                let distinct_ahead = last_distinct_idx.is_some_and(|j| j > i);
+                match &node(graph, nid).kind {
+                    RelNodeKind::Filter { .. }
+                    | RelNodeKind::Limit { .. }
+                    | RelNodeKind::Offset { .. }
+                    | RelNodeKind::Join { .. } => {
+                        pending_needed.push((nid, cur_col.clone()));
+                    }
+                    RelNodeKind::Distinct { .. } => {
+                        let kept = matches!(
+                            &node(graph, nid).row_type,
+                            Type::Record(rec) if rec.fields.contains_key(&cur_col)
+                        );
+                        if kept {
+                            pending_needed.push((nid, cur_col.clone()));
+                        } else {
+                            dropped = true;
+                            break;
+                        }
+                    }
+                    RelNodeKind::Map { row, proj, .. } | RelNodeKind::Window { row, proj, .. } => {
+                        let fields = expand_record(proj)?;
+                        let is_passthrough = |expr: &ScalarIr| {
+                            matches!(
+                                &expr.kind,
+                                ScalarIrKind::Col { row: r, field } if r == row && field == &cur_col
+                            )
+                        };
+                        if fields.get(&cur_col).is_some_and(is_passthrough) {
+                            pending_needed.push((nid, cur_col.clone()));
+                        } else if let Some((out_name, _)) = fields
+                            .iter()
+                            .find(|(name, expr)| {
+                                needed_cols.get(&nid).is_some_and(|s| s.contains(*name))
+                                    && is_passthrough(expr)
+                            })
+                            .or_else(|| fields.iter().find(|(_, expr)| is_passthrough(expr)))
+                        {
+                            cur_col = out_name.clone();
+                            pending_needed.push((nid, cur_col.clone()));
+                        } else if distinct_ahead {
+                            // Do not inject a hidden sort column ahead of DISTINCT, since adding
+                            // a column to SELECT DISTINCT would change deduplication semantics.
+                            dropped = true;
+                            break;
+                        } else {
+                            let hidden = if let Some(existing) =
+                                plan.extra_map_cols.get(&nid).and_then(|m| m.get(&cur_col))
+                            {
+                                existing.clone()
+                            } else if allocated_hidden.contains(&cur_col) {
+                                cur_col.clone()
+                            } else {
+                                loop {
+                                    let cand = format!("__rpcql_sort_{next_hidden}");
+                                    next_hidden += 1;
+                                    if used_lower.insert(cand.clone()) {
+                                        allocated_hidden.insert(cand.clone());
+                                        break cand;
+                                    }
+                                }
+                            };
+                            plan.extra_map_cols
+                                .entry(nid)
+                                .or_default()
+                                .insert(cur_col, hidden.clone());
+                            cur_col = hidden;
+                            pending_needed.push((nid, cur_col.clone()));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if dropped {
+                // Stop at the first lost key so a later tie-breaker is not promoted ahead of it.
+                break;
+            }
+            for (nid, col) in pending_needed {
+                needed_cols.entry(nid).or_default().insert(col);
+            }
+            resolved_keys.push(SortKeyIr {
+                field: cur_col,
+                dir: key.dir,
+                unknowns: key.unknowns,
+            });
+        }
+
+        if !resolved_keys.is_empty() {
+            if suppress_sort {
+                plan.suppressed_sorts.insert(sort_id);
+            }
+            for inner_fj in suppressible_fjs {
+                plan.orders.remove(&inner_fj);
+            }
+            plan.orders.insert(fj_id, resolved_keys);
+        }
+    }
+
+    Ok(plan)
+}
+
 #[derive(Clone)]
 struct WindowOver {
     full: String,
@@ -620,6 +855,9 @@ struct Emitter<'a> {
     cte_names: HashMap<RelId, String>,
     emitted_ctes: HashSet<RelId>,
     needed_cols: HashMap<RelId, BTreeSet<String>>,
+    filter_join_orders: HashMap<RelId, Vec<SortKeyIr>>,
+    suppressed_sorts: HashSet<RelId>,
+    extra_map_cols: HashMap<RelId, BTreeMap<String, String>>,
     bindings: Vec<ParamBinding>,
     next_alias: u32,
     window_over: Option<WindowOver>,
@@ -696,12 +934,17 @@ impl<'a> Emitter<'a> {
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &col_set, &rows)?;
+                let select =
+                    self.emit_select_map_with_extras(id, &alias, &fields, &col_set, &rows)?;
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
                 ))
             }
+            RelNodeKind::Join {
+                kind: JoinKind::Filter | JoinKind::Exclude,
+                ..
+            } => self.emit_filter_join(id, id, None, None, &cols),
             RelNodeKind::Join {
                 kind,
                 left,
@@ -724,38 +967,6 @@ impl<'a> Emitter<'a> {
                 let mut rows = HashMap::new();
                 rows.insert(*left_row, l_alias.clone());
                 rows.insert(*right_row, r_alias.clone());
-
-                if matches!(kind, JoinKind::Filter | JoinKind::Exclude) {
-                    let select = if cols.is_empty() {
-                        "1 AS `__empty`".to_string()
-                    } else {
-                        cols.iter()
-                            .map(|c| {
-                                format!(
-                                    "{}.{} AS {}",
-                                    quote_ident(&l_alias),
-                                    quote_ident(c),
-                                    quote_ident(c)
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    let kw = if matches!(kind, JoinKind::Filter) {
-                        "EXISTS"
-                    } else {
-                        "NOT EXISTS"
-                    };
-                    let pred_expr = pred.as_ref().ok_or_else(|| {
-                        DialectError("filter_join/exclude_join missing predicate".to_string())
-                    })?;
-                    let on_sql = self.emit_scalar(pred_expr, &rows)?;
-                    return Ok(format!(
-                        "SELECT {select} FROM ({l_sub}) AS {} WHERE {kw} (SELECT 1 FROM ({r_sub}) AS {} WHERE {on_sql})",
-                        quote_ident(&l_alias),
-                        quote_ident(&r_alias)
-                    ));
-                }
 
                 let select = if let Some(p) = proj {
                     let fields = expand_record(p)?;
@@ -952,7 +1163,8 @@ impl<'a> Emitter<'a> {
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
                 let prev_over = self.window_over.replace(over);
-                let select_res = self.emit_select_map(&fields, &col_set, &rows);
+                let select_res =
+                    self.emit_select_map_with_extras(id, &alias, &fields, &col_set, &rows);
                 self.window_over = prev_over;
                 let select = select_res?;
                 Ok(format!(
@@ -961,7 +1173,11 @@ impl<'a> Emitter<'a> {
                 ))
             }
             RelNodeKind::Sort { input, keys } => {
-                self.emit_sort_limit_offset(id, *input, keys, None, None, &cols)
+                if self.suppressed_sorts.contains(&id) {
+                    self.emit_node_ref(*input, None)
+                } else {
+                    self.emit_sort_limit_offset(id, *input, keys, None, None, &cols)
+                }
             }
             RelNodeKind::Limit { input, count } => {
                 self.emit_limit_offset_chain(id, *input, Some(*count), None, &cols)
@@ -1196,7 +1412,8 @@ impl<'a> Emitter<'a> {
         cols: &[String],
     ) -> Result<String, DialectError> {
         // MySQL/MariaDB drop `ORDER BY` inside a derived table that has no `LIMIT`, so fuse
-        // adjacent `Limit` / `Offset` / `Sort` nodes into a single `SELECT ... ORDER BY ... LIMIT ... OFFSET ...`.
+        // adjacent `Limit` / `Offset` with `Sort` or an ordered `filter_join` / `exclude_join`
+        // into a single `SELECT ... ORDER BY ... LIMIT ... OFFSET ...`.
         if offset.is_none()
             && !self.emitted_ctes.contains(&input)
             && let RelNodeKind::Offset {
@@ -1207,35 +1424,84 @@ impl<'a> Emitter<'a> {
             offset = Some(count);
             input = inner;
         }
-        if !self.emitted_ctes.contains(&input)
-            && let RelNodeKind::Sort {
-                input: inner,
-                keys,
-            } = &node(self.graph, input).kind
-        {
-            let keys_cloned = keys.clone();
-            let inner_id = *inner;
-            return self.emit_sort_limit_offset(id, inner_id, &keys_cloned, limit, offset, cols);
+        if !self.emitted_ctes.contains(&input) {
+            match &node(self.graph, input).kind {
+                RelNodeKind::Sort {
+                    input: inner,
+                    keys,
+                } => {
+                    let keys_cloned = keys.clone();
+                    let inner_id = *inner;
+                    return self.emit_sort_limit_offset(
+                        id,
+                        inner_id,
+                        &keys_cloned,
+                        limit,
+                        offset,
+                        cols,
+                    );
+                }
+                RelNodeKind::Join {
+                    kind: JoinKind::Filter | JoinKind::Exclude,
+                    ..
+                } if self.filter_join_orders.contains_key(&input) => {
+                    return self.emit_filter_join(id, input, limit, offset, cols);
+                }
+                _ => {}
+            }
         }
         let alias = format!("_s{}", id.0);
         let sub = self.emit_node_ref(input, Some(cols))?;
         let mut out = format!("SELECT * FROM ({sub}) AS {}", quote_ident(&alias));
-        match (limit, offset) {
-            (Some(l), Some(o)) => {
-                let _ = write!(out, " LIMIT {l} OFFSET {o}");
-            }
-            (Some(l), None) => {
-                let _ = write!(out, " LIMIT {l}");
-            }
-            (None, Some(o)) => {
-                let _ = write!(out, " LIMIT 18446744073709551615 OFFSET {o}");
-            }
-            (None, None) => {
-                // Prevent MySQL/MariaDB from dropping ORDER BY inside a derived table.
-                if id != self.graph.root {
-                    out.push_str(" LIMIT 18446744073709551615");
-                }
-            }
+        append_limit_offset(&mut out, limit, offset, id != self.graph.root);
+        Ok(out)
+    }
+
+    fn emit_filter_join(
+        &mut self,
+        out_id: RelId,
+        join_id: RelId,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        cols: &[String],
+    ) -> Result<String, DialectError> {
+        let RelNodeKind::Join {
+            kind,
+            left,
+            right,
+            left_row,
+            right_row,
+            pred,
+            ..
+        } = &node(self.graph, join_id).kind
+        else {
+            unreachable!();
+        };
+        let l_alias = row_alias(*left_row);
+        let r_alias = row_alias(*right_row);
+        let l_sub = self.emit_node_ref(*left, None)?;
+        let r_sub = self.emit_node_ref(*right, None)?;
+        let mut rows = HashMap::new();
+        rows.insert(*left_row, l_alias.clone());
+        rows.insert(*right_row, r_alias.clone());
+        let select = select_cols_qualified(&l_alias, cols);
+        let kw = if matches!(kind, JoinKind::Filter) {
+            "EXISTS"
+        } else {
+            "NOT EXISTS"
+        };
+        let pred_expr = pred.as_ref().ok_or_else(|| {
+            DialectError("filter_join/exclude_join missing predicate".to_string())
+        })?;
+        let on_sql = self.emit_scalar(pred_expr, &rows)?;
+        let mut out = format!(
+            "SELECT {select} FROM ({l_sub}) AS {} WHERE {kw} (SELECT 1 FROM ({r_sub}) AS {} WHERE {on_sql})",
+            quote_ident(&l_alias),
+            quote_ident(&r_alias)
+        );
+        if let Some(keys) = self.filter_join_orders.get(&join_id) {
+            let _ = write!(out, " ORDER BY {}", format_order_by(&l_alias, keys));
+            append_limit_offset(&mut out, limit, offset, out_id != self.graph.root);
         }
         Ok(out)
     }
@@ -1244,7 +1510,7 @@ impl<'a> Emitter<'a> {
         &mut self,
         id: RelId,
         input: RelId,
-        keys: &[rpcql_core::SortKeyIr],
+        keys: &[SortKeyIr],
         limit: Option<u64>,
         offset: Option<u64>,
         cols: &[String],
@@ -1252,49 +1518,18 @@ impl<'a> Emitter<'a> {
         let alias = format!("_s{}", id.0);
         let sub = self.emit_node_ref(input, None)?;
         let select = select_cols_qualified(&alias, cols);
-        // MySQL lacks `NULLS FIRST` / `NULLS LAST`; emulate with an `IS NULL` sort prefix.
-        let order: Vec<String> = keys
-            .iter()
-            .map(|k| {
-                let col_ref = format!("{}.{}", quote_ident(&alias), quote_ident(&k.field));
-                let dir = match k.dir {
-                    SortDir::Asc => "ASC",
-                    SortDir::Desc => "DESC",
-                };
-                let null_dir = match k.unknowns {
-                    UnknownsOrder::First => "DESC",
-                    UnknownsOrder::Last => "ASC",
-                };
-                format!("({col_ref} IS NULL) {null_dir}, {col_ref} {dir}")
-            })
-            .collect();
         let mut out = format!(
             "SELECT {select} FROM ({sub}) AS {} ORDER BY {}",
             quote_ident(&alias),
-            order.join(", ")
+            format_order_by(&alias, keys)
         );
-        match (limit, offset) {
-            (Some(l), Some(o)) => {
-                let _ = write!(out, " LIMIT {l} OFFSET {o}");
-            }
-            (Some(l), None) => {
-                let _ = write!(out, " LIMIT {l}");
-            }
-            (None, Some(o)) => {
-                let _ = write!(out, " LIMIT 18446744073709551615 OFFSET {o}");
-            }
-            (None, None) => {
-                // Prevent MySQL/MariaDB from dropping ORDER BY inside a derived table.
-                if id != self.graph.root {
-                    out.push_str(" LIMIT 18446744073709551615");
-                }
-            }
-        }
+        append_limit_offset(&mut out, limit, offset, id != self.graph.root);
         Ok(out)
     }
 
-    fn emit_select_map(
+    fn emit_select_map_inner(
         &mut self,
+        extra: Option<(RelId, &str)>,
         fields: &BTreeMap<String, ScalarIr>,
         keep: &HashSet<&str>,
         rows: &HashMap<RowId, String>,
@@ -1307,10 +1542,42 @@ impl<'a> Emitter<'a> {
             let e = self.emit_scalar(expr, rows)?;
             parts.push(format!("{e} AS {}", quote_ident(name)));
         }
+        if let Some((node_id, alias)) = extra
+            && let Some(extras) = self.extra_map_cols.get(&node_id)
+        {
+            for (src, hidden) in extras {
+                parts.push(format!(
+                    "{}.{} AS {}",
+                    quote_ident(alias),
+                    quote_ident(src),
+                    quote_ident(hidden)
+                ));
+            }
+        }
         if parts.is_empty() {
             return Ok("1 AS `__empty`".to_string());
         }
         Ok(parts.join(", "))
+    }
+
+    fn emit_select_map_with_extras(
+        &mut self,
+        node_id: RelId,
+        alias: &str,
+        fields: &BTreeMap<String, ScalarIr>,
+        keep: &HashSet<&str>,
+        rows: &HashMap<RowId, String>,
+    ) -> Result<String, DialectError> {
+        self.emit_select_map_inner(Some((node_id, alias)), fields, keep, rows)
+    }
+
+    fn emit_select_map(
+        &mut self,
+        fields: &BTreeMap<String, ScalarIr>,
+        keep: &HashSet<&str>,
+        rows: &HashMap<RowId, String>,
+    ) -> Result<String, DialectError> {
+        self.emit_select_map_inner(None, fields, keep, rows)
     }
 
     fn push_param(&mut self, binding: ParamBinding) -> String {
@@ -1838,6 +2105,51 @@ fn select_cols_qualified(alias: &str, cols: &[String]) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// Formats `SortKeyIr` entries for MySQL/MariaDB, emulating `NULLS FIRST` / `NULLS LAST` with an
+/// `IS NULL` sort prefix.
+fn format_order_by(alias: &str, keys: &[SortKeyIr]) -> String {
+    keys.iter()
+        .map(|k| {
+            let col_ref = format!("{}.{}", quote_ident(alias), quote_ident(&k.field));
+            let dir = match k.dir {
+                SortDir::Asc => "ASC",
+                SortDir::Desc => "DESC",
+            };
+            let null_dir = match k.unknowns {
+                UnknownsOrder::First => "DESC",
+                UnknownsOrder::Last => "ASC",
+            };
+            format!("({col_ref} IS NULL) {null_dir}, {col_ref} {dir}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn append_limit_offset(
+    out: &mut String,
+    limit: Option<u64>,
+    offset: Option<u64>,
+    preserve_order_in_subquery: bool,
+) {
+    match (limit, offset) {
+        (Some(l), Some(o)) => {
+            let _ = write!(out, " LIMIT {l} OFFSET {o}");
+        }
+        (Some(l), None) => {
+            let _ = write!(out, " LIMIT {l}");
+        }
+        (None, Some(o)) => {
+            let _ = write!(out, " LIMIT 18446744073709551615 OFFSET {o}");
+        }
+        (None, None) => {
+            // Prevent MySQL/MariaDB from dropping ORDER BY inside a derived table.
+            if preserve_order_in_subquery {
+                out.push_str(" LIMIT 18446744073709551615");
+            }
+        }
     }
 }
 

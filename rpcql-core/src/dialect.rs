@@ -180,8 +180,9 @@ pub trait Dialect {
         param_shapes: &[ParamShape],
     ) -> Result<SqlQuery, DialectError>;
 
-    /// Lower a callback-free `ModPlan` into parameterized SQL (`Ok(None)` when a dynamic
-    /// `update` assigns zero columns and should be treated as a no-op).
+    /// Lower a callback-free `ModPlan` into parameterized SQL (`Ok(None)` for a dynamic
+    /// zero-column `update`, an empty `InsertMany`, or [`ModPlanKind::Noop`](crate::ir::ModPlanKind::Noop),
+    /// which should be treated as a no-op).
     fn lower_mod_to_sql(
         &self,
         _plan: &ModPlan,

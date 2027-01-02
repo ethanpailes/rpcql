@@ -145,6 +145,8 @@ pub enum InterfaceModReturn {
     Rows {
         #[serde(default)]
         fields: BTreeMap<String, InterfaceType>,
+        #[serde(default)]
+        cardinality: RowCardinality,
     },
 }
 

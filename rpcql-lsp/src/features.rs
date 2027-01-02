@@ -1,24 +1,28 @@
 use crate::state::{DocRef, Document, WorldState};
 use crate::util::{
-    BUILTINS, KEYWORDS, MOD_OPS, REL_OPS, builtin_info, is_valid_ident, path_to_uri, pos_to_offset,
-    ranges_overlap, rel_op_info, span_to_range,
+    BUILTINS, KEYWORDS, MOD_OPS, MOD_REL_OPS, REL_OPS, builtin_info, is_valid_ident,
+    mod_rel_op_info, path_to_uri, pos_to_offset, ranges_overlap, rel_op_info, span_to_range,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionResponse, DocumentHighlight,
-    DocumentHighlightKind, DocumentSymbol, DocumentSymbolResponse, FoldingRange, FoldingRangeKind,
-    GotoDefinitionResponse, Hover, HoverContents, InlayHint, InlayHintKind, InlayHintLabel,
-    Location, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, Position,
-    PrepareRenameResponse, Range, SemanticToken, SemanticTokenModifier, SemanticTokenType,
-    SemanticTokens, SemanticTokensLegend, SemanticTokensResult, SignatureHelp,
+    DocumentHighlightKind, DocumentSymbol, DocumentSymbolResponse, Documentation, FoldingRange,
+    FoldingRangeKind, GotoDefinitionResponse, Hover, HoverContents, InlayHint, InlayHintKind,
+    InlayHintLabel, Location, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel,
+    Position, PrepareRenameResponse, Range, SemanticToken, SemanticTokenModifier,
+    SemanticTokenType, SemanticTokens, SemanticTokensLegend, SemanticTokensResult, SignatureHelp,
     SignatureInformation, SymbolKind as LspSymbolKind, TextEdit, WorkspaceEdit,
 };
 use rpcql_compiler::ast::{
-    self, Block, Expr, ExprKind, Item, Pattern, PatternKind, QueryCallback, RelOpCall, Stmt,
+    self, Block, Expr, ExprKind, Item, Pattern, PatternKind, QExpr, QExprKind, QInRhs,
+    QueryCallback, RecordLitItem, RecordTypeClause, RecordUpdateClause, RelOpCall, SeedTableBlock,
+    Stmt, TypeExpr, TypeExprKind,
 };
 use rpcql_compiler::infer::InfType;
+use rpcql_compiler::pretty::fmt_ident;
 use rpcql_compiler::semantics::{SemanticIndex, Symbol, SymbolKind};
 use rpcql_compiler::token::{Token, TokenKind};
 use rpcql_core::{Capabilities, LineIndex, Span, StructId, find_ddl_symbol_span};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 const TT_KEYWORD: u32 = 0;
@@ -80,11 +84,17 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokensResult {
         .map(|(s, _)| (s.start, s.end))
         .collect();
     let contextual_kw_spans = collect_suite_keyword_spans(&doc.analysis.tokens);
+    let ast_tokens = collect_ast_token_spans(&doc.analysis.program);
 
     for tok in &doc.analysis.tokens {
-        let Some((tt, mods)) =
-            classify_token(doc, &tok.kind, tok.span, &def_spans, &contextual_kw_spans)
-        else {
+        let Some((tt, mods)) = classify_token(
+            doc,
+            &tok.kind,
+            tok.span,
+            &def_spans,
+            &contextual_kw_spans,
+            &ast_tokens,
+        ) else {
             continue;
         };
         push_multiline_token(&doc.line_index, &doc.text, tok.span, tt, mods, &mut raw);
@@ -313,6 +323,7 @@ fn collect_suite_keyword_spans(tokens: &[Token]) -> BTreeSet<(usize, usize)> {
                                     | TokenKind::Star
                                     | TokenKind::Arrow
                                     | TokenKind::LBracket
+                                    | TokenKind::RParen
                             )
                         });
                     if param_brace_depth > 0 || prev_starts_type {
@@ -412,12 +423,626 @@ fn collect_suite_keyword_spans(tokens: &[Token]) -> BTreeSet<(usize, usize)> {
     out
 }
 
+#[derive(Default)]
+struct AstTokenSpans {
+    rowof_starts: BTreeSet<usize>,
+    mod_noop_ends: BTreeSet<usize>,
+    property_spans: BTreeSet<(usize, usize)>,
+}
+
+impl AstTokenSpans {
+    fn insert_prop(&mut self, span: Span) {
+        self.property_spans.insert((span.start, span.end));
+    }
+}
+
+trait AstVisitor {
+    fn should_enter(&self, _span: Span) -> bool {
+        true
+    }
+    fn on_type(&mut self, _te: &TypeExpr) {}
+    fn on_expr(&mut self, _expr: &Expr) {}
+    fn on_qexpr(&mut self, _qexpr: &QExpr) {}
+    fn on_seed_table(&mut self, _tbl: &SeedTableBlock) {}
+    fn on_record_item(&mut self, _item: &RecordLitItem) {}
+    fn on_pattern(&mut self, _pat: &Pattern) {}
+}
+
+fn walk_program<V: AstVisitor>(program: &ast::Program, v: &mut V) {
+    for item in &program.items {
+        if !v.should_enter(item.span()) {
+            continue;
+        }
+        match item {
+            Item::Import(_) => {}
+            Item::TypeAlias(ta) => walk_type(v, &ta.ty),
+            Item::Struct(sd) => {
+                for f in &sd.fields {
+                    walk_type(v, &f.ty);
+                }
+            }
+            Item::Enum(ed) => {
+                for var in &ed.variants {
+                    match &var.kind {
+                        ast::EnumVariantKind::Unit => {}
+                        ast::EnumVariantKind::Tuple(ts) => {
+                            for t in ts {
+                                walk_type(v, t);
+                            }
+                        }
+                        ast::EnumVariantKind::Struct(fs) => {
+                            for f in fs {
+                                walk_type(v, &f.ty);
+                            }
+                        }
+                    }
+                }
+            }
+            Item::Fn(fd) => {
+                for p in &fd.params {
+                    walk_pattern(v, &p.pattern);
+                    walk_type(v, &p.ty);
+                }
+                if let Some(rt) = &fd.ret_type {
+                    walk_type(v, rt);
+                }
+                walk_block(v, &fd.body);
+            }
+            Item::Query(qd) => {
+                for p in &qd.params {
+                    walk_pattern(v, &p.pattern);
+                    walk_type(v, &p.ty);
+                }
+                if let Some(rt) = &qd.ret_type {
+                    walk_type(v, rt);
+                }
+                walk_block(v, &qd.body);
+            }
+            Item::Modify(md) => {
+                for p in &md.params {
+                    walk_pattern(v, &p.pattern);
+                    walk_type(v, &p.ty);
+                }
+                if let Some(rt) = &md.ret_type {
+                    walk_type(v, rt);
+                }
+                walk_block(v, &md.body);
+            }
+            Item::Suite(sd) => {
+                for si in &sd.items {
+                    match si {
+                        ast::SuiteItem::ImportDb { .. } => {}
+                        ast::SuiteItem::Db(db) => {
+                            for tbl in &db.tables {
+                                walk_seed_table(v, tbl);
+                            }
+                        }
+                        ast::SuiteItem::Test(t) => {
+                            for p in &t.params {
+                                walk_pattern(v, &p.pattern);
+                                walk_type(v, &p.ty);
+                            }
+                            walk_block(v, &t.body);
+                            if let Some(cases) = &t.cases {
+                                for case in &cases.node {
+                                    walk_expr(v, &case.value);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn walk_seed_table<V: AstVisitor>(v: &mut V, tbl: &SeedTableBlock) {
+    if !v.should_enter(tbl.span) {
+        return;
+    }
+    v.on_seed_table(tbl);
+    for row in &tbl.rows {
+        for f in &row.node {
+            if let Some(val) = &f.value {
+                walk_expr(v, val);
+            }
+        }
+    }
+}
+
+fn walk_block<V: AstVisitor>(v: &mut V, block: &Block) {
+    if !v.should_enter(block.span) {
+        return;
+    }
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Empty(_)
+            | Stmt::Import(_)
+            | Stmt::Return { value: None, .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_) => {}
+            Stmt::Seed(tbl) => walk_seed_table(v, tbl),
+            Stmt::Let {
+                pattern, ty, value, ..
+            } => {
+                walk_pattern(v, pattern);
+                if let Some(ty) = ty {
+                    walk_type(v, ty);
+                }
+                walk_expr(v, value);
+            }
+            Stmt::LetElse {
+                pattern,
+                ty,
+                value,
+                else_block,
+                ..
+            } => {
+                walk_pattern(v, pattern);
+                if let Some(ty) = ty {
+                    walk_type(v, ty);
+                }
+                walk_expr(v, value);
+                walk_block(v, else_block);
+            }
+            Stmt::Assign { value, .. } => walk_expr(v, value),
+            Stmt::Return { value: Some(val), .. } => walk_expr(v, val),
+            Stmt::Expr { expr, .. } => walk_expr(v, expr),
+        }
+    }
+    if let Some(tail) = &block.tail {
+        walk_expr(v, tail);
+    }
+}
+
+fn walk_type<V: AstVisitor>(v: &mut V, te: &TypeExpr) {
+    if !v.should_enter(te.span) {
+        return;
+    }
+    v.on_type(te);
+    match &te.kind {
+        TypeExprKind::Unit => {}
+        TypeExprKind::Named { args, .. } | TypeExprKind::Tuple(args) => {
+            for t in args {
+                walk_type(v, t);
+            }
+        }
+        TypeExprKind::Typeof(e) | TypeExprKind::Rowof(e) => walk_expr(v, e),
+        TypeExprKind::Record(fields) => {
+            for (_, t) in fields {
+                walk_type(v, t);
+            }
+        }
+        TypeExprKind::RecordUpdate { base, clauses } => {
+            walk_type(v, base);
+            for clause in clauses {
+                if let RecordTypeClause::Assign { ty, .. } = clause {
+                    walk_type(v, ty);
+                }
+            }
+        }
+        TypeExprKind::Rel(t) | TypeExprKind::Mod(t) | TypeExprKind::Ptr(t) => walk_type(v, t),
+        TypeExprKind::Fn { params, ret } => {
+            for p in params {
+                walk_type(v, p);
+            }
+            walk_type(v, ret);
+        }
+        TypeExprKind::Callback { param, ret } => {
+            walk_type(v, param);
+            walk_type(v, ret);
+        }
+    }
+}
+
+fn walk_expr<V: AstVisitor>(v: &mut V, expr: &Expr) {
+    if !v.should_enter(expr.span) {
+        return;
+    }
+    v.on_expr(expr);
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Path(_) | ExprKind::ModNoop => {}
+        ExprKind::StructLit { fields, .. } | ExprKind::RecordLit(fields) => {
+            for f in fields {
+                if let Some(val) = &f.value {
+                    walk_expr(v, val);
+                }
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for it in items {
+                walk_expr(v, it);
+            }
+        }
+        ExprKind::Ascribe { expr: e, ty } => {
+            walk_expr(v, e);
+            walk_type(v, ty);
+        }
+        ExprKind::FieldAccess { base: e, .. }
+        | ExprKind::TupleAccess { base: e, .. }
+        | ExprKind::Unary { expr: e, .. }
+        | ExprKind::AddrOf(e)
+        | ExprKind::Deref(e) => walk_expr(v, e),
+        ExprKind::Binary { left, right, .. } => {
+            walk_expr(v, left);
+            walk_expr(v, right);
+        }
+        ExprKind::Call { callee, args } => {
+            walk_expr(v, callee);
+            for a in args {
+                walk_expr(v, a);
+            }
+        }
+        ExprKind::RelOp { base, op } => {
+            walk_expr(v, base);
+            match op {
+                RelOpCall::GroupBy { proj, .. }
+                | RelOpCall::Aggregate { proj, .. }
+                | RelOpCall::Window { proj, .. } => walk_query_cb(v, proj),
+                RelOpCall::Sort { .. } | RelOpCall::OnConflict { updater: None, .. } => {}
+                RelOpCall::Insert {
+                    source: ast::InsertSource::Expr(e),
+                    ..
+                } => walk_expr(v, e),
+                RelOpCall::Insert {
+                    source: ast::InsertSource::Record { items, .. },
+                    ..
+                } => walk_record_items(v, items),
+                RelOpCall::OnConflict {
+                    updater: Some(u), ..
+                } => walk_expr(v, u),
+                RelOpCall::Named { args, .. } => {
+                    for a in args {
+                        walk_expr(v, a);
+                    }
+                }
+            }
+        }
+        ExprKind::ScriptLambda {
+            params,
+            ret_type,
+            body,
+        } => {
+            for p in params {
+                walk_pattern(v, &p.pattern);
+                if let Some(ty) = &p.ty {
+                    walk_type(v, ty);
+                }
+            }
+            if let Some(rt) = ret_type {
+                walk_type(v, rt);
+            }
+            walk_expr(v, body);
+        }
+        ExprKind::QueryCallback(cb) => walk_query_cb(v, cb),
+        ExprKind::Block(b) => walk_block(v, b),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            walk_expr(v, cond);
+            walk_block(v, then_block);
+            if let Some(eb) = else_expr {
+                walk_expr(v, eb);
+            }
+        }
+        ExprKind::IfLet {
+            pattern,
+            value,
+            then_block,
+            else_expr,
+        } => {
+            walk_pattern(v, pattern);
+            walk_expr(v, value);
+            walk_block(v, then_block);
+            if let Some(eb) = else_expr {
+                walk_expr(v, eb);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            walk_expr(v, scrutinee);
+            for arm in arms {
+                walk_pattern(v, &arm.pattern);
+                if let Some(g) = &arm.guard {
+                    walk_expr(v, g);
+                }
+                walk_expr(v, &arm.body);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            walk_expr(v, cond);
+            walk_block(v, body);
+        }
+        ExprKind::For {
+            pattern,
+            iter,
+            body,
+        } => {
+            walk_pattern(v, pattern);
+            walk_expr(v, iter);
+            walk_block(v, body);
+        }
+    }
+}
+
+fn walk_query_cb<V: AstVisitor>(v: &mut V, cb: &QueryCallback) {
+    if !v.should_enter(cb.span) {
+        return;
+    }
+    walk_pattern(v, &cb.pattern);
+    if let Some(ty) = &cb.ty {
+        walk_type(v, ty);
+    }
+    walk_qexpr(v, &cb.body);
+}
+
+fn walk_record_items<V: AstVisitor>(v: &mut V, items: &[RecordLitItem]) {
+    for item in items {
+        v.on_record_item(item);
+        if let RecordLitItem::Assign { value, .. } = item {
+            walk_qexpr(v, value);
+        }
+    }
+}
+
+fn walk_qexpr<V: AstVisitor>(v: &mut V, qexpr: &QExpr) {
+    if !v.should_enter(qexpr.span) {
+        return;
+    }
+    v.on_qexpr(qexpr);
+    match &qexpr.kind {
+        QExprKind::Literal(_) | QExprKind::Ident(_) => {}
+        QExprKind::Call { args, .. } => {
+            for a in args {
+                walk_qexpr(v, a);
+            }
+        }
+        QExprKind::RecordLit(items) => walk_record_items(v, items),
+        QExprKind::RecordUpdate { base, clauses } => {
+            walk_qexpr(v, base);
+            for clause in clauses {
+                if let RecordUpdateClause::Assign { value, .. } = clause {
+                    walk_qexpr(v, value);
+                }
+            }
+        }
+        QExprKind::FieldAccess { base: e, .. }
+        | QExprKind::TupleAccess { base: e, .. }
+        | QExprKind::Unary { expr: e, .. }
+        | QExprKind::Deref(e) => walk_qexpr(v, e),
+        QExprKind::Ascribe { expr, ty } => {
+            walk_qexpr(v, expr);
+            walk_type(v, ty);
+        }
+        QExprKind::Binary { left, right, .. } => {
+            walk_qexpr(v, left);
+            walk_qexpr(v, right);
+        }
+        QExprKind::In { expr, rhs } => {
+            walk_qexpr(v, expr);
+            if let QInRhs::List(items) = rhs {
+                for it in items {
+                    walk_qexpr(v, it);
+                }
+            }
+        }
+        QExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            walk_qexpr(v, cond);
+            walk_qexpr(v, then_expr);
+            walk_qexpr(v, else_expr);
+        }
+    }
+}
+
+fn walk_pattern<V: AstVisitor>(v: &mut V, pat: &Pattern) {
+    if !v.should_enter(pat.span) {
+        return;
+    }
+    v.on_pattern(pat);
+    match &pat.kind {
+        PatternKind::StructOrVariant { fields, .. } => {
+            for f in fields {
+                if let Some(sub) = &f.pattern {
+                    walk_pattern(v, sub);
+                }
+            }
+        }
+        PatternKind::Tuple(elems)
+        | PatternKind::TupleVariant { elems, .. }
+        | PatternKind::Or(elems) => {
+            for e in elems {
+                walk_pattern(v, e);
+            }
+        }
+        PatternKind::Wildcard
+        | PatternKind::Binding(_)
+        | PatternKind::Literal(_)
+        | PatternKind::UnitVariant(_) => {}
+    }
+}
+
+impl AstVisitor for AstTokenSpans {
+    fn on_type(&mut self, te: &TypeExpr) {
+        match &te.kind {
+            TypeExprKind::Rowof(_) => {
+                self.rowof_starts.insert(te.span.start);
+            }
+            TypeExprKind::Record(fields) => {
+                for (name, _) in fields {
+                    self.insert_prop(name.span);
+                }
+            }
+            TypeExprKind::RecordUpdate { clauses, .. } => {
+                for clause in clauses {
+                    match clause {
+                        RecordTypeClause::Assign { name, .. }
+                        | RecordTypeClause::Remove(name) => self.insert_prop(name.span),
+                        RecordTypeClause::Rename { from, to } => {
+                            self.insert_prop(from.span);
+                            self.insert_prop(to.span);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::ModNoop => {
+                self.mod_noop_ends.insert(expr.span.end);
+            }
+            ExprKind::RecordLit(fields) => {
+                for f in fields {
+                    if f.value.is_some() {
+                        self.insert_prop(f.name.span);
+                    }
+                }
+            }
+            ExprKind::RelOp { op, .. } => match op {
+                RelOpCall::GroupBy { keys, .. } | RelOpCall::OnConflict { target: keys, .. } => {
+                    for k in keys {
+                        self.insert_prop(k.span);
+                    }
+                }
+                RelOpCall::Window {
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    for k in partition_by {
+                        self.insert_prop(k.span);
+                    }
+                    for s in order_by {
+                        self.insert_prop(s.field.span);
+                    }
+                }
+                RelOpCall::Sort { keys, .. } => {
+                    for s in keys {
+                        self.insert_prop(s.field.span);
+                    }
+                }
+                RelOpCall::Aggregate { .. }
+                | RelOpCall::Insert { .. }
+                | RelOpCall::Named { .. } => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn on_seed_table(&mut self, tbl: &SeedTableBlock) {
+        for row in &tbl.rows {
+            for f in &row.node {
+                if f.value.is_some() {
+                    self.insert_prop(f.name.span);
+                }
+            }
+        }
+    }
+
+    fn on_record_item(&mut self, item: &RecordLitItem) {
+        match item {
+            RecordLitItem::Assign { name, .. } => self.insert_prop(name.span),
+            RecordLitItem::Shorthand { field, .. } => self.insert_prop(field.span),
+            RecordLitItem::BareShorthand(_) => {}
+        }
+    }
+
+    fn on_qexpr(&mut self, qexpr: &QExpr) {
+        if let QExprKind::RecordUpdate { clauses, .. } = &qexpr.kind {
+            for clause in clauses {
+                match clause {
+                    RecordUpdateClause::Assign { name, .. }
+                    | RecordUpdateClause::Remove(name) => self.insert_prop(name.span),
+                    RecordUpdateClause::Shorthand { field, .. } => self.insert_prop(field.span),
+                    RecordUpdateClause::Rename { from, to } => {
+                        self.insert_prop(from.span);
+                        self.insert_prop(to.span);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_ast_token_spans(program: &ast::Program) -> AstTokenSpans {
+    let mut spans = AstTokenSpans::default();
+    walk_program(program, &mut spans);
+    spans
+}
+
+fn find_mod_noop_span_at(program: &ast::Program, offset: usize) -> Option<Span> {
+    struct Finder {
+        offset: usize,
+        found: Option<Span>,
+    }
+    impl AstVisitor for Finder {
+        fn should_enter(&self, span: Span) -> bool {
+            self.found.is_none() && span.start <= self.offset && self.offset < span.end
+        }
+        fn on_expr(&mut self, expr: &Expr) {
+            if matches!(expr.kind, ExprKind::ModNoop)
+                && expr.span.start <= self.offset
+                && self.offset < expr.span.end
+            {
+                self.found = Some(expr.span);
+            }
+        }
+    }
+    let lookup = |off| {
+        let mut finder = Finder {
+            offset: off,
+            found: None,
+        };
+        walk_program(program, &mut finder);
+        finder.found
+    };
+    lookup(offset).or_else(|| offset.checked_sub(1).and_then(lookup))
+}
+
+fn rel_op_base_span_at(program: &ast::Program, op_span: Span) -> Option<Span> {
+    struct Finder {
+        op_span: Span,
+        base_span: Option<Span>,
+    }
+    impl AstVisitor for Finder {
+        fn should_enter(&self, span: Span) -> bool {
+            self.base_span.is_none()
+                && span.start <= self.op_span.start
+                && self.op_span.end <= span.end
+        }
+        fn on_expr(&mut self, expr: &Expr) {
+            if let ExprKind::RelOp {
+                base,
+                op: RelOpCall::Named { name, .. },
+            } = &expr.kind
+                && name.span == self.op_span
+            {
+                self.base_span = Some(base.span);
+            }
+        }
+    }
+    let mut finder = Finder {
+        op_span,
+        base_span: None,
+    };
+    walk_program(program, &mut finder);
+    finder.base_span
+}
+
 fn classify_token(
     doc: &Document,
     kind: &TokenKind,
     span: Span,
     def_spans: &BTreeSet<(usize, usize)>,
     contextual_kw_spans: &BTreeSet<(usize, usize)>,
+    ast_tokens: &AstTokenSpans,
 ) -> Option<(u32, u32)> {
     match kind {
         TokenKind::Eof => None,
@@ -471,7 +1096,10 @@ fn classify_token(
         | TokenKind::FatArrow
         | TokenKind::Pipe => Some((TT_OPERATOR, 0)),
         TokenKind::Ident(name) => {
-            if contextual_kw_spans.contains(&(span.start, span.end)) {
+            if contextual_kw_spans.contains(&(span.start, span.end))
+                || (name == "rowof" && ast_tokens.rowof_starts.contains(&span.start))
+                || (name == "noop" && ast_tokens.mod_noop_ends.contains(&span.end))
+            {
                 return Some((TT_KEYWORD, 0));
             }
             if matches!(name.as_str(), "Maybe" | "List" | "First" | "One") {
@@ -499,6 +1127,9 @@ fn classify_token(
                     SymbolKind::Module => TT_NAMESPACE,
                 };
                 return Some((tt, mods));
+            }
+            if ast_tokens.property_spans.contains(&(span.start, span.end)) {
+                return Some((TT_PROPERTY, 0));
             }
             None
         }
@@ -540,6 +1171,29 @@ fn lookup_symbol_at_pos(doc: &Document, pos: Position) -> Option<(Span, &Symbol)
         .or_else(|| offset.checked_sub(1).and_then(|o| doc.analysis.semantics.symbol_at(o)))
 }
 
+fn rel_op_hover_info(
+    doc: &Document,
+    span: Span,
+    name: &str,
+    ty: Option<&InfType>,
+) -> Option<(&'static str, &'static str)> {
+    if matches!(name, "first" | "one") {
+        let is_mod = matches!(ty, Some(InfType::Mod(_)))
+            || rel_op_base_span_at(&doc.analysis.program, span).is_some_and(|base_span| {
+                matches!(
+                    doc.analysis.semantics.expr_types.get(&base_span),
+                    Some(InfType::Mod(_))
+                )
+            });
+        if is_mod {
+            return mod_rel_op_info(name);
+        }
+    }
+    rel_op_info(name)
+}
+
+const MOD_NOOP_DOC: &str = "Polymorphic no-op modification that executes no SQL and yields 0 rows (or 0 affected rows for `mod int`).";
+
 pub fn hover(doc: &Document, pos: Position) -> Option<Hover> {
     let offset = pos_to_offset(&doc.line_index, &doc.text, pos);
     let sym_hit = lookup_symbol_at_pos(doc, pos);
@@ -550,13 +1204,14 @@ pub fn hover(doc: &Document, pos: Position) -> Option<Hover> {
         .or_else(|| offset.checked_sub(1).and_then(|o| doc.analysis.semantics.type_at(o)));
 
     let (span, mut md) = if let Some((span, sym)) = sym_hit {
-        let header = format_symbol_hover_header(doc, sym, ty_hit.map(|(_, t)| t));
+        let ty = ty_hit.map(|(_, t)| t);
+        let header = format_symbol_hover_header(doc, span, sym, ty);
         let mut content = format!("```rpcql\n{header}\n```");
         if let Some(d) = &sym.doc {
             content.push_str("\n\n");
             content.push_str(d);
         } else if sym.kind == SymbolKind::RelOp {
-            if let Some((_, d)) = rel_op_info(&sym.name) {
+            if let Some((_, d)) = rel_op_hover_info(doc, span, &sym.name, ty) {
                 content.push_str("\n\n");
                 content.push_str(d);
             }
@@ -567,6 +1222,23 @@ pub fn hover(doc: &Document, pos: Position) -> Option<Hover> {
             }
         }
         (span, content)
+    } else if let Some(noop_span) = find_mod_noop_span_at(&doc.analysis.program, offset) {
+        let ty = doc
+            .analysis
+            .semantics
+            .expr_types
+            .get(&noop_span)
+            .filter(|t| !matches!(t, InfType::Error | InfType::Var(_)));
+        let header = match ty {
+            Some(InfType::Mod(inner))
+                if matches!(inner.as_ref(), InfType::Error | InfType::Var(_)) =>
+            {
+                "mod::noop: mod _".to_string()
+            }
+            Some(t) => format!("mod::noop: {t}"),
+            None => "mod::noop: mod _".to_string(),
+        };
+        (noop_span, format!("```rpcql\n{header}\n```\n\n{MOD_NOOP_DOC}"))
     } else if let Some((span, ty)) = ty_hit {
         if matches!(ty, InfType::Error) {
             return None;
@@ -588,7 +1260,12 @@ pub fn hover(doc: &Document, pos: Position) -> Option<Hover> {
     })
 }
 
-fn format_symbol_hover_header(doc: &Document, sym: &Symbol, ty: Option<&InfType>) -> String {
+fn format_symbol_hover_header(
+    doc: &Document,
+    span: Span,
+    sym: &Symbol,
+    ty: Option<&InfType>,
+) -> String {
     match sym.kind {
         SymbolKind::Function | SymbolKind::Query | SymbolKind::Modify => {
             if let Some(sig) = lookup_callable_signature(doc, sym) {
@@ -634,7 +1311,7 @@ fn format_symbol_hover_header(doc: &Document, sym: &Symbol, ty: Option<&InfType>
                 format!("fn {}", sym.name)
             }
         }
-        SymbolKind::RelOp => rel_op_info(&sym.name)
+        SymbolKind::RelOp => rel_op_hover_info(doc, span, &sym.name, ty)
             .map(|(sig, _)| format!(".{sig}"))
             .unwrap_or_else(|| format!(".{}", sym.name)),
         SymbolKind::Builtin => builtin_info(&sym.name)
@@ -747,12 +1424,62 @@ fn imported_table_names_at(doc: &Document, offset: Option<usize>) -> Vec<String>
             Item::Import(ast::ImportDecl::Table { name, .. }) => {
                 explicit.insert(name.node.clone());
             }
-            Item::Fn(fd) => collect_imports_block(&fd.body, offset, &mut explicit),
-            Item::Query(qd) => collect_imports_block(&qd.body, offset, &mut explicit),
-            Item::Modify(md) => collect_imports_block(&md.body, offset, &mut explicit),
+            Item::TypeAlias(ta) => collect_imports_type(&ta.ty, offset, &mut explicit),
+            Item::Struct(sd) => {
+                for f in &sd.fields {
+                    collect_imports_type(&f.ty, offset, &mut explicit);
+                }
+            }
+            Item::Enum(ed) => {
+                for var in &ed.variants {
+                    match &var.kind {
+                        ast::EnumVariantKind::Unit => {}
+                        ast::EnumVariantKind::Tuple(ts) => {
+                            for t in ts {
+                                collect_imports_type(t, offset, &mut explicit);
+                            }
+                        }
+                        ast::EnumVariantKind::Struct(fs) => {
+                            for f in fs {
+                                collect_imports_type(&f.ty, offset, &mut explicit);
+                            }
+                        }
+                    }
+                }
+            }
+            Item::Fn(fd) => {
+                for p in &fd.params {
+                    collect_imports_type(&p.ty, offset, &mut explicit);
+                }
+                if let Some(rt) = &fd.ret_type {
+                    collect_imports_type(rt, offset, &mut explicit);
+                }
+                collect_imports_block(&fd.body, offset, &mut explicit);
+            }
+            Item::Query(qd) => {
+                for p in &qd.params {
+                    collect_imports_type(&p.ty, offset, &mut explicit);
+                }
+                if let Some(rt) = &qd.ret_type {
+                    collect_imports_type(rt, offset, &mut explicit);
+                }
+                collect_imports_block(&qd.body, offset, &mut explicit);
+            }
+            Item::Modify(md) => {
+                for p in &md.params {
+                    collect_imports_type(&p.ty, offset, &mut explicit);
+                }
+                if let Some(rt) = &md.ret_type {
+                    collect_imports_type(rt, offset, &mut explicit);
+                }
+                collect_imports_block(&md.body, offset, &mut explicit);
+            }
             Item::Suite(sd) => {
                 for si in &sd.items {
                     if let ast::SuiteItem::Test(t) = si {
+                        for p in &t.params {
+                            collect_imports_type(&p.ty, offset, &mut explicit);
+                        }
                         collect_imports_block(&t.body, offset, &mut explicit);
                     }
                 }
@@ -761,6 +1488,51 @@ fn imported_table_names_at(doc: &Document, offset: Option<usize>) -> Vec<String>
         }
     }
     explicit.into_iter().collect()
+}
+
+fn collect_imports_type(te: &TypeExpr, offset: Option<usize>, explicit: &mut BTreeSet<String>) {
+    if let Some(off) = offset
+        && !(te.span.start <= off && off <= te.span.end)
+    {
+        return;
+    }
+    match &te.kind {
+        TypeExprKind::Unit => {}
+        TypeExprKind::Named { args, .. } | TypeExprKind::Tuple(args) => {
+            for t in args {
+                collect_imports_type(t, offset, explicit);
+            }
+        }
+        TypeExprKind::Typeof(e) | TypeExprKind::Rowof(e) => {
+            collect_imports_expr(e, offset, explicit);
+        }
+        TypeExprKind::Record(fields) => {
+            for (_, t) in fields {
+                collect_imports_type(t, offset, explicit);
+            }
+        }
+        TypeExprKind::RecordUpdate { base, clauses } => {
+            collect_imports_type(base, offset, explicit);
+            for clause in clauses {
+                if let RecordTypeClause::Assign { ty, .. } = clause {
+                    collect_imports_type(ty, offset, explicit);
+                }
+            }
+        }
+        TypeExprKind::Rel(t) | TypeExprKind::Mod(t) | TypeExprKind::Ptr(t) => {
+            collect_imports_type(t, offset, explicit);
+        }
+        TypeExprKind::Fn { params, ret } => {
+            for p in params {
+                collect_imports_type(p, offset, explicit);
+            }
+            collect_imports_type(ret, offset, explicit);
+        }
+        TypeExprKind::Callback { param, ret } => {
+            collect_imports_type(param, offset, explicit);
+            collect_imports_type(ret, offset, explicit);
+        }
+    }
 }
 
 fn collect_imports_block(
@@ -780,12 +1552,24 @@ fn collect_imports_block(
                     explicit.insert(name.node.clone());
                 }
             }
-            Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
+            Stmt::Let { ty, value, .. } => {
+                if let Some(ty) = ty {
+                    collect_imports_type(ty, offset, explicit);
+                }
+                collect_imports_expr(value, offset, explicit);
+            }
+            Stmt::Assign { value, .. } => {
                 collect_imports_expr(value, offset, explicit);
             }
             Stmt::LetElse {
-                value, else_block, ..
+                ty,
+                value,
+                else_block,
+                ..
             } => {
+                if let Some(ty) = ty {
+                    collect_imports_type(ty, offset, explicit);
+                }
                 collect_imports_expr(value, offset, explicit);
                 collect_imports_block(else_block, offset, explicit);
             }
@@ -853,7 +1637,19 @@ fn collect_imports_expr(
             collect_imports_expr(iter, offset, explicit);
             collect_imports_block(body, offset, explicit);
         }
-        ExprKind::ScriptLambda { body, .. } => {
+        ExprKind::ScriptLambda {
+            params,
+            ret_type,
+            body,
+        } => {
+            for p in params {
+                if let Some(ty) = &p.ty {
+                    collect_imports_type(ty, offset, explicit);
+                }
+            }
+            if let Some(rt) = ret_type {
+                collect_imports_type(rt, offset, explicit);
+            }
             collect_imports_expr(body, offset, explicit);
         }
         ExprKind::Call { callee, args } => {
@@ -888,17 +1684,23 @@ fn collect_imports_expr(
             }
         }
         ExprKind::RecordLit(fields) => {
-            for (_, val) in fields {
-                collect_imports_expr(val, offset, explicit);
+            for f in fields {
+                if let Some(val) = &f.value {
+                    collect_imports_expr(val, offset, explicit);
+                }
             }
         }
+        ExprKind::ModNoop => {}
         ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
             for it in items {
                 collect_imports_expr(it, offset, explicit);
             }
         }
-        ExprKind::Ascribe { expr: e, .. }
-        | ExprKind::FieldAccess { base: e, .. }
+        ExprKind::Ascribe { expr: e, ty } => {
+            collect_imports_expr(e, offset, explicit);
+            collect_imports_type(ty, offset, explicit);
+        }
+        ExprKind::FieldAccess { base: e, .. }
         | ExprKind::TupleAccess { base: e, .. }
         | ExprKind::Unary { expr: e, .. }
         | ExprKind::AddrOf(e)
@@ -922,15 +1724,18 @@ fn shorthand_matches_field(doc: &Document, sh: &ShorthandSite, sym: &Symbol) -> 
     if sym.kind != SymbolKind::StructField || sh.field_name != sym.name {
         return false;
     }
+    let Some((path_last_span, owner_name)) = &sh.struct_owner else {
+        return false;
+    };
     let Some(owner) = sym.owner.as_deref() else {
         return false;
     };
-    if let Some(resolved) = doc.analysis.semantics.resolutions.get(&sh.path_last_span) {
+    if let Some(resolved) = doc.analysis.semantics.resolutions.get(path_last_span) {
         resolved.kind == SymbolKind::Struct
             && resolved.name == owner
             && resolved.module == sym.module
     } else {
-        sh.owner_name == owner && doc.is_defining_module(sym)
+        owner_name == owner && doc.is_defining_module(sym)
     }
 }
 
@@ -1043,17 +1848,23 @@ fn is_renameable(sym: &Symbol) -> bool {
         )
 }
 
+fn span_matches_ident(source: &str, span: Span, ident: &str) -> bool {
+    source
+        .get(span.start..span.end)
+        .is_some_and(|slice| slice == ident || slice.strip_prefix("r#") == Some(ident))
+}
+
 pub fn prepare_rename(doc: &Document, pos: Position) -> Option<PrepareRenameResponse> {
     let (span, sym) = lookup_symbol_at_pos(doc, pos)?;
     if !is_renameable(sym) {
         return None;
     }
-    if doc.text.get(span.start..span.end) != Some(sym.name.as_str()) {
+    if !span_matches_ident(&doc.text, span, &sym.name) {
         return None;
     }
     Some(PrepareRenameResponse::RangeWithPlaceholder {
         range: span_to_range(&doc.line_index, &doc.text, span),
-        placeholder: sym.name.clone(),
+        placeholder: fmt_ident(&sym.name).into_owned(),
     })
 }
 
@@ -1064,6 +1875,11 @@ pub fn rename(
     new_name: &str,
 ) -> Result<Option<WorkspaceEdit>, String> {
     if !is_valid_ident(new_name) {
+        if TokenKind::keyword(new_name).is_some() {
+            return Err(format!(
+                "`{new_name}` is not a valid rpcql identifier (use `r#{new_name}` for a raw identifier)"
+            ));
+        }
         return Err(format!("`{new_name}` is not a valid rpcql identifier"));
     }
     let Some((span, sym)) = lookup_symbol_at_pos(doc, pos) else {
@@ -1072,12 +1888,16 @@ pub fn rename(
     if !is_renameable(sym) {
         return Err(format!("cannot rename `{}` ({:?})", sym.name, sym.kind));
     }
-    if doc.text.get(span.start..span.end) != Some(sym.name.as_str()) {
+    if !span_matches_ident(&doc.text, span, &sym.name) {
         return Err(format!(
             "cannot rename `{}` through an import alias; rename the original symbol instead",
             sym.name
         ));
     }
+
+    let raw_new = new_name.strip_prefix("r#").unwrap_or(new_name);
+    let formatted_new = fmt_ident(raw_new);
+    let formatted_old = fmt_ident(&sym.name);
 
     let docs = if is_file_local(sym.kind) {
         vec![DocRef::Open(doc)]
@@ -1088,13 +1908,16 @@ pub fn rename(
     let mut changes = HashMap::new();
     for candidate in &docs {
         let mut shorthands = Vec::new();
-        if matches!(sym.kind, SymbolKind::Local | SymbolKind::StructField) {
+        if matches!(
+            sym.kind,
+            SymbolKind::Local | SymbolKind::RowParam | SymbolKind::StructField
+        ) {
             collect_shorthands_program(&candidate.analysis.program, &mut shorthands);
         }
         let mut spans = spans_for_symbol(candidate, sym, &shorthands);
         // Skip local import-alias uses (e.g. `Alias` from `import m::Foo as Alias;`); the
         // original symbol span `Foo` in the import itself still matches and is renamed.
-        spans.retain(|s| candidate.text.get(s.start..s.end) == Some(sym.name.as_str()));
+        spans.retain(|s| span_matches_ident(&candidate.text, *s, &sym.name));
         if spans.is_empty() {
             continue;
         }
@@ -1107,12 +1930,12 @@ pub fn rename(
         let mut edits = Vec::with_capacity(spans.len());
         for span in spans {
             let is_sh = shorthand_spans.contains(&(span.start, span.end));
-            let new_text = if is_sh && sym.kind == SymbolKind::Local {
-                format!("{}: {new_name}", sym.name)
+            let new_text = if is_sh && matches!(sym.kind, SymbolKind::Local | SymbolKind::RowParam) {
+                format!("{formatted_old}: {formatted_new}")
             } else if is_sh && sym.kind == SymbolKind::StructField {
-                format!("{new_name}: {}", sym.name)
+                format!("{formatted_new}: {formatted_old}")
             } else {
-                new_name.to_string()
+                formatted_new.to_string()
             };
             edits.push(TextEdit {
                 range: span_to_range(&candidate.line_index, &candidate.text, span),
@@ -1130,247 +1953,85 @@ pub fn rename(
 
 struct ShorthandSite {
     field_span: Span,
-    path_last_span: Span,
-    owner_name: String,
+    struct_owner: Option<(Span, String)>,
     field_name: String,
 }
 
 fn collect_shorthands_program(program: &ast::Program, out: &mut Vec<ShorthandSite>) {
-    for item in &program.items {
-        match item {
-            Item::Fn(fd) => {
-                for p in &fd.params {
-                    collect_shorthands_pattern(&p.pattern, out);
-                }
-                collect_shorthands_block(&fd.body, out);
-            }
-            Item::Query(qd) => {
-                for p in &qd.params {
-                    collect_shorthands_pattern(&p.pattern, out);
-                }
-                collect_shorthands_block(&qd.body, out);
-            }
-            Item::Modify(md) => {
-                for p in &md.params {
-                    collect_shorthands_pattern(&p.pattern, out);
-                }
-                collect_shorthands_block(&md.body, out);
-            }
-            Item::Suite(sd) => {
-                for si in &sd.items {
-                    match si {
-                        ast::SuiteItem::Db(db) => {
-                            for tbl in &db.tables {
-                                for row in &tbl.rows {
-                                    for (_, e) in &row.node {
-                                        collect_shorthands_expr(e, out);
-                                    }
-                                }
-                            }
-                        }
-                        ast::SuiteItem::Test(t) => {
-                            for p in &t.params {
-                                collect_shorthands_pattern(&p.pattern, out);
-                            }
-                            collect_shorthands_block(&t.body, out);
-                            if let Some(cases) = &t.cases {
-                                for case in &cases.node {
-                                    collect_shorthands_expr(&case.value, out);
-                                }
-                            }
-                        }
-                        ast::SuiteItem::ImportDb { .. } => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
+    struct Collector<'a>(&'a mut Vec<ShorthandSite>);
 
-fn collect_shorthands_block(block: &Block, out: &mut Vec<ShorthandSite>) {
-    for stmt in &block.stmts {
-        match stmt {
-            Stmt::Let { pattern, value, .. } => {
-                collect_shorthands_pattern(pattern, out);
-                collect_shorthands_expr(value, out);
-            }
-            Stmt::LetElse {
-                pattern,
-                value,
-                else_block,
-                ..
-            } => {
-                collect_shorthands_pattern(pattern, out);
-                collect_shorthands_expr(value, out);
-                collect_shorthands_block(else_block, out);
-            }
-            Stmt::Assign { value, .. } => collect_shorthands_expr(value, out),
-            Stmt::Return { value: Some(v), .. } => collect_shorthands_expr(v, out),
-            Stmt::Seed(seed) => {
-                for row in &seed.rows {
-                    for (_, e) in &row.node {
-                        collect_shorthands_expr(e, out);
+    impl AstVisitor for Collector<'_> {
+        fn on_expr(&mut self, expr: &Expr) {
+            match &expr.kind {
+                ExprKind::StructLit { path, fields } => {
+                    let last = path.last();
+                    for f in fields {
+                        if f.value.is_none() {
+                            self.0.push(ShorthandSite {
+                                field_span: f.name.span,
+                                struct_owner: Some((last.span, last.node.clone())),
+                                field_name: f.name.node.clone(),
+                            });
+                        }
                     }
                 }
-            }
-            Stmt::Expr { expr, .. } => collect_shorthands_expr(expr, out),
-            _ => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        collect_shorthands_expr(tail, out);
-    }
-}
-
-fn collect_shorthands_expr(expr: &Expr, out: &mut Vec<ShorthandSite>) {
-    match &expr.kind {
-        ExprKind::StructLit { path, fields } => {
-            let last = path.last();
-            for f in fields {
-                if let Some(val) = &f.value {
-                    collect_shorthands_expr(val, out);
-                } else {
-                    out.push(ShorthandSite {
-                        field_span: f.name.span,
-                        path_last_span: last.span,
-                        owner_name: last.node.clone(),
-                        field_name: f.name.node.clone(),
-                    });
-                }
-            }
-        }
-        ExprKind::RecordLit(fields) => {
-            for (_, val) in fields {
-                collect_shorthands_expr(val, out);
-            }
-        }
-        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
-            for it in items {
-                collect_shorthands_expr(it, out);
-            }
-        }
-        ExprKind::Ascribe { expr: e, .. }
-        | ExprKind::FieldAccess { base: e, .. }
-        | ExprKind::TupleAccess { base: e, .. }
-        | ExprKind::Unary { expr: e, .. }
-        | ExprKind::AddrOf(e)
-        | ExprKind::Deref(e) => collect_shorthands_expr(e, out),
-        ExprKind::Binary { left, right, .. } => {
-            collect_shorthands_expr(left, out);
-            collect_shorthands_expr(right, out);
-        }
-        ExprKind::Call { callee, args } => {
-            collect_shorthands_expr(callee, out);
-            for a in args {
-                collect_shorthands_expr(a, out);
-            }
-        }
-        ExprKind::RelOp { base, op } => {
-            collect_shorthands_expr(base, out);
-            match op {
-                RelOpCall::Named { args, .. } => {
-                    for a in args {
-                        collect_shorthands_expr(a, out);
+                ExprKind::RecordLit(fields) => {
+                    for f in fields {
+                        if f.value.is_none() {
+                            self.0.push(ShorthandSite {
+                                field_span: f.name.span,
+                                struct_owner: None,
+                                field_name: f.name.node.clone(),
+                            });
+                        }
                     }
                 }
-                RelOpCall::Insert {
-                    source: ast::InsertSource::Expr(e),
-                    ..
-                } => collect_shorthands_expr(e, out),
-                RelOpCall::OnConflict {
-                    updater: Some(u), ..
-                } => collect_shorthands_expr(u, out),
                 _ => {}
             }
         }
-        ExprKind::Block(b) => collect_shorthands_block(b, out),
-        ExprKind::If {
-            cond,
-            then_block,
-            else_expr,
-        } => {
-            collect_shorthands_expr(cond, out);
-            collect_shorthands_block(then_block, out);
-            if let Some(eb) = else_expr {
-                collect_shorthands_expr(eb, out);
-            }
-        }
-        ExprKind::IfLet {
-            pattern,
-            value,
-            then_block,
-            else_expr,
-        } => {
-            collect_shorthands_pattern(pattern, out);
-            collect_shorthands_expr(value, out);
-            collect_shorthands_block(then_block, out);
-            if let Some(eb) = else_expr {
-                collect_shorthands_expr(eb, out);
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            collect_shorthands_expr(scrutinee, out);
-            for arm in arms {
-                collect_shorthands_pattern(&arm.pattern, out);
-                if let Some(g) = &arm.guard {
-                    collect_shorthands_expr(g, out);
-                }
-                collect_shorthands_expr(&arm.body, out);
-            }
-        }
-        ExprKind::While { cond, body } => {
-            collect_shorthands_expr(cond, out);
-            collect_shorthands_block(body, out);
-        }
-        ExprKind::For {
-            pattern,
-            iter,
-            body,
-        } => {
-            collect_shorthands_pattern(pattern, out);
-            collect_shorthands_expr(iter, out);
-            collect_shorthands_block(body, out);
-        }
-        ExprKind::ScriptLambda { params, body, .. } => {
-            for p in params {
-                collect_shorthands_pattern(&p.pattern, out);
-            }
-            collect_shorthands_expr(body, out);
-        }
-        _ => {}
-    }
-}
 
-fn collect_shorthands_pattern(pat: &Pattern, out: &mut Vec<ShorthandSite>) {
-    match &pat.kind {
-        PatternKind::StructOrVariant { path, fields, .. } => {
-            let last = path.last();
-            for f in fields {
-                if let Some(sub) = &f.pattern {
-                    collect_shorthands_pattern(sub, out);
-                } else {
-                    out.push(ShorthandSite {
-                        field_span: f.name.span,
-                        path_last_span: last.span,
-                        owner_name: last.node.clone(),
-                        field_name: f.name.node.clone(),
-                    });
+        fn on_seed_table(&mut self, tbl: &SeedTableBlock) {
+            for row in &tbl.rows {
+                for f in &row.node {
+                    if f.value.is_none() {
+                        self.0.push(ShorthandSite {
+                            field_span: f.name.span,
+                            struct_owner: None,
+                            field_name: f.name.node.clone(),
+                        });
+                    }
                 }
             }
         }
-        PatternKind::Tuple(elems) | PatternKind::Or(elems) => {
-            for e in elems {
-                collect_shorthands_pattern(e, out);
+
+        fn on_record_item(&mut self, item: &RecordLitItem) {
+            if let RecordLitItem::BareShorthand(ident) = item {
+                self.0.push(ShorthandSite {
+                    field_span: ident.span,
+                    struct_owner: None,
+                    field_name: ident.node.clone(),
+                });
             }
         }
-        PatternKind::TupleVariant { elems, .. } => {
-            for e in elems {
-                collect_shorthands_pattern(e, out);
+
+        fn on_pattern(&mut self, pat: &Pattern) {
+            if let PatternKind::StructOrVariant { path, fields, .. } = &pat.kind {
+                let last = path.last();
+                for f in fields {
+                    if f.pattern.is_none() {
+                        self.0.push(ShorthandSite {
+                            field_span: f.name.span,
+                            struct_owner: Some((last.span, last.node.clone())),
+                            field_name: f.name.node.clone(),
+                        });
+                    }
+                }
             }
         }
-        _ => {}
     }
+
+    let mut collector = Collector(out);
+    walk_program(program, &mut collector);
 }
 
 #[allow(deprecated)]
@@ -1545,6 +2206,13 @@ pub fn document_symbols(doc: &Document) -> DocumentSymbolResponse {
     DocumentSymbolResponse::Nested(symbols)
 }
 
+fn ident_insert_text(name: &str) -> Option<String> {
+    match fmt_ident(name) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(raw) => Some(raw),
+    }
+}
+
 pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
     let offset = pos_to_offset(&doc.line_index, &doc.text, pos);
 
@@ -1559,8 +2227,10 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
         match receiver {
             InfType::Struct { id, name, args } => {
                 for (label, detail) in find_struct_fields(doc, *id, name, args, is_materialized) {
+                    let insert_text = ident_insert_text(&label);
                     items.push(CompletionItem {
                         label,
+                        insert_text,
                         kind: Some(CompletionItemKind::FIELD),
                         detail,
                         ..CompletionItem::default()
@@ -1575,6 +2245,7 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
                         fty.to_string()
                     };
                     items.push(CompletionItem {
+                        insert_text: ident_insert_text(fname),
                         label: fname.clone(),
                         kind: Some(CompletionItemKind::FIELD),
                         detail: Some(detail),
@@ -1609,35 +2280,52 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
                     }
                 }
             }
-            InfType::Mod(_) => {
-                for (name, sig, _) in MOD_OPS {
-                    if !op_supported_by_dialect(name, caps) {
-                        continue;
+            InfType::Mod(inner) => match inner.as_ref() {
+                InfType::Scalar(s) if s.as_str() == "int" => {
+                    for (name, sig, _) in MOD_OPS {
+                        if !op_supported_by_dialect(name, caps) {
+                            continue;
+                        }
+                        items.push(CompletionItem {
+                            label: (*name).to_string(),
+                            kind: Some(CompletionItemKind::METHOD),
+                            detail: Some((*sig).to_string()),
+                            ..CompletionItem::default()
+                        });
                     }
-                    items.push(CompletionItem {
-                        label: (*name).to_string(),
-                        kind: Some(CompletionItemKind::METHOD),
-                        detail: Some((*sig).to_string()),
-                        ..CompletionItem::default()
-                    });
                 }
-            }
+                InfType::Rel(_) => {
+                    for (name, sig, doc_text) in MOD_REL_OPS {
+                        items.push(CompletionItem {
+                            label: (*name).to_string(),
+                            kind: Some(CompletionItemKind::METHOD),
+                            detail: Some((*sig).to_string()),
+                            documentation: Some(Documentation::String((*doc_text).to_string())),
+                            ..CompletionItem::default()
+                        });
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
         return Some(CompletionResponse::Array(items));
     }
 
-    // `::` completion (`import schema::` or `[mod::]Enum::`).
+    // `::` completion (`import schema::`, `mod::noop`, or `[mod::]Enum::`).
     let prefix = &doc.text[..doc.text.floor_char_boundary(offset.min(doc.text.len()))];
-    if let Some(before_colons) = prefix
-        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        .strip_suffix("::")
-    {
-        let (segments, _) = trailing_path_segments(before_colons);
-        if segments.as_slice() == ["schema"] {
+    let trimmed_prefix = prefix.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let trimmed_prefix = trimmed_prefix.strip_suffix("r#").unwrap_or(trimmed_prefix);
+    if let Some(before_colons) = trimmed_prefix.strip_suffix("::") {
+        let (segments, rest) = trailing_path_segments(before_colons);
+        if rest.ends_with('#') {
+            return Some(CompletionResponse::Array(Vec::new()));
+        }
+        if segments.as_slice() == ["schema"] && !before_colons.ends_with("r#schema") {
             let mut items = Vec::new();
             for (tname, ts) in &doc.catalog.tables {
                 items.push(CompletionItem {
+                    insert_text: ident_insert_text(tname),
                     label: tname.clone(),
                     kind: Some(CompletionItemKind::MODULE),
                     detail: Some(format!("table ({} columns)", ts.columns.len())),
@@ -1645,6 +2333,15 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
                 });
             }
             return Some(CompletionResponse::Array(items));
+        }
+        if segments.as_slice() == ["mod"] && !before_colons.ends_with("r#mod") {
+            return Some(CompletionResponse::Array(vec![CompletionItem {
+                label: "noop".to_string(),
+                kind: Some(CompletionItemKind::CONSTANT),
+                detail: Some("mod T (polymorphic no-op)".to_string()),
+                documentation: Some(Documentation::String(MOD_NOOP_DOC.to_string())),
+                ..CompletionItem::default()
+            }]));
         }
         if segments.len() == 1 {
             let qualifier = segments[0];
@@ -1692,6 +2389,7 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
             _ => CompletionItemKind::TEXT,
         };
         items.push(CompletionItem {
+            insert_text: ident_insert_text(&sym.name),
             label: sym.name.clone(),
             kind: Some(kind),
             detail: doc
@@ -1741,8 +2439,10 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
             SymbolKind::Module => Some(format!("module {}", sym.name)),
             _ => Some(format!("imported from {}", path.display())),
         };
+        let insert_text = ident_insert_text(&label);
         items.push(CompletionItem {
             label,
+            insert_text,
             kind: Some(kind),
             detail,
             ..CompletionItem::default()
@@ -1750,8 +2450,10 @@ pub fn completion(doc: &Document, pos: Position) -> Option<CompletionResponse> {
     }
     for tname in imported_table_names_at(doc, Some(offset)) {
         if seen.insert(tname.clone()) {
+            let insert_text = ident_insert_text(&tname);
             items.push(CompletionItem {
                 label: tname,
+                insert_text,
                 kind: Some(CompletionItemKind::MODULE),
                 detail: Some("table".to_string()),
                 ..CompletionItem::default()
@@ -1963,9 +2665,21 @@ fn find_struct_fields(
 }
 
 fn trailing_ident_start(text: &str) -> usize {
-    text.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+    let start = text
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .map(|p| p + text[p..].chars().next().map_or(1, char::len_utf8))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if start < text.len() && text[..start].ends_with("r#") {
+        let raw_start = start - 2;
+        let preceded_by_ident = text[..raw_start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !preceded_by_ident {
+            return raw_start;
+        }
+    }
+    start
 }
 
 fn trailing_path_segments(text: &str) -> (Vec<&str>, &str) {
@@ -1973,7 +2687,8 @@ fn trailing_path_segments(text: &str) -> (Vec<&str>, &str) {
     let mut rest = text;
     loop {
         let start = trailing_ident_start(rest);
-        let seg = &rest[start..];
+        let raw_seg = &rest[start..];
+        let seg = raw_seg.strip_prefix("r#").unwrap_or(raw_seg);
         if seg.is_empty() {
             break;
         }
@@ -2040,6 +2755,7 @@ fn enum_variant_completions(program: &ast::Program, name: &str) -> Option<Vec<Co
         ed.variants
             .iter()
             .map(|v| CompletionItem {
+                insert_text: ident_insert_text(&v.name.node),
                 label: v.name.node.clone(),
                 kind: Some(CompletionItemKind::ENUM_MEMBER),
                 detail: Some(format!("{}::{}", ed.name.node, v.name.node)),
@@ -2098,16 +2814,34 @@ pub fn signature_help(doc: &Document, pos: Position) -> Option<SignatureHelp> {
     let prefix = &doc.text[..offset];
     let before = prefix[..open].trim_end();
     let callee_start = trailing_ident_start(before);
-    let callee = &before[callee_start..];
+    let raw_callee = &before[callee_start..];
+    let callee = raw_callee.strip_prefix("r#").unwrap_or(raw_callee);
     if callee.is_empty() {
         return None;
     }
     let head = before[..callee_start].trim_end();
+    if head.ends_with('#') {
+        return None;
+    }
     let is_method = head.ends_with('.');
     let is_qualified = head.ends_with("::");
 
     let (label, documentation) = if is_method {
-        let (sig, d) = rel_op_info(callee)?;
+        let before_dot = head[..head.len() - 1].trim_end();
+        let is_mod = matches!(callee, "first" | "one")
+            && (matches!(
+                doc.analysis.semantics.type_at(callee_start),
+                Some((_, InfType::Mod(_)))
+            ) || before_dot
+                .len()
+                .checked_sub(1)
+                .and_then(|o| doc.analysis.semantics.type_at(o))
+                .is_some_and(|(_, t)| matches!(t, InfType::Mod(_))));
+        let (sig, d) = if is_mod {
+            mod_rel_op_info(callee)?
+        } else {
+            rel_op_info(callee)?
+        };
         (sig.to_string(), Some(d.to_string()))
     } else if !is_qualified && let Some((sig, d)) = builtin_info(callee) {
         (sig.to_string(), Some(d.to_string()))
@@ -2126,8 +2860,8 @@ pub fn signature_help(doc: &Document, pos: Position) -> Option<SignatureHelp> {
     {
         (sig, sym.doc.clone())
     } else if let Some(before_colons) = head.strip_suffix("::") {
-        let (segments, _) = trailing_path_segments(before_colons);
-        if segments.is_empty() {
+        let (segments, rest) = trailing_path_segments(before_colons);
+        if segments.is_empty() || rest.ends_with('#') {
             return None;
         }
         let mod_path = resolve_module_prefix(doc, &segments);
@@ -2372,7 +3106,10 @@ fn format_hint_type(ty: &InfType) -> String {
                 .collect();
             format!("{{ {}, ... (+{}) }}", preview.join(", "), fields.len() - 4)
         }
+        InfType::Maybe(inner) => format!("Maybe<{}>", format_hint_type(inner)),
         InfType::Rel(inner) => format!("rel {}", format_hint_type(inner)),
+        InfType::First(inner) => format!("First<{}>", format_hint_type(inner)),
+        InfType::One(inner) => format!("One<{}>", format_hint_type(inner)),
         InfType::Mod(inner) => format!("mod {}", format_hint_type(inner)),
         other => other.to_string(),
     }
@@ -2485,10 +3222,13 @@ fn collect_hints_expr(doc: &Document, expr: &Expr, visible: Range, out: &mut Vec
             }
         }
         ExprKind::RecordLit(fields) => {
-            for (_, val) in fields {
-                collect_hints_expr(doc, val, visible, out);
+            for f in fields {
+                if let Some(val) = &f.value {
+                    collect_hints_expr(doc, val, visible, out);
+                }
             }
         }
+        ExprKind::ModNoop => {}
         ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
             for it in items {
                 collect_hints_expr(doc, it, visible, out);

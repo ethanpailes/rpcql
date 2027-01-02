@@ -521,41 +521,59 @@ impl TestDbHost<PgScalar> for PgTestHost<'_> {
             Some(&module.schema),
         )
         .map_err(|e| e.to_string())?;
-        let row_type = match &eval_out.return_type {
-            Type::Mod(inner) => match inner.as_ref() {
-                Type::Rel(r) => match r.as_ref() {
-                    Type::Record(rec) => Some(&rec.fields),
-                    _ => None,
-                },
+        let row_info: Option<(RowCardinality, &BTreeMap<String, Type>)> = eval_out
+            .return_type
+            .mod_return_row()
+            .and_then(|(cardinality, ty)| match ty {
+                Type::Record(rec) => Some((cardinality, &rec.fields)),
                 _ => None,
-            },
-            _ => None,
-        };
+            });
         let Some(SqlQuery {
             sql,
             param_bindings,
         }) = lowered
         else {
-            return Ok(if row_type.is_some() {
-                Value::List(Vec::new())
-            } else {
-                Value::Scalar(PgScalar::Int(0))
-            });
+            return match row_info {
+                Some((RowCardinality::One, _)) => {
+                    Err(format!("modify `{mod_name}` expected exactly 1 row, got 0"))
+                }
+                Some((RowCardinality::Optional, _)) => Ok(Value::Unknown),
+                Some((RowCardinality::Many, _)) => Ok(Value::List(Vec::new())),
+                None => Ok(Value::Scalar(PgScalar::Int(0))),
+            };
         };
         let params = bind_pg_params(&eval_out.params, &param_bindings)?;
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(PgParam::as_to_sql).collect();
-        if let Some(fields) = row_type {
+        if let Some((cardinality, fields)) = row_info {
             let select = pg_select_list("_m", fields);
             let wrapped = format!("WITH _m AS ({sql}) SELECT {select} FROM _m");
+            // Enforce `one()` inside the savepoint so 0 or >1 returned rows roll back the DML.
             let pg_rows = with_stmt_savepoint(self.client, |c| {
-                c.query(&wrapped, &refs)
-                    .map_err(|e| format!("PostgreSQL error in modify `{mod_name}`: {e}"))
+                let rows = c
+                    .query(&wrapped, &refs)
+                    .map_err(|e| format!("PostgreSQL error in modify `{mod_name}`: {e}"))?;
+                if cardinality == RowCardinality::One && rows.len() != 1 {
+                    return Err(format!(
+                        "modify `{mod_name}` expected exactly 1 row, got {}",
+                        rows.len()
+                    ));
+                }
+                Ok(rows)
             })?;
-            let mut out = Vec::with_capacity(pg_rows.len());
-            for row in &pg_rows {
-                out.push(decode_pg_row(row, fields)?);
+            match cardinality {
+                RowCardinality::Many => {
+                    let mut out = Vec::with_capacity(pg_rows.len());
+                    for row in &pg_rows {
+                        out.push(decode_pg_row(row, fields)?);
+                    }
+                    Ok(Value::List(out))
+                }
+                RowCardinality::Optional => match pg_rows.first() {
+                    Some(row) => decode_pg_row(row, fields),
+                    None => Ok(Value::Unknown),
+                },
+                RowCardinality::One => decode_pg_row(&pg_rows[0], fields),
             }
-            Ok(Value::List(out))
         } else {
             let affected = with_stmt_savepoint(self.client, |c| {
                 c.execute(&sql, &refs)

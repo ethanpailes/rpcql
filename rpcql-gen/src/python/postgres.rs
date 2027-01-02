@@ -3,7 +3,7 @@ use super::{
     py_ident, py_param_ident, row_class_name,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
+use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType, RowCardinality};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -118,6 +118,7 @@ pub(super) fn emit_client(
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
+            RowCardinality::Many,
             ctx,
             imports,
             needs_json_helper,
@@ -127,7 +128,10 @@ pub(super) fn emit_client(
     for m in &ctx.interface.modifications {
         let fn_name = m.pg_fn_name();
         match &m.returns {
-            InterfaceModReturn::Rows { fields } => {
+            InterfaceModReturn::Rows {
+                fields,
+                cardinality,
+            } => {
                 emit_rows_method(
                     out,
                     driver,
@@ -137,6 +141,7 @@ pub(super) fn emit_client(
                     m.doc.as_deref(),
                     &m.params,
                     fields,
+                    *cardinality,
                     ctx,
                     imports,
                     needs_json_helper,
@@ -236,6 +241,7 @@ fn emit_rows_method(
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
+    cardinality: RowCardinality,
     ctx: &GenContext<'_>,
     imports: &mut PyImports,
     needs_json_helper: &mut bool,
@@ -268,8 +274,18 @@ fn emit_rows_method(
     let await_kw = if driver.is_async() { "await " } else { "" };
     let params_tuple = format_py_tuple(&bind_exprs);
 
+    let ret_ty = match cardinality {
+        RowCardinality::Many => format!("list[{row_name}]"),
+        RowCardinality::Optional => format!("{row_name} | None"),
+        RowCardinality::One => row_name.clone(),
+    };
+    let lead = match cardinality {
+        RowCardinality::Many => "return",
+        RowCardinality::Optional | RowCardinality::One => "_rpcql_out =",
+    };
+
     out.push('\n');
-    let _ = writeln!(out, "    {async_kw}def {method}({sig}) -> list[{row_name}]:");
+    let _ = writeln!(out, "    {async_kw}def {method}({sig}) -> {ret_ty}:");
     emit_docstring(out, doc, "        ");
     let sql_lit = serde_json::to_string(&sql).expect("string serialization is infallible");
     let _ = writeln!(out, "        _rpcql_sql = {sql_lit}");
@@ -280,9 +296,9 @@ fn emit_rows_method(
     );
     let _ = writeln!(out, "            _rpcql_rows = {await_kw}_rpcql_cur.fetchall()");
     if fields.is_empty() {
-        let _ = writeln!(out, "        return [{row_name}() for _ in _rpcql_rows]");
+        let _ = writeln!(out, "        {lead} [{row_name}() for _ in _rpcql_rows]");
     } else {
-        out.push_str("        return [\n");
+        let _ = writeln!(out, "        {lead} [");
         let _ = writeln!(out, "            {row_name}(");
         for (i, (cname, cty)) in fields.iter().enumerate() {
             let fname = py_ident(cname);
@@ -292,6 +308,24 @@ fn emit_rows_method(
         out.push_str("            )\n");
         out.push_str("            for _rpcql_row in _rpcql_rows\n");
         out.push_str("        ]\n");
+    }
+    match cardinality {
+        RowCardinality::Many => {}
+        RowCardinality::Optional => {
+            out.push_str("        return _rpcql_out[0] if _rpcql_out else None\n");
+        }
+        RowCardinality::One => {
+            let err_prefix = serde_json::to_string(&format!(
+                "rpcql modify `{name}`: `one()` expected exactly 1 row, got "
+            ))
+            .expect("string serialization is infallible");
+            out.push_str("        if len(_rpcql_out) != 1:\n");
+            let _ = writeln!(
+                out,
+                "            raise ValueError({err_prefix} + str(len(_rpcql_out)))"
+            );
+            out.push_str("        return _rpcql_out[0]\n");
+        }
     }
     Ok(())
 }

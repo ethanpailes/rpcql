@@ -208,7 +208,7 @@ fn generate_module(
         }
 
         for m in &ctx.interface.modifications {
-            if let InterfaceModReturn::Rows { fields } = &m.returns {
+            if let InterfaceModReturn::Rows { fields, .. } = &m.returns {
                 let row_name = row_class_name(&m.name);
                 let doc = format!("Output row for modify `{}`.", m.name);
                 emit_row_class(&mut body, &row_name, &doc, fields, ctx, mod_ctx)?;
@@ -387,10 +387,16 @@ fn emit_enum(
         let super_args = if en.type_params.is_empty() {
             String::new()
         } else {
-            let args: Vec<&str> = en
+            let args: Vec<String> = en
                 .type_params
                 .iter()
-                .map(|t| if used.contains(t.as_str()) { t.as_str() } else { "Nothing" })
+                .map(|t| {
+                    if used.contains(t.as_str()) {
+                        kt_ident(t)
+                    } else {
+                        "Nothing".to_string()
+                    }
+                })
                 .collect();
             format!("<{}>", args.join(", "))
         };
@@ -812,7 +818,7 @@ pub(super) fn format_kt_type(
                 Ok(format!("{base}<{}>", parts.join(", ")))
             }
         }
-        InterfaceType::TypeParam { name } => Ok(name.clone()),
+        InterfaceType::TypeParam { name } => Ok(kt_ident(name)),
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
             "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
         ),
@@ -823,7 +829,7 @@ fn fmt_covariant_type_params(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
     } else {
-        let parts: Vec<String> = params.iter().map(|p| format!("out {p}")).collect();
+        let parts: Vec<String> = params.iter().map(|p| format!("out {}", kt_ident(p))).collect();
         format!("<{}>", parts.join(", "))
     }
 }
@@ -832,7 +838,8 @@ fn fmt_fn_type_params(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
     } else {
-        format!("<{}> ", params.join(", "))
+        let escaped: Vec<String> = params.iter().map(|p| kt_ident(p)).collect();
+        format!("<{}> ", escaped.join(", "))
     }
 }
 
@@ -1179,13 +1186,14 @@ impl ValueDecoderCollector {
         let ret_type = if st.type_params.is_empty() {
             kt_name.clone()
         } else {
-            format!("{kt_name}<{}>", st.type_params.join(", "))
+            let escaped: Vec<String> = st.type_params.iter().map(|tp| kt_ident(tp)).collect();
+            format!("{kt_name}<{}>", escaped.join(", "))
         };
         let mut params = vec!["v: Any?".to_string()];
         let mut tp_map: BTreeMap<&str, String> = BTreeMap::new();
         for (i, tp) in st.type_params.iter().enumerate() {
             let p = format!("_rpcqlTp{i}");
-            params.push(format!("{p}: (Any?) -> {tp}"));
+            params.push(format!("{p}: (Any?) -> {}", kt_ident(tp)));
             tp_map.insert(tp.as_str(), p);
         }
         if st.fields.is_empty() {
@@ -1228,13 +1236,14 @@ impl ValueDecoderCollector {
         let ret_type = if en.type_params.is_empty() {
             kt_name.clone()
         } else {
-            format!("{kt_name}<{}>", en.type_params.join(", "))
+            let escaped: Vec<String> = en.type_params.iter().map(|tp| kt_ident(tp)).collect();
+            format!("{kt_name}<{}>", escaped.join(", "))
         };
         let mut params = vec!["v: Any?".to_string()];
         let mut tp_map: BTreeMap<&str, String> = BTreeMap::new();
         for (i, tp) in en.type_params.iter().enumerate() {
             let p = format!("_rpcqlTp{i}");
-            params.push(format!("{p}: (Any?) -> {tp}"));
+            params.push(format!("{p}: (Any?) -> {}", kt_ident(tp)));
             tp_map.insert(tp.as_str(), p);
         }
         if en.variants.is_empty() {

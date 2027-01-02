@@ -551,7 +551,7 @@ fn lower_mod_call(
     content_hash: &str,
     mod_name: &str,
     args_json: serde_json::Value,
-) -> Result<Option<(SqlQuery, Vec<ParamValue<PgScalar>>)>, String> {
+) -> Result<(Option<(SqlQuery, Vec<ParamValue<PgScalar>>)>, RowCardinality), String> {
     let module = get_verified_module(module_name, content_hash)?;
     let modify = module
         .modifications
@@ -565,6 +565,11 @@ fn lower_mod_call(
         .eval_modify(mod_name, typed_args)
         .map_err(|e| format!("script error: {e}"))?;
 
+    let cardinality = eval_out
+        .return_type
+        .mod_return_row()
+        .map(|(c, _)| c)
+        .unwrap_or(RowCardinality::Many);
     let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
     let lowered = rpcql_pg::sql::lower_mod_with_catalog(
         &eval_out.plan,
@@ -573,7 +578,7 @@ fn lower_mod_call(
     )
     .map_err(|e| format!("SQL lowering error: {e}"))?;
 
-    Ok(lowered.map(|q| (q, eval_out.params)))
+    Ok((lowered.map(|q| (q, eval_out.params)), cardinality))
 }
 
 fn exec_mod_rows_inner(
@@ -582,19 +587,23 @@ fn exec_mod_rows_inner(
     mod_name: &str,
     args_json: serde_json::Value,
 ) -> Result<Vec<pgrx::JsonB>, String> {
+    let (lowered, cardinality) = lower_mod_call(module_name, content_hash, mod_name, args_json)?;
     let Some((
         SqlQuery {
             sql,
             param_bindings,
         },
         params,
-    )) = lower_mod_call(module_name, content_hash, mod_name, args_json)?
+    )) = lowered
     else {
+        if cardinality == RowCardinality::One {
+            return Err(format!("modify `{mod_name}` expected exactly 1 row, got 0"));
+        }
         return Ok(Vec::new());
     };
 
     let wrapped_sql = format!("WITH _m AS ({sql}) SELECT row_to_json(_m)::jsonb FROM _m");
-    pgrx::Spi::connect_mut(|client| {
+    let mut out = pgrx::Spi::connect_mut(|client| {
         let spi_args = build_spi_args(&params, &param_bindings)?;
         let table = client
             .update(&wrapped_sql, None, &spi_args)
@@ -608,8 +617,25 @@ fn exec_mod_rows_inner(
                 out.push(jb);
             }
         }
-        Ok(out)
-    })
+        Ok::<_, String>(out)
+    })?;
+
+    match cardinality {
+        RowCardinality::Many => Ok(out),
+        RowCardinality::Optional => {
+            out.truncate(1);
+            Ok(out)
+        }
+        RowCardinality::One => {
+            if out.len() != 1 {
+                return Err(format!(
+                    "modify `{mod_name}` expected exactly 1 row, got {}",
+                    out.len()
+                ));
+            }
+            Ok(out)
+        }
+    }
 }
 
 fn exec_mod_count_inner(
@@ -618,13 +644,16 @@ fn exec_mod_count_inner(
     mod_name: &str,
     args_json: serde_json::Value,
 ) -> Result<i64, String> {
-    let Some((
-        SqlQuery {
-            sql,
-            param_bindings,
-        },
-        params,
-    )) = lower_mod_call(module_name, content_hash, mod_name, args_json)?
+    let (
+        Some((
+            SqlQuery {
+                sql,
+                param_bindings,
+            },
+            params,
+        )),
+        _,
+    ) = lower_mod_call(module_name, content_hash, mod_name, args_json)?
     else {
         return Ok(0);
     };

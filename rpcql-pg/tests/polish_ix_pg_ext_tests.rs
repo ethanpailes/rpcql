@@ -1024,3 +1024,60 @@ query q() { lock_rows() }
         "expected helper fn lock rejection so uses_row_locking stays sound, got:\n{combined}"
     );
 }
+
+#[test]
+fn pg_ext_exec_mod_rows_enforces_returning_cardinality_without_limit() {
+    let ext_src = read_repo_file("rpcql-pg-ext/src/lib.rs");
+
+    let lower_start = ext_src
+        .find("fn lower_mod_call(")
+        .expect("missing fn lower_mod_call");
+    let lower_end = ext_src[lower_start..].find("\nfn ").unwrap() + lower_start;
+    let lower_body = &ext_src[lower_start..lower_end];
+    assert!(
+        lower_body.contains("RowCardinality") && lower_body.contains(".mod_return_row()"),
+        "lower_mod_call should derive and return RowCardinality from return_type:\n{lower_body}"
+    );
+
+    let exec_start = ext_src
+        .find("fn exec_mod_rows_inner(")
+        .expect("missing fn exec_mod_rows_inner");
+    let exec_end = ext_src[exec_start..].find("\nfn ").unwrap() + exec_start;
+    let body = &ext_src[exec_start..exec_end];
+
+    // Noop (`None` lowered SQL) must error on RowCardinality::One and return empty Vec otherwise.
+    assert!(
+        body.contains("if cardinality == RowCardinality::One"),
+        "exec_mod_rows_inner must reject None lowering for RowCardinality::One:\n{body}"
+    );
+    assert!(
+        body.contains("expected exactly 1 row, got 0"),
+        "exec_mod_rows_inner must report expected 1 row on None:\n{body}"
+    );
+
+    // Must wrap RETURNING SQL without injecting LIMIT and pass None as the SPI row limit.
+    assert!(
+        !body.contains("LIMIT"),
+        "exec_mod_rows_inner must not inject LIMIT into RETURNING SQL:\n{body}"
+    );
+    assert!(
+        body.contains(".update(&wrapped_sql, None, &spi_args)"),
+        "exec_mod_rows_inner must pass None as SPI limit so DML runs to completion:\n{body}"
+    );
+
+    // Must handle Many, Optional (truncate(1)), and One (out.len() != 1).
+    assert!(
+        body.contains("RowCardinality::Many => Ok(out)"),
+        "exec_mod_rows_inner missing RowCardinality::Many arm:\n{body}"
+    );
+    assert!(
+        body.contains("RowCardinality::Optional") && body.contains("out.truncate(1)"),
+        "exec_mod_rows_inner must truncate to 1 row for RowCardinality::Optional:\n{body}"
+    );
+    assert!(
+        body.contains("RowCardinality::One")
+            && body.contains("out.len() != 1")
+            && body.contains("expected exactly 1 row, got"),
+        "exec_mod_rows_inner must reject out.len() != 1 for RowCardinality::One:\n{body}"
+    );
+}

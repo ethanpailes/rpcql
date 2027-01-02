@@ -4,7 +4,9 @@ use super::{
     type_contains_scalar, TypeGraph,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceModReturn, InterfaceType, InterfaceVariantKind};
+use crate::interface::{
+    InterfaceModReturn, InterfaceType, InterfaceVariantKind, RowCardinality,
+};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -215,11 +217,19 @@ Ok(__out)\n    \
                     m.runtime_name()
                 );
             }
-            InterfaceModReturn::Rows { fields } => {
+            InterfaceModReturn::Rows {
+                fields,
+                cardinality,
+            } => {
                 let row_name = row_struct_name(&m.name);
+                let ret_ty = match cardinality {
+                    RowCardinality::Many => format!("Vec<{row_name}>"),
+                    RowCardinality::Optional => format!("Option<{row_name}>"),
+                    RowCardinality::One => row_name.clone(),
+                };
                 let _ = writeln!(
                     out,
-                    "    pub fn {}({}) -> Result<Vec<{row_name}>, Error> {{",
+                    "    pub fn {}({}) -> Result<{ret_ty}, Error> {{",
                     rust_ident(&m.name),
                     params_sig.join(", ")
                 );
@@ -244,10 +254,31 @@ __out.push({row_name} {{",
                 }
                 out.push_str(
                     "            });\n        \
-}\n        \
-Ok(__out)\n    \
-}\n\n",
+}\n",
                 );
+                match cardinality {
+                    RowCardinality::Many => {
+                        out.push_str("        Ok(__out)\n    }\n\n");
+                    }
+                    RowCardinality::Optional => {
+                        out.push_str("        Ok(__out.into_iter().next())\n    }\n\n");
+                    }
+                    RowCardinality::One => {
+                        let _ = writeln!(
+                            out,
+                            "        if __out.len() != 1 {{\n            \
+return Err(Error::Decode(format!(\n                \
+\"rpcql modify `{{}}`: `one()` expected exactly 1 row, got {{}}\",\n                \
+{:?},\n                \
+__out.len()\n            \
+)));\n        \
+}}\n        \
+Ok(__out.into_iter().next().unwrap())\n    \
+}}\n",
+                            m.name
+                        );
+                    }
+                }
             }
         }
     }
@@ -378,9 +409,10 @@ fn encoder_sig(
     for (i, tp) in type_params.iter().enumerate() {
         let fn_t = format!("__F{i}");
         let fn_v = format!("__f{i}");
-        gen_params.push(tp.clone());
+        let tp_id = rust_ident(tp);
+        gen_params.push(tp_id.clone());
         gen_params.push(format!(
-            "{fn_t}: Fn(&rpcql_core::CompiledModule, &{tp}) -> Result<rpcql_interp::Value<rpcql_sqlite::SqliteScalar>, Error>"
+            "{fn_t}: Fn(&rpcql_core::CompiledModule, &{tp_id}) -> Result<rpcql_interp::Value<rpcql_sqlite::SqliteScalar>, Error>"
         ));
         args.push(format!("{fn_v}: &{fn_t}"));
         tp_map.insert(tp.clone(), fn_v);

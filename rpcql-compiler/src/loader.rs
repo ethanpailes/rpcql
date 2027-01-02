@@ -514,8 +514,10 @@ fn collect_program_paths<'a>(program: &'a Program, out: &mut Vec<&'a TypePath>) 
                             }
                             for tbl in &db.tables {
                                 for row in &tbl.rows {
-                                    for (_, v) in &row.node {
-                                        collect_expr_paths(v, out);
+                                    for f in &row.node {
+                                        if let Some(v) = &f.value {
+                                            collect_expr_paths(v, out);
+                                        }
                                     }
                                 }
                             }
@@ -552,7 +554,7 @@ fn collect_type_paths<'a>(ty: &'a TypeExpr, out: &mut Vec<&'a TypePath>) {
                 collect_type_paths(a, out);
             }
         }
-        TypeExprKind::Typeof(e) => collect_expr_paths(e, out),
+        TypeExprKind::Typeof(e) | TypeExprKind::Rowof(e) => collect_expr_paths(e, out),
         TypeExprKind::Record(fs) => {
             for (_, t) in fs {
                 collect_type_paths(t, out);
@@ -628,8 +630,10 @@ fn collect_block_paths<'a>(block: &'a Block, out: &mut Vec<&'a TypePath>) {
             Stmt::Empty(_) | Stmt::Import(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Seed(seed) => {
                 for row in &seed.rows {
-                    for (_, v) in &row.node {
-                        collect_expr_paths(v, out);
+                    for f in &row.node {
+                        if let Some(v) = &f.value {
+                            collect_expr_paths(v, out);
+                        }
                     }
                 }
             }
@@ -672,15 +676,17 @@ fn collect_block_paths<'a>(block: &'a Block, out: &mut Vec<&'a TypePath>) {
 
 fn collect_expr_paths<'a>(expr: &'a Expr, out: &mut Vec<&'a TypePath>) {
     match &expr.kind {
-        ExprKind::Literal(_) => {}
+        ExprKind::Literal(_) | ExprKind::ModNoop => {}
         ExprKind::Path(path) => {
             if path.segments.len() >= 2 {
                 out.push(path);
             }
         }
         ExprKind::RecordLit(fields) => {
-            for (_, v) in fields {
-                collect_expr_paths(v, out);
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_expr_paths(v, out);
+                }
             }
         }
         ExprKind::StructLit { path, fields } => {

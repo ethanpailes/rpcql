@@ -310,6 +310,7 @@ fn show_plan(p: &ModPlan) -> String {
             predicates,
             exists_filters,
         } => format!("delete{}", filters(predicates, exists_filters)),
+        ModPlanKind::Noop => "noop".to_string(),
     };
     let returning = p
         .returning
@@ -623,6 +624,7 @@ impl Audit<'_> {
                 self.target_filters(table, predicates, exists_filters);
                 &None
             }
+            ModPlanKind::Noop => &None,
         };
         if let Some(oc) = on_conflict {
             oc.target.iter().for_each(|c| self.column(table, c));

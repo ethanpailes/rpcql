@@ -4,7 +4,7 @@ use super::{
     java_param_ident, java_string_literal, row_record_name, to_camel_case,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
+use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType, RowCardinality};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -78,6 +78,7 @@ pub(super) fn emit_client(
             q.doc.as_deref(),
             &q.params,
             &q.returns.fields,
+            RowCardinality::Many,
             ctx,
             layout,
             imports,
@@ -102,7 +103,10 @@ pub(super) fn emit_client(
                 );
                 out.push_str("    }\n\n");
             }
-            InterfaceModReturn::Rows { fields } => {
+            InterfaceModReturn::Rows {
+                fields,
+                cardinality,
+            } => {
                 has_rows_method = true;
                 emit_rows_method(
                     out,
@@ -112,6 +116,7 @@ pub(super) fn emit_client(
                     m.doc.as_deref(),
                     &m.params,
                     fields,
+                    *cardinality,
                     ctx,
                     layout,
                     imports,
@@ -213,6 +218,7 @@ fn emit_rows_method(
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
+    cardinality: RowCardinality,
     ctx: &GenContext<'_>,
     layout: &ModuleLayout<'_>,
     imports: &mut BTreeSet<String>,
@@ -225,7 +231,11 @@ fn emit_rows_method(
     let sig = format_params_sig(params, ctx, layout, imports)?;
     let method = java_ident(&to_camel_case(name));
     let row_name = row_record_name(name);
-    let _ = writeln!(out, "    public List<{row_name}> {method}({sig}) {{");
+    let ret_ty = match cardinality {
+        RowCardinality::Many => format!("List<{row_name}>"),
+        RowCardinality::Optional | RowCardinality::One => row_name.clone(),
+    };
+    let _ = writeln!(out, "    public {ret_ty} {method}({sig}) {{");
     emit_args_json(out, params, needs_json_writer);
     let _ = writeln!(
         out,
@@ -252,7 +262,28 @@ fn emit_rows_method(
         }
         out.push_str("            ));\n");
     }
-    out.push_str("        }\n        return _rpcqlOut;\n    }\n\n");
+    out.push_str("        }\n");
+    match cardinality {
+        RowCardinality::Many => {
+            out.push_str("        return _rpcqlOut;\n");
+        }
+        RowCardinality::Optional => {
+            out.push_str("        return _rpcqlOut.isEmpty() ? null : _rpcqlOut.get(0);\n");
+        }
+        RowCardinality::One => {
+            let err_prefix = java_string_literal(&format!(
+                "rpcql modify `{name}`: `one()` expected exactly 1 row, got "
+            ));
+            out.push_str("        if (_rpcqlOut.size() != 1) {\n");
+            let _ = writeln!(
+                out,
+                "            throw new IllegalStateException({err_prefix} + _rpcqlOut.size());"
+            );
+            out.push_str("        }\n");
+            out.push_str("        return _rpcqlOut.get(0);\n");
+        }
+    }
+    out.push_str("    }\n\n");
     Ok(())
 }
 

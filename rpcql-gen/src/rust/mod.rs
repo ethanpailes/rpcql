@@ -239,7 +239,7 @@ impl RustBackend {
 
         // Emit per-modify row structs (for `.returning(...)` modifications).
         for m in &ctx.interface.modifications {
-            if let InterfaceModReturn::Rows { fields } = &m.returns {
+            if let InterfaceModReturn::Rows { fields, .. } = &m.returns {
                 let row_name = row_struct_name(&m.name);
                 let _ = writeln!(out, "/// Output row for modify `{}`.", m.name);
                 out.push_str(
@@ -311,7 +311,8 @@ pub(super) fn fmt_type_params(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
     } else {
-        format!("<{}>", params.join(", "))
+        let escaped: Vec<String> = params.iter().map(|p| rust_ident(p)).collect();
+        format!("<{}>", escaped.join(", "))
     }
 }
 

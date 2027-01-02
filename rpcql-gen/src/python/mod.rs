@@ -305,7 +305,7 @@ fn generate_module(
     }
 
     for m in &ctx.interface.modifications {
-        if let InterfaceModReturn::Rows { fields } = &m.returns {
+        if let InterfaceModReturn::Rows { fields, .. } = &m.returns {
             let row_name = row_class_name(&m.name);
             let doc = format!("Output row for modify `{}`.", m.name);
             emit_row_class(&mut body, &row_name, &doc, fields, ctx, &mut imports)?;
@@ -440,9 +440,10 @@ fn emit_struct(
     } else {
         imports.add_from("typing", "Generic");
         for tp in &st.type_params {
-            type_vars.insert(tp.clone());
+            type_vars.insert(py_ident(tp));
         }
-        format!("(Generic[{}])", st.type_params.join(", "))
+        let escaped: Vec<String> = st.type_params.iter().map(|tp| py_ident(tp)).collect();
+        format!("(Generic[{}])", escaped.join(", "))
     };
 
     out.push_str("@dataclass(frozen=True)\n");
@@ -524,7 +525,7 @@ fn emit_enum(
     imports.add_from("dataclasses", "dataclass");
     imports.add_from("typing", "TypeAlias");
     for tp in &en.type_params {
-        type_vars.insert(tp.clone());
+        type_vars.insert(py_ident(tp));
     }
 
     // Check whether per-variant minimal type params preserve the enum's declared parameter order
@@ -575,16 +576,17 @@ fn emit_enum(
         } else {
             &en.type_params
         };
+        let escaped: Vec<String> = vparams.iter().map(|tp| py_ident(tp)).collect();
         let generic_base = if vparams.is_empty() {
             String::new()
         } else {
             imports.add_from("typing", "Generic");
-            format!("(Generic[{}])", vparams.join(", "))
+            format!("(Generic[{}])", escaped.join(", "))
         };
         if vparams.is_empty() {
             alias_members.push(vclass.clone());
         } else {
-            alias_members.push(format!("{vclass}[{}]", vparams.join(", ")));
+            alias_members.push(format!("{vclass}[{}]", escaped.join(", ")));
         }
 
         out.push_str("@dataclass(frozen=True)\n");
@@ -834,7 +836,7 @@ pub(super) fn format_py_type(
                 Ok(format!("{base}[{}]", parts.join(", ")))
             }
         }
-        InterfaceType::TypeParam { name } => Ok(name.clone()),
+        InterfaceType::TypeParam { name } => Ok(py_ident(name)),
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
             "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
         ),

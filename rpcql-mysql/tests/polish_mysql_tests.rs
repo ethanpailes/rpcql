@@ -1043,6 +1043,7 @@ fn unsupported_capabilities_rejected_on_mariadb_and_direct_lowering() {
                 ty: Type::int(),
             },
             row_type: Type::Record(RecordType::new(fields.clone())),
+            cardinality: RowCardinality::Many,
         }),
     };
     assert!(lower_mod(&ret_mod, &[]).unwrap_err().0.contains("RETURNING"));

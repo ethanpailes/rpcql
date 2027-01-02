@@ -2,8 +2,19 @@ use crate::ast::*;
 use crate::diag::CompileResult;
 use crate::lexer::{self, Comment};
 use crate::parser;
+use crate::token::TokenKind;
 use rpcql_core::{BinOp, Literal, SortDir, Span, UnOp, UnknownsOrder};
+use std::borrow::Cow;
 use std::fmt::Write;
+
+/// Formats an identifier, prefixing `r#` when it matches a reserved keyword.
+pub fn fmt_ident(s: &str) -> Cow<'_, str> {
+    if TokenKind::keyword(s).is_some() {
+        Cow::Owned(format!("r#{s}"))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
 
 /// Pretty-prints a parsed or constructed AST `Program` into canonical rpcql source text.
 pub fn pretty_program(program: &Program) -> String {
@@ -50,6 +61,13 @@ struct Printer<'a> {
 }
 
 impl Printer<'_> {
+    fn write_ident(&mut self, s: &str) {
+        if TokenKind::keyword(s).is_some() {
+            self.out.push_str("r#");
+        }
+        self.out.push_str(s);
+    }
+
     fn write_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
@@ -108,7 +126,7 @@ impl Printer<'_> {
             Item::TypeAlias(ta) => {
                 self.write_doc(&ta.doc);
                 self.out.push_str("type ");
-                self.out.push_str(&ta.name.node);
+                self.write_ident(&ta.name.node);
                 self.print_type_params(&ta.type_params);
                 self.out.push_str(" = ");
                 self.print_type_expr(&ta.ty);
@@ -117,7 +135,7 @@ impl Printer<'_> {
             Item::Struct(sd) => {
                 self.write_doc(&sd.doc);
                 self.out.push_str("struct ");
-                self.out.push_str(&sd.name.node);
+                self.write_ident(&sd.name.node);
                 self.print_type_params(&sd.type_params);
                 self.out.push(' ');
                 self.print_struct_fields(&sd.fields);
@@ -126,14 +144,14 @@ impl Printer<'_> {
             Item::Enum(ed) => {
                 self.write_doc(&ed.doc);
                 self.out.push_str("enum ");
-                self.out.push_str(&ed.name.node);
+                self.write_ident(&ed.name.node);
                 self.print_type_params(&ed.type_params);
                 self.out.push_str(" {\n");
                 self.indent += 1;
                 for v in &ed.variants {
                     self.write_doc(&v.doc);
                     self.write_indent();
-                    self.out.push_str(&v.name.node);
+                    self.write_ident(&v.name.node);
                     match &v.kind {
                         EnumVariantKind::Unit => {}
                         EnumVariantKind::Tuple(tys) => {
@@ -159,7 +177,7 @@ impl Printer<'_> {
             Item::Fn(fd) => {
                 self.write_doc(&fd.doc);
                 self.out.push_str("fn ");
-                self.out.push_str(&fd.name.node);
+                self.write_ident(&fd.name.node);
                 self.print_type_params(&fd.type_params);
                 self.print_params(&fd.params);
                 if let Some(rt) = &fd.ret_type {
@@ -173,7 +191,7 @@ impl Printer<'_> {
             Item::Query(qd) => {
                 self.write_doc(&qd.doc);
                 self.out.push_str("query ");
-                self.out.push_str(&qd.name.node);
+                self.write_ident(&qd.name.node);
                 self.print_type_params(&qd.type_params);
                 self.print_params(&qd.params);
                 if let Some(rt) = &qd.ret_type {
@@ -187,7 +205,7 @@ impl Printer<'_> {
             Item::Modify(md) => {
                 self.write_doc(&md.doc);
                 self.out.push_str("modify ");
-                self.out.push_str(&md.name.node);
+                self.write_ident(&md.name.node);
                 self.print_type_params(&md.type_params);
                 self.print_params(&md.params);
                 if let Some(rt) = &md.ret_type {
@@ -201,7 +219,7 @@ impl Printer<'_> {
             Item::Suite(sd) => {
                 self.write_doc(&sd.doc);
                 self.out.push_str("suite ");
-                self.out.push_str(&sd.name.node);
+                self.write_ident(&sd.name.node);
                 self.out.push_str(" {\n");
                 for item in &sd.items {
                     match item {
@@ -210,13 +228,13 @@ impl Printer<'_> {
                             self.print_type_path(path);
                             if let Some(a) = alias {
                                 self.out.push_str(" as ");
-                                self.out.push_str(&a.node);
+                                self.write_ident(&a.node);
                             }
                             self.out.push_str(";\n");
                         }
                         SuiteItem::Db(db) => {
                             self.out.push_str("    db ");
-                            self.out.push_str(&db.name.node);
+                            self.write_ident(&db.name.node);
                             if let Some(parent) = &db.parent {
                                 self.out.push_str(" from ");
                                 self.print_type_path(parent);
@@ -231,7 +249,7 @@ impl Printer<'_> {
                         }
                         SuiteItem::Test(t) => {
                             self.out.push_str("    test ");
-                            self.out.push_str(&t.name.node);
+                            self.write_ident(&t.name.node);
                             self.print_params(&t.params);
                             if let Some(u) = &t.using_db {
                                 self.out.push_str(" using ");
@@ -263,7 +281,7 @@ impl Printer<'_> {
         match imp {
             ImportDecl::Table { name, .. } => {
                 self.out.push_str("import schema::");
-                self.out.push_str(&name.node);
+                self.write_ident(&name.node);
                 self.out.push(';');
             }
             ImportDecl::ModuleOrSymbol { path, alias, .. } => {
@@ -271,7 +289,7 @@ impl Printer<'_> {
                 self.print_type_path(path);
                 if let Some(a) = alias {
                     self.out.push_str(" as ");
-                    self.out.push_str(&a.node);
+                    self.write_ident(&a.node);
                 }
                 self.out.push(';');
             }
@@ -285,7 +303,7 @@ impl Printer<'_> {
                 if i > 0 {
                     self.out.push_str(", ");
                 }
-                self.out.push_str(&p.node);
+                self.write_ident(&p.node);
             }
             self.out.push('>');
         }
@@ -301,7 +319,7 @@ impl Printer<'_> {
         for f in fields {
             self.write_doc(&f.doc);
             self.write_indent();
-            self.out.push_str(&f.name.node);
+            self.write_ident(&f.name.node);
             self.out.push_str(": ");
             self.print_type_expr(&f.ty);
             self.out.push_str(",\n");
@@ -329,7 +347,7 @@ impl Printer<'_> {
             if i > 0 {
                 self.out.push_str("::");
             }
-            self.out.push_str(&seg.node);
+            self.write_ident(&seg.node);
         }
     }
 
@@ -353,13 +371,18 @@ impl Printer<'_> {
                 self.print_expr(e, false);
                 self.out.push(')');
             }
+            TypeExprKind::Rowof(e) => {
+                self.out.push_str("rowof(");
+                self.print_expr(e, false);
+                self.out.push(')');
+            }
             TypeExprKind::Record(fields) => {
                 self.out.push('{');
                 for (i, (name, fty)) in fields.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.out.push_str(&name.node);
+                    self.write_ident(&name.node);
                     self.out.push_str(": ");
                     self.print_type_expr(fty);
                 }
@@ -388,18 +411,18 @@ impl Printer<'_> {
                     }
                     match c {
                         RecordTypeClause::Assign { name, ty } => {
-                            self.out.push_str(&name.node);
+                            self.write_ident(&name.node);
                             self.out.push_str(": ");
                             self.print_type_expr(ty);
                         }
                         RecordTypeClause::Remove(name) => {
                             self.out.push('-');
-                            self.out.push_str(&name.node);
+                            self.write_ident(&name.node);
                         }
                         RecordTypeClause::Rename { from, to } => {
-                            self.out.push_str(&from.node);
+                            self.write_ident(&from.node);
                             self.out.push_str(" => ");
-                            self.out.push_str(&to.node);
+                            self.write_ident(&to.node);
                         }
                     }
                 }
@@ -481,7 +504,7 @@ impl Printer<'_> {
     fn print_pattern(&mut self, pat: &Pattern) {
         match &pat.kind {
             PatternKind::Wildcard => self.out.push('_'),
-            PatternKind::Binding(ident) => self.out.push_str(&ident.node),
+            PatternKind::Binding(ident) => self.write_ident(&ident.node),
             PatternKind::Literal(lit) => self.print_literal(lit),
             PatternKind::Tuple(elems) => {
                 self.out.push('(');
@@ -503,7 +526,7 @@ impl Printer<'_> {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.out.push_str(&f.name.node);
+                    self.write_ident(&f.name.node);
                     if let Some(sub) = &f.pattern {
                         self.out.push_str(": ");
                         self.print_pattern(sub);
@@ -650,7 +673,7 @@ impl Printer<'_> {
 
     fn print_lvalue(&mut self, lv: &LValue) {
         match lv {
-            LValue::Local(i) => self.out.push_str(&i.node),
+            LValue::Local(i) => self.write_ident(&i.node),
             LValue::Deref(inner) => {
                 self.out.push('*');
                 self.print_lvalue(inner);
@@ -665,7 +688,7 @@ impl Printer<'_> {
                     self.out.push(')');
                 }
                 self.out.push('.');
-                self.out.push_str(&field.node);
+                self.write_ident(&field.node);
             }
         }
     }
@@ -707,16 +730,30 @@ impl Printer<'_> {
     fn print_expr(&mut self, expr: &Expr, no_brace: bool) {
         match &expr.kind {
             ExprKind::Literal(lit) => self.print_literal(lit),
-            ExprKind::Path(path) => self.print_type_path(path),
+            ExprKind::Path(path) => {
+                if path.segments.len() == 2 && path.segments[0].node == "schema" {
+                    self.out.push_str("schema::");
+                    self.write_ident(&path.segments[1].node);
+                } else {
+                    self.print_type_path(path);
+                }
+            }
+            ExprKind::ModNoop => self.out.push_str("mod::noop"),
             ExprKind::RecordLit(fields) => {
                 self.out.push_str("{ ");
-                for (i, (k, v)) in fields.iter().enumerate() {
+                for (i, f) in fields.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.out.push_str(&k.node);
-                    self.out.push_str(": ");
-                    self.print_expr(v, false);
+                    self.write_ident(&f.name.node);
+                    if let Some(v) = &f.value {
+                        self.out.push_str(": ");
+                        self.print_expr(v, false);
+                    }
+                }
+                // Trailing comma keeps a single-field shorthand record literal distinct from a block.
+                if fields.len() == 1 && fields[0].value.is_none() {
+                    self.out.push(',');
                 }
                 self.out.push_str(" }");
             }
@@ -730,7 +767,7 @@ impl Printer<'_> {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.out.push_str(&f.name.node);
+                    self.write_ident(&f.name.node);
                     if let Some(v) = &f.value {
                         self.out.push_str(": ");
                         self.print_expr(v, false);
@@ -774,7 +811,7 @@ impl Printer<'_> {
             ExprKind::FieldAccess { base, field } => {
                 self.print_postfix_base(base, no_brace, true);
                 self.out.push('.');
-                self.out.push_str(&field.node);
+                self.write_ident(&field.node);
             }
             ExprKind::TupleAccess { base, index, .. } => {
                 self.print_postfix_base(base, no_brace, true);
@@ -806,7 +843,7 @@ impl Printer<'_> {
                         self.out.push_str("group_by(");
                         for k in keys {
                             self.out.push(':');
-                            self.out.push_str(&k.node);
+                            self.write_ident(&k.node);
                             self.out.push_str(", ");
                         }
                         self.print_query_callback(proj);
@@ -832,7 +869,7 @@ impl Printer<'_> {
                                     self.out.push_str(", ");
                                 }
                                 self.out.push(':');
-                                self.out.push_str(&k.node);
+                                self.write_ident(&k.node);
                             }
                             self.out.push_str("), ");
                         }
@@ -865,25 +902,7 @@ impl Printer<'_> {
                         self.out.push_str("insert(");
                         match source {
                             InsertSource::Record { items, .. } => {
-                                self.out.push('{');
-                                for (i, item) in items.iter().enumerate() {
-                                    if i > 0 {
-                                        self.out.push_str(", ");
-                                    }
-                                    match item {
-                                        RecordLitItem::Assign { name, value } => {
-                                            self.out.push_str(&name.node);
-                                            self.out.push_str(": ");
-                                            self.print_qexpr(value, false);
-                                        }
-                                        RecordLitItem::Shorthand { base, field } => {
-                                            self.out.push_str(&base.node);
-                                            self.out.push('.');
-                                            self.out.push_str(&field.node);
-                                        }
-                                    }
-                                }
-                                self.out.push('}');
+                                self.print_record_lit_items(items);
                             }
                             InsertSource::Expr(expr) => {
                                 let need_paren = matches!(expr.kind, ExprKind::Block(_));
@@ -907,7 +926,7 @@ impl Printer<'_> {
                                 self.out.push_str(", ");
                             }
                             self.out.push(':');
-                            self.out.push_str(&field.node);
+                            self.write_ident(&field.node);
                         }
                         if let Some(upd) = updater {
                             if !target.is_empty() {
@@ -918,7 +937,7 @@ impl Printer<'_> {
                         self.out.push(')');
                     }
                     RelOpCall::Named { name, args, .. } => {
-                        self.out.push_str(&name.node);
+                        self.write_ident(&name.node);
                         self.out.push('(');
                         for (i, a) in args.iter().enumerate() {
                             if i > 0 {
@@ -967,8 +986,10 @@ impl Printer<'_> {
             }
             ExprKind::Binary { op, left, right } => {
                 let p = binop_prec(*op);
+                let l_coal = matches!(left.kind, ExprKind::Binary { op: BinOp::Coalesce, .. });
                 let l_need = expr_prec(left) < p
-                    || (expr_prec(left) == p && (is_right_assoc(*op) || is_non_assoc(*op)));
+                    || (expr_prec(left) == p && (is_right_assoc(*op) || is_non_assoc(*op)))
+                    || (l_coal && is_coalesce_incompatible(*op));
                 if l_need {
                     self.out.push('(');
                     self.print_expr(left, false);
@@ -977,8 +998,10 @@ impl Printer<'_> {
                     self.print_expr(left, no_brace);
                 }
                 let _ = write!(self.out, " {op} ");
+                let r_coal = matches!(right.kind, ExprKind::Binary { op: BinOp::Coalesce, .. });
                 let r_need = expr_prec(right) < p
-                    || (expr_prec(right) == p && (!is_right_assoc(*op) || is_non_assoc(*op)));
+                    || (expr_prec(right) == p && (!is_right_assoc(*op) || is_non_assoc(*op)))
+                    || (r_coal && is_coalesce_incompatible(*op));
                 if r_need {
                     self.out.push('(');
                     self.print_expr(right, false);
@@ -1141,7 +1164,7 @@ impl Printer<'_> {
                 self.out.push_str(", ");
             }
             self.out.push(':');
-            self.out.push_str(&k.node());
+            self.write_ident(k.node());
             self.out.push(' ');
             self.out.push_str(match k.dir {
                 SortDir::Asc => "asc",
@@ -1173,24 +1196,51 @@ impl Printer<'_> {
     }
 
     fn print_seed_table_block(&mut self, tbl: &SeedTableBlock) {
-        self.out.push_str(&tbl.table.node);
+        self.write_ident(&tbl.table.node);
         self.out.push_str(" { ");
         for (i, row) in tbl.rows.iter().enumerate() {
             if i > 0 {
                 self.out.push_str(", ");
             }
             self.out.push_str("{ ");
-            for (j, (k, v)) in row.node.iter().enumerate() {
+            for (j, f) in row.node.iter().enumerate() {
                 if j > 0 {
                     self.out.push_str(", ");
                 }
-                self.out.push_str(&k.node);
-                self.out.push_str(": ");
-                self.print_expr(v, false);
+                self.write_ident(&f.name.node);
+                if let Some(v) = &f.value {
+                    self.out.push_str(": ");
+                    self.print_expr(v, false);
+                }
             }
             self.out.push_str(" }");
         }
         self.out.push_str(" }");
+    }
+
+    fn print_record_lit_items(&mut self, items: &[RecordLitItem]) {
+        self.out.push('{');
+        for (i, it) in items.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            match it {
+                RecordLitItem::Assign { name, value } => {
+                    self.write_ident(&name.node);
+                    self.out.push_str(": ");
+                    self.print_qexpr(value, false);
+                }
+                RecordLitItem::Shorthand { base, field } => {
+                    self.write_ident(&base.node);
+                    self.out.push('.');
+                    self.write_ident(&field.node);
+                }
+                RecordLitItem::BareShorthand(ident) => {
+                    self.write_ident(&ident.node);
+                }
+            }
+        }
+        self.out.push('}');
     }
 
     fn print_query_callback(&mut self, cb: &QueryCallback) {
@@ -1207,9 +1257,9 @@ impl Printer<'_> {
     fn print_qexpr(&mut self, expr: &QExpr, no_brace: bool) {
         match &expr.kind {
             QExprKind::Literal(lit) => self.print_literal(lit),
-            QExprKind::Ident(ident) => self.out.push_str(&ident.node),
+            QExprKind::Ident(ident) => self.write_ident(&ident.node),
             QExprKind::Call { name, args } => {
-                self.out.push_str(&name.node);
+                self.write_ident(&name.node);
                 self.out.push('(');
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -1220,25 +1270,7 @@ impl Printer<'_> {
                 self.out.push(')');
             }
             QExprKind::RecordLit(items) => {
-                self.out.push('{');
-                for (i, it) in items.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    match it {
-                        RecordLitItem::Assign { name, value } => {
-                            self.out.push_str(&name.node);
-                            self.out.push_str(": ");
-                            self.print_qexpr(value, false);
-                        }
-                        RecordLitItem::Shorthand { base, field } => {
-                            self.out.push_str(&base.node);
-                            self.out.push('.');
-                            self.out.push_str(&field.node);
-                        }
-                    }
-                }
-                self.out.push('}');
+                self.print_record_lit_items(items);
             }
             QExprKind::RecordUpdate { base, clauses } => {
                 if no_brace {
@@ -1252,23 +1284,23 @@ impl Printer<'_> {
                     }
                     match c {
                         RecordUpdateClause::Assign { name, value } => {
-                            self.out.push_str(&name.node);
+                            self.write_ident(&name.node);
                             self.out.push_str(": ");
                             self.print_qexpr(value, false);
                         }
                         RecordUpdateClause::Shorthand { base, field } => {
-                            self.out.push_str(&base.node);
+                            self.write_ident(&base.node);
                             self.out.push('.');
-                            self.out.push_str(&field.node);
+                            self.write_ident(&field.node);
                         }
                         RecordUpdateClause::Remove(name) => {
                             self.out.push('-');
-                            self.out.push_str(&name.node);
+                            self.write_ident(&name.node);
                         }
                         RecordUpdateClause::Rename { from, to } => {
-                            self.out.push_str(&from.node);
+                            self.write_ident(&from.node);
                             self.out.push_str(" => ");
-                            self.out.push_str(&to.node);
+                            self.write_ident(&to.node);
                         }
                     }
                 }
@@ -1280,7 +1312,7 @@ impl Printer<'_> {
             QExprKind::FieldAccess { base, field } => {
                 self.print_q_postfix_base(base, no_brace, true);
                 self.out.push('.');
-                self.out.push_str(&field.node);
+                self.write_ident(&field.node);
             }
             QExprKind::TupleAccess { base, index, .. } => {
                 self.print_q_postfix_base(base, no_brace, true);
@@ -1318,8 +1350,10 @@ impl Printer<'_> {
             }
             QExprKind::Binary { op, left, right } => {
                 let p = binop_prec(*op);
+                let l_coal = matches!(left.kind, QExprKind::Binary { op: BinOp::Coalesce, .. });
                 let l_need = qexpr_prec(left) < p
-                    || (qexpr_prec(left) == p && (is_right_assoc(*op) || is_non_assoc(*op)));
+                    || (qexpr_prec(left) == p && (is_right_assoc(*op) || is_non_assoc(*op)))
+                    || (l_coal && is_coalesce_incompatible(*op));
                 if l_need {
                     self.out.push('(');
                     self.print_qexpr(left, false);
@@ -1328,8 +1362,10 @@ impl Printer<'_> {
                     self.print_qexpr(left, no_brace);
                 }
                 let _ = write!(self.out, " {op} ");
+                let r_coal = matches!(right.kind, QExprKind::Binary { op: BinOp::Coalesce, .. });
                 let r_need = qexpr_prec(right) < p
-                    || (qexpr_prec(right) == p && (!is_right_assoc(*op) || is_non_assoc(*op)));
+                    || (qexpr_prec(right) == p && (!is_right_assoc(*op) || is_non_assoc(*op)))
+                    || (r_coal && is_coalesce_incompatible(*op));
                 if r_need {
                     self.out.push('(');
                     self.print_qexpr(right, false);
@@ -1339,7 +1375,8 @@ impl Printer<'_> {
                 }
             }
             QExprKind::In { expr, rhs } => {
-                let need_paren = qexpr_prec(expr) <= 5;
+                let need_paren = qexpr_prec(expr) <= binop_prec(BinOp::In)
+                    || matches!(expr.kind, QExprKind::Binary { op: BinOp::Coalesce, .. });
                 if need_paren {
                     self.out.push('(');
                     self.print_qexpr(expr, false);
@@ -1368,12 +1405,12 @@ impl Printer<'_> {
                         for _ in 0..trailing_derefs {
                             self.out.push('*');
                         }
-                        self.out.push_str(&base.node);
+                        self.write_ident(&base.node);
                         for s in &steps[..steps.len() - trailing_derefs] {
                             match s {
                                 QPathStep::Field(f) => {
                                     self.out.push('.');
-                                    self.out.push_str(&f.node);
+                                    self.write_ident(&f.node);
                                 }
                                 QPathStep::TupleIndex(idx, _) => {
                                     let _ = write!(self.out, ".{idx}");
@@ -1430,13 +1467,17 @@ impl SortKeyExt for SortKey {
 
 fn binop_prec(op: BinOp) -> u8 {
     match op {
-        BinOp::Coalesce => 2,
-        BinOp::Or => 3,
-        BinOp::And => 4,
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::In => 5,
+        BinOp::Or => 2,
+        BinOp::And => 3,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::In => 4,
+        BinOp::Coalesce => 5,
         BinOp::Add | BinOp::Sub => 6,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 7,
     }
+}
+
+fn is_coalesce_incompatible(op: BinOp) -> bool {
+    matches!(op, BinOp::Or | BinOp::And | BinOp::In) || op.is_comparison()
 }
 
 fn is_right_assoc(op: BinOp) -> bool {
@@ -1450,6 +1491,7 @@ fn is_non_assoc(op: BinOp) -> bool {
 fn expr_prec(expr: &Expr) -> u8 {
     match &expr.kind {
         ExprKind::Block(_)
+        | ExprKind::RecordLit(_)
         | ExprKind::If { .. }
         | ExprKind::IfLet { .. }
         | ExprKind::Match { .. }
@@ -1466,7 +1508,7 @@ fn qexpr_prec(expr: &QExpr) -> u8 {
     match &expr.kind {
         QExprKind::If { .. } => 0,
         QExprKind::Binary { op, .. } => binop_prec(*op),
-        QExprKind::In { .. } => 5,
+        QExprKind::In { .. } => binop_prec(BinOp::In),
         QExprKind::Unary { .. } | QExprKind::Deref(_) => 8,
         _ => 9,
     }
@@ -1632,9 +1674,12 @@ fn zero_seed_table_block(tbl: &mut SeedTableBlock) {
     zero_ident(&mut tbl.table);
     for row in &mut tbl.rows {
         row.span = z();
-        for (k, v) in &mut row.node {
-            zero_ident(k);
-            zero_expr(v);
+        for f in &mut row.node {
+            zero_ident(&mut f.name);
+            if let Some(v) = &mut f.value {
+                zero_expr(v);
+            }
+            f.span = z();
         }
     }
     tbl.span = z();
@@ -1663,7 +1708,7 @@ fn zero_type(t: &mut TypeExpr) {
             zero_path(path);
             args.iter_mut().for_each(zero_type);
         }
-        TypeExprKind::Typeof(e) => zero_expr(e),
+        TypeExprKind::Typeof(e) | TypeExprKind::Rowof(e) => zero_expr(e),
         TypeExprKind::Record(fs) => {
             for (n, ft) in fs {
                 zero_ident(n);
@@ -1803,10 +1848,14 @@ fn zero_expr(e: &mut Expr) {
     match &mut e.kind {
         ExprKind::Literal(l) => zero_lit(l),
         ExprKind::Path(p) => zero_path(p),
+        ExprKind::ModNoop => {}
         ExprKind::RecordLit(fields) => {
-            for (k, v) in fields {
-                zero_ident(k);
-                zero_expr(v);
+            for f in fields {
+                zero_ident(&mut f.name);
+                if let Some(v) = &mut f.value {
+                    zero_expr(v);
+                }
+                f.span = z();
             }
         }
         ExprKind::StructLit { path, fields } => {
@@ -1887,6 +1936,9 @@ fn zero_expr(e: &mut Expr) {
                                     RecordLitItem::Shorthand { base, field } => {
                                         zero_ident(base);
                                         zero_ident(field);
+                                    }
+                                    RecordLitItem::BareShorthand(ident) => {
+                                        zero_ident(ident);
                                     }
                                 }
                             }
@@ -2019,6 +2071,9 @@ fn zero_qexpr(e: &mut QExpr) {
                     RecordLitItem::Shorthand { base, field } => {
                         zero_ident(base);
                         zero_ident(field);
+                    }
+                    RecordLitItem::BareShorthand(ident) => {
+                        zero_ident(ident);
                     }
                 }
             }

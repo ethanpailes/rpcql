@@ -628,6 +628,18 @@ impl Parser {
                     span: start.merge(end),
                 })
             }
+            TokenKind::Ident(ref s)
+                if s == "rowof" && matches!(self.peek_at(1).kind, TokenKind::LParen) =>
+            {
+                let start = self.bump().span;
+                self.expect(&TokenKind::LParen)?;
+                let expr = self.parse_expr(false)?;
+                let end = self.expect(&TokenKind::RParen)?.span;
+                Some(TypeExpr {
+                    kind: TypeExprKind::Rowof(Box::new(expr)),
+                    span: start.merge(end),
+                })
+            }
             TokenKind::Ident(_) => {
                 let path = self.parse_type_path()?;
                 let start = path.span();
@@ -1153,9 +1165,11 @@ impl Parser {
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::While => self.parse_while_expr(),
             TokenKind::For => self.parse_for_expr(),
+            // Single `{ ident }` without `:` or `,` remains a `Block` so `let v = { x };` works;
+            // a one-field shorthand record literal in script expression position uses `{ ident, }`.
             TokenKind::LBrace
                 if matches!(self.peek_at(1).kind, TokenKind::Ident(_))
-                    && matches!(self.peek_at(2).kind, TokenKind::Colon) =>
+                    && matches!(self.peek_at(2).kind, TokenKind::Colon | TokenKind::Comma) =>
             {
                 let (fields, span) = self.parse_record_lit_expr()?;
                 Some(Expr {
@@ -1180,7 +1194,7 @@ impl Parser {
                     span,
                 })
             }
-            _ => self.parse_coalesce_expr(no_brace),
+            _ => self.parse_or_expr(no_brace).map(|(expr, _)| expr),
         }
     }
 
@@ -1391,28 +1405,16 @@ impl Parser {
         })
     }
 
-    fn parse_coalesce_expr(&mut self, no_brace: bool) -> Option<Expr> {
-        let left = self.parse_or_expr(no_brace)?;
-        if self.eat(&TokenKind::QuestionQuestion).is_some() {
-            let right = self.parse_coalesce_expr(no_brace)?;
-            let span = left.span.merge(right.span);
-            Some(Expr {
-                kind: ExprKind::Binary {
-                    op: BinOp::Coalesce,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                },
-                span,
-            })
-        } else {
-            Some(left)
-        }
-    }
-
-    fn parse_or_expr(&mut self, no_brace: bool) -> Option<Expr> {
-        let mut left = self.parse_and_expr(no_brace)?;
-        while self.eat(&TokenKind::OrOr).is_some() {
-            let right = self.parse_and_expr(no_brace)?;
+    fn parse_or_expr(&mut self, no_brace: bool) -> Option<(Expr, bool)> {
+        let (mut left, mut is_coal) = self.parse_and_expr(no_brace)?;
+        while let Some(op_tok) = self.eat(&TokenKind::OrOr) {
+            let (right, r_coal) = self.parse_and_expr(no_brace)?;
+            if is_coal || r_coal {
+                self.error(
+                    op_tok.span,
+                    "cannot mix `??` with `||` without parentheses; add parentheses to clarify precedence",
+                );
+            }
             let span = left.span.merge(right.span);
             left = Expr {
                 kind: ExprKind::Binary {
@@ -1422,14 +1424,21 @@ impl Parser {
                 },
                 span,
             };
+            is_coal = false;
         }
-        Some(left)
+        Some((left, is_coal))
     }
 
-    fn parse_and_expr(&mut self, no_brace: bool) -> Option<Expr> {
-        let mut left = self.parse_cmp_expr(no_brace)?;
-        while self.eat(&TokenKind::AndAnd).is_some() {
-            let right = self.parse_cmp_expr(no_brace)?;
+    fn parse_and_expr(&mut self, no_brace: bool) -> Option<(Expr, bool)> {
+        let (mut left, mut is_coal) = self.parse_cmp_expr(no_brace)?;
+        while let Some(op_tok) = self.eat(&TokenKind::AndAnd) {
+            let (right, r_coal) = self.parse_cmp_expr(no_brace)?;
+            if is_coal || r_coal {
+                self.error(
+                    op_tok.span,
+                    "cannot mix `??` with `&&` without parentheses; add parentheses to clarify precedence",
+                );
+            }
             let span = left.span.merge(right.span);
             left = Expr {
                 kind: ExprKind::Binary {
@@ -1439,8 +1448,9 @@ impl Parser {
                 },
                 span,
             };
+            is_coal = false;
         }
-        Some(left)
+        Some((left, is_coal))
     }
 
     fn peek_cmp_op(&self) -> Option<BinOp> {
@@ -1456,22 +1466,54 @@ impl Parser {
         }
     }
 
-    fn parse_cmp_expr(&mut self, no_brace: bool) -> Option<Expr> {
-        let left = self.parse_add_expr(no_brace)?;
+    fn parse_cmp_expr(&mut self, no_brace: bool) -> Option<(Expr, bool)> {
+        let (left, l_coal) = self.parse_coalesce_expr(no_brace)?;
         if let Some(op) = self.peek_cmp_op() {
-            self.bump();
-            let right = self.parse_add_expr(no_brace)?;
+            let op_tok = self.bump();
+            let (right, r_coal) = self.parse_coalesce_expr(no_brace)?;
+            if l_coal || r_coal {
+                self.error(
+                    op_tok.span,
+                    format!(
+                        "cannot mix `??` with `{op}` without parentheses; add parentheses to clarify precedence"
+                    ),
+                );
+            }
             let span = left.span.merge(right.span);
-            Some(Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    left: Box::new(left),
-                    right: Box::new(right),
+            Some((
+                Expr {
+                    kind: ExprKind::Binary {
+                        op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    span,
                 },
-                span,
-            })
+                false,
+            ))
         } else {
-            Some(left)
+            Some((left, l_coal))
+        }
+    }
+
+    fn parse_coalesce_expr(&mut self, no_brace: bool) -> Option<(Expr, bool)> {
+        let left = self.parse_add_expr(no_brace)?;
+        if self.eat(&TokenKind::QuestionQuestion).is_some() {
+            let (right, _) = self.parse_coalesce_expr(no_brace)?;
+            let span = left.span.merge(right.span);
+            Some((
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Coalesce,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    span,
+                },
+                true,
+            ))
+        } else {
+            Some((left, false))
         }
     }
 
@@ -1807,26 +1849,10 @@ impl Parser {
             }
             "insert" => {
                 let source = if self.at(&TokenKind::LBrace) {
-                    let rec_start = self.bump().span;
-                    let mut items = Vec::new();
-                    while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                        let first = self.expect_ident()?;
-                        if self.eat(&TokenKind::Dot).is_some() {
-                            let field = self.expect_ident()?;
-                            items.push(RecordLitItem::Shorthand { base: first, field });
-                        } else {
-                            self.expect(&TokenKind::Colon)?;
-                            let value = self.parse_qexpr(false)?;
-                            items.push(RecordLitItem::Assign { name: first, value });
-                        }
-                        if self.eat(&TokenKind::Comma).is_none() {
-                            break;
-                        }
-                    }
-                    let rec_end = self.expect(&TokenKind::RBrace)?.span;
+                    let (items, rec_span) = self.parse_record_lit_items()?;
                     InsertSource::Record {
                         items,
-                        span: rec_start.merge(rec_end),
+                        span: rec_span,
                     }
                 } else {
                     let expr = self.parse_expr(false)?;
@@ -1934,6 +1960,50 @@ impl Parser {
                     }),
                     span,
                 })
+            }
+            TokenKind::Mod => {
+                let mod_span = self.bump().span;
+                if self.eat(&TokenKind::ColonColon).is_none() {
+                    let tok = self.peek().clone();
+                    self.error(
+                        tok.span,
+                        format!(
+                            "expected `::noop` after `mod` in expression position, found {}",
+                            tok.kind.describe()
+                        ),
+                    );
+                    return None;
+                }
+                match self.peek_kind().clone() {
+                    TokenKind::Ident(ref name) if name == "noop" => {
+                        let end = self.bump().span;
+                        Some(Expr {
+                            kind: ExprKind::ModNoop,
+                            span: mod_span.merge(end),
+                        })
+                    }
+                    TokenKind::Ident(other) => {
+                        let tok = self.peek().clone();
+                        self.error(
+                            tok.span,
+                            format!(
+                                "expected `::noop` after `mod` in expression position, found `{other}`"
+                            ),
+                        );
+                        None
+                    }
+                    _ => {
+                        let tok = self.peek().clone();
+                        self.error(
+                            tok.span,
+                            format!(
+                                "expected `::noop` after `mod` in expression position, found {}",
+                                tok.kind.describe()
+                            ),
+                        );
+                        None
+                    }
+                }
             }
             TokenKind::Ident(_) => {
                 let path = self.parse_type_path()?;
@@ -2062,7 +2132,7 @@ impl Parser {
         if self.at(&TokenKind::If) {
             self.parse_q_if()
         } else {
-            self.parse_q_coalesce(no_brace)
+            self.parse_q_or(no_brace).map(|(expr, _)| expr)
         }
     }
 
@@ -2093,28 +2163,16 @@ impl Parser {
         })
     }
 
-    fn parse_q_coalesce(&mut self, no_brace: bool) -> Option<QExpr> {
-        let left = self.parse_q_or(no_brace)?;
-        if self.eat(&TokenKind::QuestionQuestion).is_some() {
-            let right = self.parse_q_coalesce(no_brace)?;
-            let span = left.span.merge(right.span);
-            Some(QExpr {
-                kind: QExprKind::Binary {
-                    op: BinOp::Coalesce,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                },
-                span,
-            })
-        } else {
-            Some(left)
-        }
-    }
-
-    fn parse_q_or(&mut self, no_brace: bool) -> Option<QExpr> {
-        let mut left = self.parse_q_and(no_brace)?;
-        while self.eat(&TokenKind::OrOr).is_some() {
-            let right = self.parse_q_and(no_brace)?;
+    fn parse_q_or(&mut self, no_brace: bool) -> Option<(QExpr, bool)> {
+        let (mut left, mut is_coal) = self.parse_q_and(no_brace)?;
+        while let Some(op_tok) = self.eat(&TokenKind::OrOr) {
+            let (right, r_coal) = self.parse_q_and(no_brace)?;
+            if is_coal || r_coal {
+                self.error(
+                    op_tok.span,
+                    "cannot mix `??` with `||` without parentheses; add parentheses to clarify precedence",
+                );
+            }
             let span = left.span.merge(right.span);
             left = QExpr {
                 kind: QExprKind::Binary {
@@ -2124,14 +2182,21 @@ impl Parser {
                 },
                 span,
             };
+            is_coal = false;
         }
-        Some(left)
+        Some((left, is_coal))
     }
 
-    fn parse_q_and(&mut self, no_brace: bool) -> Option<QExpr> {
-        let mut left = self.parse_q_cmp(no_brace)?;
-        while self.eat(&TokenKind::AndAnd).is_some() {
-            let right = self.parse_q_cmp(no_brace)?;
+    fn parse_q_and(&mut self, no_brace: bool) -> Option<(QExpr, bool)> {
+        let (mut left, mut is_coal) = self.parse_q_cmp(no_brace)?;
+        while let Some(op_tok) = self.eat(&TokenKind::AndAnd) {
+            let (right, r_coal) = self.parse_q_cmp(no_brace)?;
+            if is_coal || r_coal {
+                self.error(
+                    op_tok.span,
+                    "cannot mix `??` with `&&` without parentheses; add parentheses to clarify precedence",
+                );
+            }
             let span = left.span.merge(right.span);
             left = QExpr {
                 kind: QExprKind::Binary {
@@ -2141,13 +2206,20 @@ impl Parser {
                 },
                 span,
             };
+            is_coal = false;
         }
-        Some(left)
+        Some((left, is_coal))
     }
 
-    fn parse_q_cmp(&mut self, no_brace: bool) -> Option<QExpr> {
-        let left = self.parse_q_add(no_brace)?;
-        if self.eat(&TokenKind::In).is_some() {
+    fn parse_q_cmp(&mut self, no_brace: bool) -> Option<(QExpr, bool)> {
+        let (left, l_coal) = self.parse_q_coalesce(no_brace)?;
+        if let Some(in_tok) = self.eat(&TokenKind::In) {
+            if l_coal {
+                self.error(
+                    in_tok.span,
+                    "cannot mix `??` with `in` without parentheses; add parentheses to clarify precedence",
+                );
+            }
             let (rhs, end) = if self.eat(&TokenKind::LBracket).is_some() {
                 let mut items = Vec::new();
                 while !self.at(&TokenKind::RBracket) && !self.at_eof() {
@@ -2191,27 +2263,70 @@ impl Parser {
                 (QInRhs::Path { base, steps }, end)
             };
             let span = left.span.merge(end);
-            Some(QExpr {
+            let expr = QExpr {
                 kind: QExprKind::In {
                     expr: Box::new(left),
                     rhs,
                 },
                 span,
-            })
+            };
+            // `in` in query expressions parses a restricted RHS, so catch trailing `??` here too.
+            if let Some(qq_tok) = self.eat(&TokenKind::QuestionQuestion) {
+                if !l_coal {
+                    self.error(
+                        qq_tok.span,
+                        "cannot mix `??` with `in` without parentheses; add parentheses to clarify precedence",
+                    );
+                }
+                let _ = self.parse_q_coalesce(no_brace);
+            }
+            Some((expr, false))
         } else if let Some(op) = self.peek_cmp_op().filter(|op| *op != BinOp::In) {
-            self.bump();
-            let right = self.parse_q_add(no_brace)?;
+            let op_tok = self.bump();
+            let (right, r_coal) = self.parse_q_coalesce(no_brace)?;
+            if l_coal || r_coal {
+                self.error(
+                    op_tok.span,
+                    format!(
+                        "cannot mix `??` with `{op}` without parentheses; add parentheses to clarify precedence"
+                    ),
+                );
+            }
             let span = left.span.merge(right.span);
-            Some(QExpr {
-                kind: QExprKind::Binary {
-                    op,
-                    left: Box::new(left),
-                    right: Box::new(right),
+            Some((
+                QExpr {
+                    kind: QExprKind::Binary {
+                        op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    span,
                 },
-                span,
-            })
+                false,
+            ))
         } else {
-            Some(left)
+            Some((left, l_coal))
+        }
+    }
+
+    fn parse_q_coalesce(&mut self, no_brace: bool) -> Option<(QExpr, bool)> {
+        let left = self.parse_q_add(no_brace)?;
+        if self.eat(&TokenKind::QuestionQuestion).is_some() {
+            let (right, _) = self.parse_q_coalesce(no_brace)?;
+            let span = left.span.merge(right.span);
+            Some((
+                QExpr {
+                    kind: QExprKind::Binary {
+                        op: BinOp::Coalesce,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    span,
+                },
+                true,
+            ))
+        } else {
+            Some((left, false))
         }
     }
 
@@ -2431,26 +2546,10 @@ impl Parser {
                 }
             }
             TokenKind::LBrace => {
-                let start = self.bump().span;
-                let mut items = Vec::new();
-                while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                    let first = self.expect_ident()?;
-                    if self.eat(&TokenKind::Dot).is_some() {
-                        let field = self.expect_ident()?;
-                        items.push(RecordLitItem::Shorthand { base: first, field });
-                    } else {
-                        self.expect(&TokenKind::Colon)?;
-                        let value = self.parse_qexpr(false)?;
-                        items.push(RecordLitItem::Assign { name: first, value });
-                    }
-                    if self.eat(&TokenKind::Comma).is_none() {
-                        break;
-                    }
-                }
-                let end = self.expect(&TokenKind::RBrace)?.span;
+                let (items, span) = self.parse_record_lit_items()?;
                 Some(QExpr {
                     kind: QExprKind::RecordLit(items),
-                    span: start.merge(end),
+                    span,
                 })
             }
             TokenKind::LParen => {
@@ -2666,14 +2765,66 @@ impl Parser {
         Some(SeedTableBlock { table, rows, span })
     }
 
-    fn parse_record_lit_expr(&mut self) -> Option<(Vec<(Ident, Expr)>, Span)> {
+    fn parse_record_lit_items(&mut self) -> Option<(Vec<RecordLitItem>, Span)> {
+        let start = self.expect(&TokenKind::LBrace)?.span;
+        let mut items = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            let first = self.expect_ident()?;
+            if self.eat(&TokenKind::Dot).is_some() {
+                let field = self.expect_ident()?;
+                items.push(RecordLitItem::Shorthand { base: first, field });
+            } else if self.eat(&TokenKind::Colon).is_some() {
+                let value = self.parse_qexpr(false)?;
+                items.push(RecordLitItem::Assign { name: first, value });
+            } else if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RBrace) {
+                items.push(RecordLitItem::BareShorthand(first));
+            } else {
+                let tok = self.peek().clone();
+                self.error(
+                    tok.span,
+                    format!(
+                        "expected `:`, `.`, `,`, or `}}` in record literal, found {}",
+                        tok.kind.describe()
+                    ),
+                );
+                return None;
+            }
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Some((items, start.merge(end)))
+    }
+
+    fn parse_record_lit_expr(&mut self) -> Option<(Vec<StructLitField>, Span)> {
         let start = self.expect(&TokenKind::LBrace)?.span;
         let mut fields = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let fname = self.expect_ident()?;
-            self.expect(&TokenKind::Colon)?;
-            let val = self.parse_expr(false)?;
-            fields.push((fname, val));
+            let (value, fend) = if self.eat(&TokenKind::Colon).is_some() {
+                let val = self.parse_expr(false)?;
+                let fend = val.span;
+                (Some(val), fend)
+            } else if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RBrace) {
+                (None, fname.span)
+            } else {
+                let tok = self.peek().clone();
+                self.error(
+                    tok.span,
+                    format!(
+                        "expected `:`, `,`, or `}}` in record literal, found {}",
+                        tok.kind.describe()
+                    ),
+                );
+                return None;
+            };
+            let fspan = fname.span.merge(fend);
+            fields.push(StructLitField {
+                name: fname,
+                value,
+                span: fspan,
+            });
             if self.eat(&TokenKind::Comma).is_none() {
                 break;
             }

@@ -196,7 +196,7 @@ fn generate_unit(
     }
 
     for m in &ctx.interface.modifications {
-        if let InterfaceModReturn::Rows { fields } = &m.returns {
+        if let InterfaceModReturn::Rows { fields, .. } = &m.returns {
             let row_name = row_record_name(&m.name);
             let doc = format!("Output row for modify {{@code {}}}.", m.name);
             emit_row_record(&mut body, &row_name, &doc, fields, ctx, layout, &mut imports)?;
@@ -1103,7 +1103,8 @@ fn emit_struct_decoder(
     };
     let mut params = vec!["Object raw".to_string()];
     for p in &st.type_params {
-        params.push(format!("Function<Object, {p}> _rpcqlDec_{p}"));
+        let tp_id = java_ident(p);
+        params.push(format!("Function<Object, {tp_id}> _rpcqlDec_{p}"));
     }
     let _ = writeln!(
         out,
@@ -1173,7 +1174,8 @@ fn emit_enum_decoder(
     };
     let mut params = vec!["Object raw".to_string()];
     for p in &en.type_params {
-        params.push(format!("Function<Object, {p}> _rpcqlDec_{p}"));
+        let tp_id = java_ident(p);
+        params.push(format!("Function<Object, {tp_id}> _rpcqlDec_{p}"));
     }
 
     let unit_variants: Vec<_> = en
@@ -1587,7 +1589,7 @@ pub(super) fn format_java_type(
                 Ok(format!("{base}<{}>", parts.join(", ")))
             }
         }
-        InterfaceType::TypeParam { name } => Ok(name.clone()),
+        InterfaceType::TypeParam { name } => Ok(java_ident(name)),
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
             "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
         ),
@@ -1612,7 +1614,8 @@ fn fmt_type_params(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
     } else {
-        format!("<{}>", params.join(", "))
+        let escaped: Vec<String> = params.iter().map(|p| java_ident(p)).collect();
+        format!("<{}>", escaped.join(", "))
     }
 }
 

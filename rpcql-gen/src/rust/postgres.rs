@@ -1,6 +1,8 @@
 use super::{emit_doc, format_rust_type, row_struct_name, rust_ident, type_contains_scalar};
 use crate::backend::GenContext;
-use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType, InterfaceVariantKind};
+use crate::interface::{
+    InterfaceField, InterfaceModReturn, InterfaceType, InterfaceVariantKind, RowCardinality,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -40,6 +42,26 @@ pub(super) fn emit_client(
     let driver = PgDriver::parse(ctx.driver)?;
     let krate = driver.crate_ident();
 
+    let has_one_mod = ctx.interface.modifications.iter().any(|m| {
+        matches!(
+            m.returns,
+            InterfaceModReturn::Rows {
+                cardinality: RowCardinality::One,
+                ..
+            }
+        )
+    });
+    let decode_variant = if has_one_mod {
+        "    Decode(String),\n"
+    } else {
+        ""
+    };
+    let decode_display = if has_one_mod {
+        "            Self::Decode(msg) => write!(f, \"rpcql decode error: {msg}\"),\n"
+    } else {
+        ""
+    };
+
     let _ = writeln!(
         out,
         "#[allow(dead_code, clippy::all)]\n\
@@ -47,13 +69,13 @@ pub(super) fn emit_client(
 pub enum Error {{\n    \
 Db({krate}::Error),\n    \
 Json(serde_json::Error),\n\
-}}\n\n\
+{decode_variant}}}\n\n\
 impl std::fmt::Display for Error {{\n    \
 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        \
 match self {{\n            \
 Self::Db(e) => write!(f, \"{{e}}\"),\n            \
-Self::Json(e) => write!(f, \"rpcql json error: {{e}}\"),\n        \
-}}\n    \
+Self::Json(e) => write!(f, \"rpcql json error: {{e}}\"),\n\
+{decode_display}        }}\n    \
 }}\n\
 }}\n\n\
 impl std::error::Error for Error {{}}\n\n\
@@ -164,6 +186,7 @@ Self {{ pool }}\n    \
             &q.params,
             &q.returns.fields,
             &row_name,
+            RowCardinality::Many,
             ctx,
         )?;
     }
@@ -172,7 +195,10 @@ Self {{ pool }}\n    \
         emit_doc(out, m.doc.as_deref(), "    ");
         let pg_fn_name = m.pg_fn_name();
         match &m.returns {
-            InterfaceModReturn::Rows { fields } => {
+            InterfaceModReturn::Rows {
+                fields,
+                cardinality,
+            } => {
                 let row_name = row_struct_name(&m.name);
                 emit_rows_method(
                     out,
@@ -183,6 +209,7 @@ Self {{ pool }}\n    \
                     &m.params,
                     fields,
                     &row_name,
+                    *cardinality,
                     ctx,
                 )?;
             }
@@ -279,6 +306,7 @@ fn emit_rows_method(
     params: &[InterfaceField],
     fields: &std::collections::BTreeMap<String, InterfaceType>,
     row_name: &str,
+    cardinality: RowCardinality,
     ctx: &GenContext<'_>,
 ) -> Result<(), String> {
     let async_kw = match driver {
@@ -306,9 +334,14 @@ fn emit_rows_method(
         placeholders.join(", ")
     );
 
+    let ret_ty = match cardinality {
+        RowCardinality::Many => format!("Vec<{row_name}>"),
+        RowCardinality::Optional => format!("Option<{row_name}>"),
+        RowCardinality::One => row_name.to_string(),
+    };
     let _ = writeln!(
         out,
-        "    pub {async_kw}fn {}({}) -> Result<Vec<{row_name}>, Error> {{",
+        "    pub {async_kw}fn {}({}) -> Result<{ret_ty}, Error> {{",
         rust_ident(name),
         sig.join(", ")
     );
@@ -361,10 +394,30 @@ __out.push({row_name} {{"
     }
     out.push_str(
         "            });\n        \
-}\n        \
-Ok(__out)\n    \
-}\n\n",
+}\n",
     );
+    match cardinality {
+        RowCardinality::Many => {
+            out.push_str("        Ok(__out)\n    }\n\n");
+        }
+        RowCardinality::Optional => {
+            out.push_str("        Ok(__out.into_iter().next())\n    }\n\n");
+        }
+        RowCardinality::One => {
+            let _ = writeln!(
+                out,
+                "        if __out.len() != 1 {{\n            \
+return Err(Error::Decode(format!(\n                \
+\"rpcql modify `{{}}`: `one()` expected exactly 1 row, got {{}}\",\n                \
+{name:?},\n                \
+__out.len()\n            \
+)));\n        \
+}}\n        \
+Ok(__out.into_iter().next().unwrap())\n    \
+}}\n"
+            );
+        }
+    }
     Ok(())
 }
 

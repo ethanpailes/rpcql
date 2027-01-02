@@ -2,10 +2,6 @@ use crate::types::RowCardinality;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-fn is_many(c: &RowCardinality) -> bool {
-    *c == RowCardinality::Many
-}
-
 /// Resolved public RPC interface emitted by `rpcqlc` for downstream code generators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceSchema {
@@ -134,6 +130,8 @@ pub enum InterfaceModReturn {
     Count,
     Rows {
         fields: BTreeMap<String, InterfaceType>,
+        #[serde(default, skip_serializing_if = "RowCardinality::is_many")]
+        cardinality: RowCardinality,
     },
 }
 
@@ -182,7 +180,7 @@ pub enum InterfaceType {
     /// Staged relation / single-row query embedded in a query return type or struct/enum field.
     Rel {
         row: BTreeMap<String, InterfaceType>,
-        #[serde(default, skip_serializing_if = "is_many")]
+        #[serde(default, skip_serializing_if = "RowCardinality::is_many")]
         cardinality: RowCardinality,
     },
 }

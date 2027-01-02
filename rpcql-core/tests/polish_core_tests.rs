@@ -2023,7 +2023,10 @@ fn interface_schema_serde_round_trip_and_helpers() {
                 name: "create_user".to_string(),
                 doc: None,
                 params: vec![],
-                returns: InterfaceModReturn::Rows { fields: row_map },
+                returns: InterfaceModReturn::Rows {
+                    fields: row_map,
+                    cardinality: RowCardinality::Many,
+                },
             },
         ],
     };
@@ -2249,6 +2252,7 @@ fn mod_plan_serde_round_trip_all_variants() {
                 row: RowId(0),
                 proj: row_expr(0, Type::Record(row_type.clone())),
                 row_type: Type::Record(row_type.clone()),
+                cardinality: RowCardinality::Many,
             }),
         },
         ModPlan {

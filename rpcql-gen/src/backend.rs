@@ -173,7 +173,7 @@ pub fn collect_foreign_modules(
         for p in &m.params {
             visit_type_modules(&p.ty, current, &mut out);
         }
-        if let InterfaceModReturn::Rows { fields } = &m.returns {
+        if let InterfaceModReturn::Rows { fields, .. } = &m.returns {
             for t in fields.values() {
                 visit_type_modules(t, current, &mut out);
             }

@@ -103,7 +103,7 @@ pub enum SuiteItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeedTableBlock {
     pub table: Ident,
-    pub rows: Vec<Spanned<Vec<(Ident, Expr)>>>,
+    pub rows: Vec<Spanned<Vec<StructLitField>>>,
     pub span: Span,
 }
 
@@ -256,6 +256,7 @@ pub enum TypeExprKind {
         args: Vec<TypeExpr>,
     },
     Typeof(Box<Expr>),
+    Rowof(Box<Expr>),
     Record(Vec<(Ident, TypeExpr)>),
     RecordUpdate {
         base: Box<TypeExpr>,
@@ -439,11 +440,12 @@ impl Expr {
 pub enum ExprKind {
     Literal(Literal),
     Path(TypePath),
+    ModNoop,
     StructLit {
         path: TypePath,
         fields: Vec<StructLitField>,
     },
-    RecordLit(Vec<(Ident, Expr)>),
+    RecordLit(Vec<StructLitField>),
     ListLit(Vec<Expr>),
     TupleLit(Vec<Expr>),
     Ascribe {
@@ -647,6 +649,7 @@ pub enum QExprKind {
 pub enum RecordLitItem {
     Assign { name: Ident, value: QExpr },
     Shorthand { base: Ident, field: Ident },
+    BareShorthand(Ident),
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -3,7 +3,7 @@ use super::{
     to_pascal_case, DecodeHelpers,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
+use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType, RowCardinality};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -97,6 +97,7 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
             &q.params,
             &q.returns.fields,
             &row_name,
+            RowCardinality::Many,
             ctx,
             imports,
             &mut need_array_helper,
@@ -107,7 +108,10 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
         emit_doc(out, m.doc.as_deref(), "");
         let pg_fn_name = m.pg_fn_name();
         match &m.returns {
-            InterfaceModReturn::Rows { fields } => {
+            InterfaceModReturn::Rows {
+                fields,
+                cardinality,
+            } => {
                 let row_name = row_struct_name(&m.name);
                 emit_rows_method(
                     out,
@@ -119,6 +123,7 @@ func New{client_name}(db DBTX) *{client_name} {{\n\treturn &{client_name}{{db: d
                     &m.params,
                     fields,
                     &row_name,
+                    *cardinality,
                     ctx,
                     imports,
                     &mut need_array_helper,
@@ -351,6 +356,7 @@ fn emit_rows_method(
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
     row_name: &str,
+    cardinality: RowCardinality,
     ctx: &GenContext<'_>,
     imports: &mut BTreeSet<String>,
     need_array_helper: &mut bool,
@@ -378,9 +384,17 @@ fn emit_rows_method(
     );
 
     let method = to_pascal_case(name);
+    let (ret_ty, err_ret) = match cardinality {
+        RowCardinality::Many => (format!("[]{row_name}"), "nil"),
+        RowCardinality::Optional => (format!("*{row_name}"), "nil"),
+        RowCardinality::One => {
+            imports.insert("fmt".to_string());
+            (row_name.to_string(), "zero")
+        }
+    };
     let _ = writeln!(
         out,
-        "func (c *{client_name}) {method}({}) (zero []{row_name}, err error) {{",
+        "func (c *{client_name}) {method}({}) (zero {ret_ty}, err error) {{",
         sig.join(", ")
     );
     for line in prep_lines {
@@ -399,12 +413,18 @@ fn emit_rows_method(
     };
     let _ = writeln!(out, "\tconst querySQL = {sql:?}");
     let _ = writeln!(out, "\trows, err := c.db.{query_fn}(ctx, querySQL{args_part})");
-    out.push_str("\tif err != nil {\n\t\treturn nil, err\n\t}\n\tdefer rows.Close()\n\n");
+    let _ = writeln!(
+        out,
+        "\tif err != nil {{\n\t\treturn {err_ret}, err\n\t}}\n\tdefer rows.Close()\n"
+    );
     let _ = writeln!(out, "\tout := []{row_name}{{}}");
     out.push_str("\tfor rows.Next() {\n");
     let _ = writeln!(out, "\t\tvar row {row_name}");
     if fields.is_empty() {
-        out.push_str("\t\tvar dummy int64\n\t\tif err := rows.Scan(&dummy); err != nil {\n\t\t\treturn nil, err\n\t\t}\n");
+        let _ = writeln!(
+            out,
+            "\t\tvar dummy int64\n\t\tif err := rows.Scan(&dummy); err != nil {{\n\t\t\treturn {err_ret}, err\n\t\t}}"
+        );
     } else {
         let scans: Vec<String> = fields
             .keys()
@@ -412,12 +432,30 @@ fn emit_rows_method(
             .collect();
         let _ = writeln!(
             out,
-            "\t\tif err := rows.Scan({}); err != nil {{\n\t\t\treturn nil, err\n\t\t}}",
+            "\t\tif err := rows.Scan({}); err != nil {{\n\t\t\treturn {err_ret}, err\n\t\t}}",
             scans.join(", ")
         );
     }
     out.push_str("\t\tout = append(out, row)\n\t}\n");
-    out.push_str("\tif err := rows.Err(); err != nil {\n\t\treturn nil, err\n\t}\n\treturn out, nil\n}\n\n");
+    let _ = writeln!(
+        out,
+        "\tif err := rows.Err(); err != nil {{\n\t\treturn {err_ret}, err\n\t}}"
+    );
+    match cardinality {
+        RowCardinality::Many => {
+            out.push_str("\treturn out, nil\n}\n\n");
+        }
+        RowCardinality::Optional => {
+            out.push_str("\tif len(out) == 0 {\n\t\treturn nil, nil\n\t}\n\treturn &out[0], nil\n}\n\n");
+        }
+        RowCardinality::One => {
+            let name_lit = serde_json::to_string(name).expect("string serialization is infallible");
+            let _ = writeln!(
+                out,
+                "\tif len(out) != 1 {{\n\t\treturn zero, fmt.Errorf(\"rpcql modify %q: `one()` expected exactly 1 row, got %d\", {name_lit}, len(out))\n\t}}\n\treturn out[0], nil\n}}\n"
+            );
+        }
+    }
     Ok(())
 }
 

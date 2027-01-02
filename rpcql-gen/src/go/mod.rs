@@ -222,7 +222,7 @@ fn generate_file(ctx: &GenContext<'_>, emit_client: bool) -> Result<String, Stri
         }
 
         for m in &ctx.interface.modifications {
-            if let InterfaceModReturn::Rows { fields } = &m.returns {
+            if let InterfaceModReturn::Rows { fields, .. } = &m.returns {
                 let row_name = row_struct_name(&m.name);
                 let _ = writeln!(body, "// {row_name} is an output row for modify `{}`.", m.name);
                 emit_row_struct(&mut body, &row_name, fields, ctx, &mut imports)?;
@@ -532,7 +532,7 @@ pub(super) fn format_go_type(
                 format!("{gname}[{}]", parts.join(", "))
             }
         }
-        InterfaceType::TypeParam { name } => name.clone(),
+        InterfaceType::TypeParam { name } => go_type_param_ident(name),
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => {
             return Err(
                 "composite/single-row relation types are not yet supported by `rpcql-gen`"
@@ -574,11 +574,22 @@ fn split_import_type(raw: &str, imports: &mut BTreeSet<String>) -> String {
     }
 }
 
+fn go_type_param_ident(s: &str) -> String {
+    if is_go_keyword(s) || s == "any" {
+        format!("{s}_")
+    } else {
+        s.to_string()
+    }
+}
+
 fn fmt_type_params_decl(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
     } else {
-        let parts: Vec<String> = params.iter().map(|p| format!("{p} any")).collect();
+        let parts: Vec<String> = params
+            .iter()
+            .map(|p| format!("{} any", go_type_param_ident(p)))
+            .collect();
         format!("[{}]", parts.join(", "))
     }
 }
@@ -587,7 +598,8 @@ fn fmt_type_params_use(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
     } else {
-        format!("[{}]", params.join(", "))
+        let parts: Vec<String> = params.iter().map(|p| go_type_param_ident(p)).collect();
+        format!("[{}]", parts.join(", "))
     }
 }
 
@@ -626,7 +638,8 @@ fn go_param_ident(s: &str) -> String {
     if is_go_keyword(s)
         || matches!(
             s,
-            "ctx" | "c" | "err" | "error" | "rows" | "row" | "out" | "args" | "raw"
+            "ctx" | "c" | "err" | "error" | "rows" | "row" | "out" | "args" | "raw" | "zero"
+                | "_zero"
         )
     {
         format!("{s}_")
@@ -956,7 +969,8 @@ fn fmt_unmarshal_params(type_params: &[String], imports: &mut BTreeSet<String>) 
     if !type_params.is_empty() {
         imports.insert("encoding/json".to_string());
         for p in type_params {
-            params.push(format!("decode{p} func(json.RawMessage) ({p}, error)"));
+            let tp = go_type_param_ident(p);
+            params.push(format!("decode{p} func(json.RawMessage) ({tp}, error)"));
         }
     }
     params.join(", ")

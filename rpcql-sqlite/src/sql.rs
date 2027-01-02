@@ -1,7 +1,8 @@
 use rpcql_core::{
     compute_needed_cols, expand_record, AggKind, BinOp, DialectError, JoinKind, Literal, ModPlan,
-    ModPlanKind, OnConflictAction, OnConflictClause, ParamBinding, ParamShape, RelGraph, RelId, RelNode, RelNodeKind, RowId,
-    ScalarIr, ScalarIrKind, SetOpKind, SortDir, SqlQuery, Type, UnOp, UnknownsOrder,
+    ModPlanKind, OnConflictAction, OnConflictClause, ParamBinding, ParamShape, RelGraph, RelId,
+    RelNode, RelNodeKind, RowId, ScalarIr, ScalarIrKind, SetOpKind, SortDir, SortKeyIr, SqlQuery,
+    Type, UnOp, UnknownsOrder,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -50,7 +51,8 @@ fn lower_graph_sql(
         .map(|&id| (id, format!("__cte_{}", id.0)))
         .collect();
 
-    let needed_cols = compute_needed_cols(graph)?;
+    let mut needed_cols = compute_needed_cols(graph)?;
+    let sort_plan = plan_filter_join_orders(graph, &ref_counts, &cte_names, &mut needed_cols)?;
 
     let mut emitter = Emitter {
         graph,
@@ -58,6 +60,7 @@ fn lower_graph_sql(
         cte_names,
         emitted_ctes: HashSet::new(),
         needed_cols,
+        sort_plan,
         bindings: std::mem::take(bindings),
         next_alias: *next_alias,
         window_over: None,
@@ -112,7 +115,8 @@ fn emit_mod_exists_filters(
 }
 
 /// Lowers a `ModPlan` into parameterized SQLite SQL (`?1, ?2, ...`), returning `Ok(None)`
-/// when a dynamically composed `update` assigns zero columns.
+/// when the modification is a no-op (a dynamically composed `update` assigning zero columns,
+/// an empty `InsertMany`, or `ModPlanKind::Noop`).
 pub fn lower_mod(
     plan: &ModPlan,
     param_shapes: &[ParamShape],
@@ -129,6 +133,7 @@ pub fn lower_mod(
         cte_names: HashMap::new(),
         emitted_ctes: HashSet::new(),
         needed_cols: HashMap::new(),
+        sort_plan: SortCarryPlan::default(),
         bindings: Vec::new(),
         next_alias: 0,
         window_over: None,
@@ -375,6 +380,7 @@ pub fn lower_mod(
                 }
             )
         }
+        ModPlanKind::Noop => return Ok(None),
     };
 
     if let Some(ret) = &plan.returning {
@@ -426,12 +432,312 @@ fn count_refs(
     }
 }
 
+#[derive(Default)]
+struct SortCarryPlan {
+    join_order_by: HashMap<RelId, Vec<SortKeyIr>>,
+    suppressed_sorts: HashSet<RelId>,
+    /// Extra hidden columns projected on `Map` or `Window` nodes (`hidden_alias -> src_col`).
+    hidden_projections: HashMap<RelId, BTreeMap<String, String>>,
+    /// Extra hidden columns forwarded through `Filter`, `Limit`, `Offset`, and `Filter`/`Exclude` joins.
+    extra_cols: HashMap<RelId, BTreeSet<String>>,
+}
+
+struct SortTrace {
+    sort_id: RelId,
+    /// Nodes strictly between `sort_id` and the target join, ordered bottom-up (`sort_id`'s parent first).
+    path: Vec<RelId>,
+    /// True when no `Limit`, `Offset`, `Distinct`, `Window`, or CTE boundary sits at `sort_id` or in `path`.
+    flat: bool,
+}
+
+fn trace_sort_origin(
+    graph: &RelGraph,
+    start: RelId,
+    cte_names: &HashMap<RelId, String>,
+) -> Option<SortTrace> {
+    let mut path = Vec::new();
+    let mut flat = true;
+    let mut cur = start;
+    loop {
+        if cte_names.contains_key(&cur) {
+            flat = false;
+        }
+        match &node(graph, cur).kind {
+            RelNodeKind::Sort { keys, .. } => {
+                if keys.is_empty() {
+                    return None;
+                }
+                path.reverse();
+                return Some(SortTrace {
+                    sort_id: cur,
+                    path,
+                    flat,
+                });
+            }
+            RelNodeKind::Filter { input, .. } | RelNodeKind::Map { input, .. } => {
+                path.push(cur);
+                cur = *input;
+            }
+            RelNodeKind::Join { kind, left, .. }
+                if matches!(kind, JoinKind::Filter | JoinKind::Exclude) =>
+            {
+                path.push(cur);
+                cur = *left;
+            }
+            RelNodeKind::Limit { input, .. }
+            | RelNodeKind::Offset { input, .. }
+            | RelNodeKind::Distinct { input }
+            | RelNodeKind::Window { input, .. } => {
+                flat = false;
+                path.push(cur);
+                cur = *input;
+            }
+            RelNodeKind::Scan { .. }
+            | RelNodeKind::Join { .. }
+            | RelNodeKind::GroupBy { .. }
+            | RelNodeKind::Aggregate { .. }
+            | RelNodeKind::SetOp { .. } => return None,
+        }
+    }
+}
+
+fn get_expanded_proj<'a>(
+    cache: &'a mut HashMap<RelId, BTreeMap<String, ScalarIr>>,
+    id: RelId,
+    proj: &ScalarIr,
+) -> Result<&'a BTreeMap<String, ScalarIr>, DialectError> {
+    if !cache.contains_key(&id) {
+        cache.insert(id, expand_record(proj)?);
+    }
+    Ok(&cache[&id])
+}
+
+fn find_passthrough_col(
+    fields: &BTreeMap<String, ScalarIr>,
+    row: RowId,
+    src_col: &str,
+) -> Option<String> {
+    let matches_src = |expr: &ScalarIr| {
+        matches!(&expr.kind, ScalarIrKind::Col { row: r, field } if *r == row && field == src_col)
+    };
+    if let Some(expr) = fields.get(src_col)
+        && matches_src(expr)
+    {
+        return Some(src_col.to_string());
+    }
+    fields
+        .iter()
+        .find(|(_, expr)| matches_src(expr))
+        .map(|(name, _)| name.clone())
+}
+
+struct HiddenAliasAlloc<'a> {
+    graph: &'a RelGraph,
+    hidden_by_src: HashMap<(RelId, String), String>,
+    used_names: Option<HashSet<String>>,
+    next_hidden: u32,
+}
+
+impl<'a> HiddenAliasAlloc<'a> {
+    fn new(graph: &'a RelGraph) -> Self {
+        Self {
+            graph,
+            hidden_by_src: HashMap::new(),
+            used_names: None,
+            next_hidden: 0,
+        }
+    }
+
+    fn get_or_alloc(
+        &mut self,
+        node_id: RelId,
+        src_col: &str,
+        is_hidden: bool,
+        plan: &mut SortCarryPlan,
+    ) -> String {
+        let key = (node_id, src_col.to_string());
+        if let Some(existing) = self.hidden_by_src.get(&key) {
+            return existing.clone();
+        }
+        let alias = if is_hidden {
+            src_col.to_string()
+        } else {
+            let names = self.used_names.get_or_insert_with(|| {
+                let mut set = HashSet::new();
+                set.insert("__empty".to_string());
+                for n in &self.graph.nodes {
+                    if let Type::Record(r) = &n.row_type {
+                        set.extend(r.fields.keys().cloned());
+                    }
+                }
+                set
+            });
+            loop {
+                let cand = format!("__rpcql_sort_{}", self.next_hidden);
+                self.next_hidden += 1;
+                if names.insert(cand.clone()) {
+                    break cand;
+                }
+            }
+        };
+        self.hidden_by_src.insert(key, alias.clone());
+        plan.hidden_projections
+            .entry(node_id)
+            .or_default()
+            .insert(alias.clone(), src_col.to_string());
+        alias
+    }
+}
+
+/// Computes `ORDER BY` preservation metadata for `filter_join` and `exclude_join` nodes.
+///
+/// When the path from the nearest upstream `Sort` is flat (no `Limit`, `Offset`, `Distinct`,
+/// `Window`, or CTE boundary), the upstream `Sort` and any intermediate `filter_join`/`exclude_join`
+/// `ORDER BY` clauses are suppressed so only the outermost semi/anti join emits a single flat
+/// `ORDER BY`. When a `Map` or `Window` drops or overwrites a sort key, a collision-free hidden
+/// column carries the original key forward without leaking it into the join's output `SELECT`.
+fn plan_filter_join_orders(
+    graph: &RelGraph,
+    ref_counts: &HashMap<RelId, usize>,
+    cte_names: &HashMap<RelId, String>,
+    needed_cols: &mut HashMap<RelId, BTreeSet<String>>,
+) -> Result<SortCarryPlan, DialectError> {
+    let mut plan = SortCarryPlan::default();
+    let mut suppressed_joins: HashSet<RelId> = HashSet::new();
+    let mut expanded_projs: HashMap<RelId, BTreeMap<String, ScalarIr>> = HashMap::new();
+    let mut hidden_alloc = HiddenAliasAlloc::new(graph);
+
+    for raw_id in (0..graph.nodes.len()).rev() {
+        let join_id = RelId(raw_id as u32);
+        if !ref_counts.contains_key(&join_id) || suppressed_joins.contains(&join_id) {
+            continue;
+        }
+        let RelNodeKind::Join {
+            kind: JoinKind::Filter | JoinKind::Exclude,
+            left,
+            ..
+        } = &node(graph, join_id).kind
+        else {
+            continue;
+        };
+        let Some(trace) = trace_sort_origin(graph, *left, cte_names) else {
+            continue;
+        };
+        let RelNodeKind::Sort { keys, .. } = &node(graph, trace.sort_id).kind else {
+            unreachable!();
+        };
+
+        let mut resolved_keys = Vec::with_capacity(keys.len());
+        for sk in keys {
+            // Check whether `sk` survives `Distinct` before mutating `plan` or `needed_cols`.
+            let mut cur_real = Some(sk.field.clone());
+            let mut dropped_at_distinct = false;
+            for &nid in &trace.path {
+                match &node(graph, nid).kind {
+                    RelNodeKind::Map { row, proj, .. } | RelNodeKind::Window { row, proj, .. } => {
+                        if let Some(src) = &cur_real {
+                            let fields = get_expanded_proj(&mut expanded_projs, nid, proj)?;
+                            cur_real = find_passthrough_col(fields, *row, src);
+                        }
+                    }
+                    RelNodeKind::Distinct { .. } => {
+                        if cur_real.is_none() {
+                            // Injecting a hidden column into `SELECT DISTINCT` would change
+                            // deduplication, and keeping only later keys would break lexicographic
+                            // order. Because SQLite lacks `DISTINCT ON`, stop at the first lost key
+                            // (matching `rpcql-mysql` and existing `sort().map().distinct()` lowering).
+                            dropped_at_distinct = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if dropped_at_distinct {
+                break;
+            }
+
+            if !trace.flat {
+                needed_cols
+                    .entry(trace.sort_id)
+                    .or_default()
+                    .insert(sk.field.clone());
+            }
+            let mut cur_name = sk.field.clone();
+            let mut is_hidden = false;
+            for &nid in &trace.path {
+                match &node(graph, nid).kind {
+                    RelNodeKind::Filter { .. }
+                    | RelNodeKind::Limit { .. }
+                    | RelNodeKind::Offset { .. }
+                    | RelNodeKind::Join {
+                        kind: JoinKind::Filter | JoinKind::Exclude,
+                        ..
+                    } => {
+                        if is_hidden {
+                            plan.extra_cols
+                                .entry(nid)
+                                .or_default()
+                                .insert(cur_name.clone());
+                        } else {
+                            needed_cols.entry(nid).or_default().insert(cur_name.clone());
+                        }
+                    }
+                    RelNodeKind::Distinct { .. } => {
+                        needed_cols.entry(nid).or_default().insert(cur_name.clone());
+                    }
+                    RelNodeKind::Map { row, proj, .. } | RelNodeKind::Window { row, proj, .. } => {
+                        if !is_hidden {
+                            let fields = get_expanded_proj(&mut expanded_projs, nid, proj)?;
+                            if let Some(out_col) = find_passthrough_col(fields, *row, &cur_name) {
+                                needed_cols.entry(nid).or_default().insert(out_col.clone());
+                                cur_name = out_col;
+                                continue;
+                            }
+                        }
+                        cur_name = hidden_alloc.get_or_alloc(nid, &cur_name, is_hidden, &mut plan);
+                        is_hidden = true;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            resolved_keys.push(SortKeyIr {
+                field: cur_name,
+                dir: sk.dir,
+                unknowns: sk.unknowns,
+            });
+        }
+
+        if resolved_keys.is_empty() {
+            continue;
+        }
+        if trace.flat {
+            plan.suppressed_sorts.insert(trace.sort_id);
+            for &nid in &trace.path {
+                if matches!(
+                    node(graph, nid).kind,
+                    RelNodeKind::Join {
+                        kind: JoinKind::Filter | JoinKind::Exclude,
+                        ..
+                    }
+                ) {
+                    suppressed_joins.insert(nid);
+                }
+            }
+        }
+        plan.join_order_by.insert(join_id, resolved_keys);
+    }
+
+    Ok(plan)
+}
+
 struct Emitter<'a> {
     graph: &'a RelGraph,
     param_shapes: &'a [ParamShape],
     cte_names: HashMap<RelId, String>,
     emitted_ctes: HashSet<RelId>,
     needed_cols: HashMap<RelId, BTreeSet<String>>,
+    sort_plan: SortCarryPlan,
     bindings: Vec<ParamBinding>,
     next_alias: u32,
     window_over: Option<String>,
@@ -451,6 +757,24 @@ impl<'a> Emitter<'a> {
             .unwrap_or_default()
     }
 
+    fn node_out_cols(&self, mut id: RelId) -> Vec<String> {
+        while self.sort_plan.suppressed_sorts.contains(&id) {
+            if let RelNodeKind::Sort { input, .. } = &node(self.graph, id).kind {
+                id = *input;
+            } else {
+                break;
+            }
+        }
+        let mut cols = self.node_cols(id);
+        if let Some(hidden) = self.sort_plan.hidden_projections.get(&id) {
+            cols.extend(hidden.keys().cloned());
+        }
+        if let Some(extra) = self.sort_plan.extra_cols.get(&id) {
+            cols.extend(extra.iter().cloned());
+        }
+        cols
+    }
+
     fn emit_node_ref(
         &mut self,
         id: RelId,
@@ -460,13 +784,13 @@ impl<'a> Emitter<'a> {
             let name = &self.cte_names[&id];
             let select = match only_cols {
                 Some(cols) => select_cols_plain(cols),
-                None => select_cols_plain(&self.node_cols(id)),
+                None => select_cols_plain(&self.node_out_cols(id)),
             };
             return Ok(format!("SELECT {select} FROM {}", quote_ident(name)));
         }
         let inner = self.emit_node_inline(id)?;
         if let Some(cols) = only_cols {
-            let full = self.node_cols(id);
+            let full = self.node_out_cols(id);
             if cols != full.as_slice() {
                 let alias = self.fresh_alias();
                 return Ok(format!(
@@ -494,7 +818,8 @@ impl<'a> Emitter<'a> {
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let where_sql = self.emit_scalar(pred, &rows)?;
-                let select = select_cols_qualified(&alias, &cols);
+                let out_cols = self.node_out_cols(id);
+                let select = select_cols_qualified(&alias, &out_cols);
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {} WHERE {where_sql}",
                     quote_ident(&alias)
@@ -506,7 +831,8 @@ impl<'a> Emitter<'a> {
                 let mut rows = HashMap::new();
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
-                let select = self.emit_select_map(&fields, &col_set, &rows)?;
+                let select =
+                    self.emit_select_map_with_hidden(id, &alias, &fields, &col_set, &rows)?;
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {}",
                     quote_ident(&alias)
@@ -531,21 +857,8 @@ impl<'a> Emitter<'a> {
                 rows.insert(*right_row, r_alias.clone());
 
                 if matches!(kind, JoinKind::Filter | JoinKind::Exclude) {
-                    let select = if cols.is_empty() {
-                        "1 AS \"__empty\"".to_string()
-                    } else {
-                        cols.iter()
-                            .map(|c| {
-                                format!(
-                                    "{}.{} AS {}",
-                                    quote_ident(&l_alias),
-                                    quote_ident(c),
-                                    quote_ident(c)
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
+                    let out_cols = self.node_out_cols(id);
+                    let select = select_cols_qualified(&l_alias, &out_cols);
                     let kw = if matches!(kind, JoinKind::Filter) {
                         "EXISTS"
                     } else {
@@ -555,11 +868,15 @@ impl<'a> Emitter<'a> {
                         DialectError("filter_join/exclude_join missing predicate".to_string())
                     })?;
                     let on_sql = self.emit_scalar(pred_expr, &rows)?;
-                    return Ok(format!(
+                    let mut out = format!(
                         "SELECT {select} FROM ({l_sub}) AS {} WHERE {kw} (SELECT 1 FROM ({r_sub}) AS {} WHERE {on_sql})",
                         quote_ident(&l_alias),
                         quote_ident(&r_alias)
-                    ));
+                    );
+                    if let Some(keys) = self.sort_plan.join_order_by.get(&id) {
+                        let _ = write!(out, " ORDER BY {}", format_order_by(&l_alias, keys));
+                    }
+                    return Ok(out);
                 }
 
                 let select = if let Some(p) = proj {
@@ -679,21 +996,7 @@ impl<'a> Emitter<'a> {
                     parts.push(format!("PARTITION BY {}", pb.join(", ")));
                 }
                 if !order_by.is_empty() {
-                    let ob: Vec<String> = order_by
-                        .iter()
-                        .map(|k| {
-                            let dir = match k.dir {
-                                SortDir::Asc => "ASC",
-                                SortDir::Desc => "DESC",
-                            };
-                            let nulls = match k.unknowns {
-                                UnknownsOrder::First => "NULLS FIRST",
-                                UnknownsOrder::Last => "NULLS LAST",
-                            };
-                            format!("{}.{} {dir} {nulls}", quote_ident(&alias), quote_ident(&k.field))
-                        })
-                        .collect();
-                    parts.push(format!("ORDER BY {}", ob.join(", ")));
+                    parts.push(format!("ORDER BY {}", format_order_by(&alias, order_by)));
                 }
                 if let Some(f) = frame {
                     parts.push(f.to_sql());
@@ -702,7 +1005,8 @@ impl<'a> Emitter<'a> {
                 rows.insert(*row, alias.clone());
                 let fields = expand_record(proj)?;
                 let prev_over = self.window_over.replace(parts.join(" "));
-                let select_res = self.emit_select_map(&fields, &col_set, &rows);
+                let select_res =
+                    self.emit_select_map_with_hidden(id, &alias, &fields, &col_set, &rows);
                 self.window_over = prev_over;
                 let select = select_res?;
                 Ok(format!(
@@ -711,32 +1015,22 @@ impl<'a> Emitter<'a> {
                 ))
             }
             RelNodeKind::Sort { input, keys } => {
+                if self.sort_plan.suppressed_sorts.contains(&id) {
+                    return self.emit_node_ref(*input, None);
+                }
                 let alias = format!("_s{}", id.0);
                 let sub = self.emit_node_ref(*input, None)?;
                 let select = select_cols_qualified(&alias, &cols);
-                let order: Vec<String> = keys
-                    .iter()
-                    .map(|k| {
-                        let dir = match k.dir {
-                            SortDir::Asc => "ASC",
-                            SortDir::Desc => "DESC",
-                        };
-                        let nulls = match k.unknowns {
-                            UnknownsOrder::First => "NULLS FIRST",
-                            UnknownsOrder::Last => "NULLS LAST",
-                        };
-                        format!("{}.{} {dir} {nulls}", quote_ident(&alias), quote_ident(&k.field))
-                    })
-                    .collect();
                 Ok(format!(
                     "SELECT {select} FROM ({sub}) AS {} ORDER BY {}",
                     quote_ident(&alias),
-                    order.join(", ")
+                    format_order_by(&alias, keys)
                 ))
             }
             RelNodeKind::Limit { input, count } => {
                 let alias = format!("_s{}", id.0);
-                let sub = self.emit_node_ref(*input, Some(&cols))?;
+                let out_cols = self.node_out_cols(id);
+                let sub = self.emit_node_ref(*input, Some(&out_cols))?;
                 Ok(format!(
                     "SELECT * FROM ({sub}) AS {} LIMIT {count}",
                     quote_ident(&alias)
@@ -744,7 +1038,8 @@ impl<'a> Emitter<'a> {
             }
             RelNodeKind::Offset { input, count } => {
                 let alias = format!("_s{}", id.0);
-                let sub = self.emit_node_ref(*input, Some(&cols))?;
+                let out_cols = self.node_out_cols(id);
+                let sub = self.emit_node_ref(*input, Some(&out_cols))?;
                 // SQLite requires `LIMIT -1` when specifying `OFFSET` without `LIMIT`.
                 Ok(format!(
                     "SELECT * FROM ({sub}) AS {} LIMIT -1 OFFSET {count}",
@@ -807,6 +1102,38 @@ impl<'a> Emitter<'a> {
             }
             let e = self.emit_scalar(expr, rows)?;
             parts.push(format!("{e} AS {}", quote_ident(name)));
+        }
+        if parts.is_empty() {
+            return Ok("1 AS \"__empty\"".to_string());
+        }
+        Ok(parts.join(", "))
+    }
+
+    fn emit_select_map_with_hidden(
+        &mut self,
+        id: RelId,
+        alias: &str,
+        fields: &BTreeMap<String, ScalarIr>,
+        keep: &HashSet<&str>,
+        rows: &HashMap<RowId, String>,
+    ) -> Result<String, DialectError> {
+        let mut parts = Vec::with_capacity(fields.len());
+        for (name, expr) in fields {
+            if !keep.contains(name.as_str()) {
+                continue;
+            }
+            let e = self.emit_scalar(expr, rows)?;
+            parts.push(format!("{e} AS {}", quote_ident(name)));
+        }
+        if let Some(hidden) = self.sort_plan.hidden_projections.get(&id) {
+            for (hidden_alias, src_col) in hidden {
+                parts.push(format!(
+                    "{}.{} AS {}",
+                    quote_ident(alias),
+                    quote_ident(src_col),
+                    quote_ident(hidden_alias)
+                ));
+            }
         }
         if parts.is_empty() {
             return Ok("1 AS \"__empty\"".to_string());
@@ -1039,6 +1366,23 @@ impl<'a> Emitter<'a> {
             ))),
         }
     }
+}
+
+fn format_order_by(alias: &str, keys: &[SortKeyIr]) -> String {
+    keys.iter()
+        .map(|k| {
+            let dir = match k.dir {
+                SortDir::Asc => "ASC",
+                SortDir::Desc => "DESC",
+            };
+            let nulls = match k.unknowns {
+                UnknownsOrder::First => "NULLS FIRST",
+                UnknownsOrder::Last => "NULLS LAST",
+            };
+            format!("{}.{} {dir} {nulls}", quote_ident(alias), quote_ident(&k.field))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn record_columns(ty: &Type) -> Vec<String> {

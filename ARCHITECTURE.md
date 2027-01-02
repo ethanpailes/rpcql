@@ -41,7 +41,7 @@ rpcql separates **offline compilation** (no database connection required) from *
                   ▼                  ▼                  ▼
            RelGraph (rel)    EvalValueOutput        ModPlan
           (single query)    (ResultTemplate +    (insert/update/
-                             0..N RelGraphs)    update_from_join/delete)
+                             0..N RelGraphs)    update_from_join/delete/noop)
                   └──────────────────┼──────────────────┘
                                      ▼
                   Column pruning + Dialect::lower_*_to_sql
@@ -148,17 +148,19 @@ Parameterizes `Interpreter<R: HostRuntime>` in `rpcql-interp`:
 - **Nodes**: `Scan(table)`, `Filter`, `Map`, `Join` (`Inner`, `Left`, `Right`, `Outer`, `Cross`, `Filter`, `Exclude`), `GroupBy`, `Aggregate`, `Window` (with optional `partition_by`, `order_by`, and `WindowFrame`), `Sort`, `Limit`, `Offset`, `Distinct`, `SetOp` (`Union`, `UnionAll`, `Intersect`, `Except`).
 - **Expressions (`ScalarIr`)**: Column references tagged with fresh `RowId`s, `Param(usize)`, literals, `Cast`, `If` (`CASE WHEN`), `Coalesce` (`??`), `In`, `IsUnknown`, operators, scalar function calls, aggregate calls, and window calls.
 - **Composite & single-row returns (`EvalValueOutput`)**: Non-`rel` query returns (including `First<R>`, `One<R>`, and arbitrary structs/enums/tuples/lists/Maybes containing staged queries) evaluate into a `ResultTemplate` paired with an ordered `Vec<PlannedQuerySlot>` (each carrying a `RelGraph`, `RowCardinality`, and row type) and shared `params`. Runtimes execute each slot sequentially in declaration order and splice the materialized results back into the template.
+- **Order preservation across `filter_join` / `exclude_join`**: SQL emitters (`rpcql-pg`, `rpcql-sqlite`, `rpcql-mysql`) preserve upstream `Sort` order across `filter_join` and `exclude_join` (`EXISTS` / `NOT EXISTS`). When no order barrier (`Limit`, `Offset`, `Distinct`, `Window`, or shared CTE) separates `Sort` from the semi/anti-join, the inner `Sort` (and any intermediate semi/anti-join's `ORDER BY`) is suppressed so the outer join emits a single flat `ORDER BY`. When a barrier is present, `Sort` stays intact inside the subquery/CTE and the outer join re-emits `ORDER BY`, threading sort keys through `SELECT` lists and injecting collision-free hidden aliases (`__rpcql_sort_N`) when an intervening `Map` or `Window` drops or overwrites a sort key.
 - **Variable reuse / CTEs**: Repeated references to a `rel` variable share a `RelId`; SQL emitters turn shared non-`Scan` nodes (refcount ≥ 2) into `WITH` CTEs.
 - **Column pruning**: `rpcql_core::compute_needed_cols` walks `RelGraph` backwards from the root to drop unreferenced columns from scans and intermediate subqueries (preserving all columns across `Distinct` and deduplicating set ops).
 - **Budgets**: `Interpreter<R>` enforces configurable **step**, **recursion-depth**, **AST-node**, **arena-cell**, and **`max_queries`** (default `128`) budgets.
 
 ### 4.3 `ModPlan` (Modification IR)
 
-`ModPlan` represents a single pending modification against `table`:
-- `InsertValues` (single row literal), `InsertMany` (bulk `List<Struct>`; empty list lowers to `None` / no SQL), `InsertRel` (`INSERT ... SELECT` from a `RelGraph`) — each with an optional `OnConflictClause` (`DoNothing` or `DoUpdate`).
+`ModPlan` represents a single pending modification against `table` (or an explicit no-op):
+- `InsertValues` (single row literal, or single script `struct` via `InsertSourceIr::Struct` snapshotted into bound parameters), `InsertMany` (bulk `List<Struct>`; empty list lowers to `None` / no SQL), `InsertRel` (`INSERT ... SELECT` from a `RelGraph`) — each with an optional `OnConflictClause` (`DoNothing` or `DoUpdate`).
 - `Update` — `predicates`, `exists_filters: Vec<ModExistsFilter>` (from `.filter_join` / `.exclude_join`), optional `from: Option<Box<ModUpdateFrom>>` (from `.update_from_join`), `assignments` (empty dynamic updater lowers to `None` / no SQL), and target `row: RowId`.
 - `Delete` — `predicates` and `exists_filters: Vec<ModExistsFilter>`.
-- Optional `ReturningClause` (`row`, `proj`, `row_type`).
+- `Noop` (`ModPlanKind::Noop`) — explicit `mod::noop`; lowers to `None` / `null` without executing SQL (also short-circuited in `SubprocessDialect::lower_mod_to_sql` before sending a subprocess RPC) and records no tables or columns in `referenced_schema`.
+- Optional `ReturningClause` (`row`, `proj`, `row_type`, `cardinality: RowCardinality` — `Many`, `Optional`, or `One`, omitted from JSON when `many`). Backends do **not** inject `LIMIT` into `RETURNING`; runtimes enforce `cardinality` on the returned rows.
 - `Value::Mod` stores `Box<ModPlan>` to keep `Value<S>` compact on the interpreter stack.
 
 ---
@@ -189,7 +191,7 @@ Every serialized artifact includes a top-level integer `format_version` (current
 | Artifact | Producer → Consumer | Purpose |
 | --- | --- | --- |
 | `schema.json` | User/tooling → `rpcqlc` | Optional canonical `Catalog` input |
-| `interface.json` | `rpcqlc` → `rpcql-gen` / 3rd-party generators | Resolved public interface: all exported `query` and `modify` entry points (with module path, `///` docs, params, return type) plus transitively referenced `struct`s and `enum`s |
+| `interface.json` | `rpcqlc` → `rpcql-gen` / 3rd-party generators | Resolved public interface: all exported `query` and `modify` entry points (with module path, `///` docs, params, return type — including `InterfaceModReturn::Rows { fields, cardinality }` with `cardinality` omitted when `"many"`) plus transitively referenced `struct`s and `enum`s |
 | `*.rpcqlc` (`CompiledModule`) | `rpcqlc` → `rpcql-sqlite` / `rpcql-mysql` | Pre-typechecked `ScriptIr`, dialect tag, full `schema`, and `referenced_schema` (identified by `content_hash()`) |
 | `*.sql` (PG) | `rpcqlc` → Postgres database | Inserts the module into `rpcql.modules` and emits typed `CREATE OR REPLACE FUNCTION` wrappers (in `rpcql` or, with `--pg-versioned`, `rpcql_<hash12>`) |
 
@@ -200,12 +202,12 @@ Every serialized artifact includes a top-level integer `format_version` (current
 ### 7.1 `rpcql-sqlite`
 
 - Exposes `SqliteRunner` wrapping `rusqlite::Connection` for executing queries (flat or composite `EvalValueOutput`), modifications, `explain`, and `suite` tests, plus a C ABI (`librpcql_sqlite`) wrapped by `go/rpcqlsqlite`, `java/rpcqlsqlite`, `node/rpcqlsqlite`, and `python/rpcqlsqlite`.
-- Emits `?1, ?2, ...` positional parameters, `IN (...)` (`0` for empty `in []`), `LIMIT -1 OFFSET`, `NULLS FIRST`/`NULLS LAST`, `UPDATE ... SET ... FROM (...)`, `RETURNING`, and `WITH` CTEs. Rejects row locking at compile time.
+- Emits `?1, ?2, ...` positional parameters, `IN (...)` (`0` for empty `in []`), `LIMIT -1 OFFSET`, `NULLS FIRST`/`NULLS LAST`, `UPDATE ... SET ... FROM (...)`, `RETURNING`, and `WITH` CTEs. Rejects row locking at compile time. `execute_mod_with_sql` drains all `RETURNING` rows before enforcing `RowCardinality` (truncating to 0..=1 for `Optional`; erroring unless `len == 1` for `One`, including when lowering yields `None` / no SQL).
 
 ### 7.2 `rpcql-pg` + `rpcql-pg-ext`
 
 - Built on **`pgrx`** (`pg15`–`pg19` features). Stores compiled modules in `rpcql.modules (name, content_hash, format_version, payload)` (`ON CONFLICT DO NOTHING`).
-- Exposes `rpcql._exec` / `rpcql._exec_value` (`STABLE`, read-only `Spi::connect`) and `rpcql._exec_volatile` / `rpcql._exec_value_volatile` (`VOLATILE`, mutable `Spi::connect_mut`, used for queries containing `.lock_for_update` / `.lock_for_share`), plus `rpcql._exec_mod` / `rpcql._exec_mod_count` / `rpcql.check_schema`.
+- Exposes `rpcql._exec` / `rpcql._exec_value` (`STABLE`, read-only `Spi::connect`) and `rpcql._exec_volatile` / `rpcql._exec_value_volatile` (`VOLATILE`, mutable `Spi::connect_mut`, used for queries containing `.lock_for_update` / `.lock_for_share`), plus `rpcql._exec_mod` / `rpcql._exec_mod_count` / `rpcql.check_schema`. Returning `modify` wrappers (`mod rel R`, `mod First<R>`, and `mod One<R>`) all emit `RETURNS TABLE (...)` calling `rpcql._exec_mod`, and `rpcql-pg-ext` enforces `RowCardinality` on the collected `RETURNING` rows (without injecting `LIMIT`, erroring on `One` when 0 or >1 rows are returned).
 - **Transaction-safe per-backend cache**: Lazily caches verified `Rc<CompiledModule>` entries per `(name, content_hash)` in a `thread_local!`; entries remain `pending` until `PgXactCallbackEvent::Commit` and are discarded on `Abort`.
 - **Typed parameters & `ENUM`s**: Emits `$1, $2, ...` with `CAST($k AS <PG_TYPE>)` for non-primitives/`Maybe<T>`, `= ANY(CAST($k AS <PG_TYPE>[]))` (`FALSE` for empty `in []`), `CAST(... AS TEXT)` on text/enum scan reads, and `CAST(... AS "<enum>")` on write assignments via `lower_mod_with_catalog` (used by `rpcql-pg-ext`, `rpcqlc test`, and `rpcqlc explain`). Decodes `\x...` `bytea` hex strings and registers `Userset` GUCs for interpreter budgets.
 - **Versioned wrappers**: `--pg-versioned` places `CREATE OR REPLACE FUNCTION` wrappers in `rpcql_<hash12>` so old and new return shapes coexist during rolling deploys.
@@ -221,7 +223,7 @@ Every serialized artifact includes a top-level integer `format_version` (current
 ## 8. Tooling & Code Generation
 
 - **`rpcqlc`**: Low-level CLI with `compile`, `test` (runs `suite` tests against SQLite, PostgreSQL, MySQL/MariaDB, or external backends), and `explain` (prints lowered SQL, bound params, and optional live `EXPLAIN` output; supports `--sql-only`, `--args`, `--args-file`, `--db-url`).
-- **`rpcql-gen`**: Standalone code generator with zero `rpcql-*` dependencies. Generates minimal, idiomatic typed RPC client stubs (no dynamic parameter binding) for **Rust**, **Go**, **Python**, **Java**, **Kotlin**, and **TypeScript** across `sqlite`, `postgres`, `mysql`, and `mariadb` (with `"mariadb"` sharing the MySQL emitters). Supports modular output matching `interface.json` module paths, composite/single-row query returns, and custom scalar type mappings.
+- **`rpcql-gen`**: Standalone code generator with zero `rpcql-*` dependencies. Generates minimal, idiomatic typed RPC client stubs (no dynamic parameter binding) for **Rust**, **Go**, **Python**, **Java**, **Kotlin**, and **TypeScript** across `sqlite`, `postgres`, `mysql`, and `mariadb` (with `"mariadb"` sharing the MySQL emitters). Supports modular output matching `interface.json` module paths, composite/single-row query returns, optional and single-row `modify ... .returning(...)` returns (`InterfaceModReturn::Rows.cardinality` across all six languages for `sqlite` and `postgres`), and custom scalar type mappings.
 - **`rpcql`**: Top-level project CLI driven by `rpcql.toml` (single `entry = "rpcql/queries.rpcql"`, `dialect`, optional `backend`, `schema`, `[codegen]`, `[postgres]`). Provides `init`, `gen` (with `--check` and safe staging/stale-file cleanup), `check`, `test`, and `explain`.
 - **`rpcql-lsp`**: Batch language server built on `lsp-server` and `lsp-types`, supporting diagnostics, semantic tokens (including contextual `suite` keywords), hover, completions (including `rel`/record/struct fields and materialized test structs), goto definition, cross-file find references and rename, inlay hints, document symbols, and signature help. Automatically discovers `rpcql.toml` and resolves built-in dialects or external `SubprocessBackend`s.
 

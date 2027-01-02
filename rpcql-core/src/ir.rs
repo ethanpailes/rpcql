@@ -2,8 +2,8 @@ use crate::ScalarType;
 use crate::catalog::Catalog;
 use crate::ops::{AggKind, BinOp, JoinKind, Literal, SetOpKind, SortDir, UnOp, UnknownsOrder};
 use crate::types::{
-    EnumDef, EnumId, FnId, LocalId, ModId, QueryId, RecordType, RelId, RowId, StructDef, StructId,
-    Type,
+    EnumDef, EnumId, FnId, LocalId, ModId, QueryId, RecordType, RelId, RowCardinality, RowId,
+    StructDef, StructId, Type,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -93,7 +93,7 @@ pub struct ScriptMod {
     pub named_params: Vec<(String, Type)>,
     pub param: PatternIr,
     pub param_type: Type,
-    /// `mod int` or `mod rel R`.
+    /// `mod int`, `mod rel R`, `mod First<R>`, or `mod One<R>`.
     pub return_type: Type,
     pub body: BlockIr,
     pub locals: Vec<LocalDef>,
@@ -247,9 +247,11 @@ pub enum ExprIrKind {
         base: Box<ExprIr>,
         op: RelOpIr,
     },
-    /// Converts `rel R` into a staged `First<R>` (0 or 1 row, lowered with `LIMIT 1`).
+    /// Converts `rel R` into a staged `First<R>` (0 or 1 row, lowered with `LIMIT 1`), or
+    /// `mod rel R` into `mod First<R>` (without injecting `LIMIT` on `RETURNING`).
     First(Box<ExprIr>),
-    /// Converts `rel R` into a staged `One<R>` (exactly 1 row, lowered with `LIMIT 2`).
+    /// Converts `rel R` into a staged `One<R>` (exactly 1 row, lowered with `LIMIT 2`), or
+    /// `mod rel R` into `mod One<R>` (without injecting `LIMIT` on `RETURNING`).
     One(Box<ExprIr>),
     /// Applies a terminal row-locking clause (`FOR UPDATE` / `FOR SHARE`) to `rel`, `First`, or `One`.
     Lock {
@@ -282,6 +284,8 @@ pub enum ExprIrKind {
         base: Box<ExprIr>,
         proj: Box<ExprIr>,
     },
+    /// Polymorphic `mod::noop` producing a no-op `ModPlan` without executing SQL.
+    ModNoop,
     /// Immediately execute a `query` against the active test DB (only emitted inside `CompiledTestSuite`).
     ExecQuery {
         query: String,
@@ -316,6 +320,12 @@ pub enum InsertSourceIr {
     Values(QueryCallbackIr),
     /// `INSERT INTO table (...) SELECT ...` from an explicit `rel S` expression.
     Rel(Box<ExprIr>),
+    /// Single-row `INSERT INTO table (...) VALUES (...)` from a script-phase `Struct` value.
+    Struct {
+        expr: Box<ExprIr>,
+        /// Struct field names (= target column names) and their expected target column types.
+        columns: Vec<(String, Type)>,
+    },
     /// Multi-row `INSERT INTO table (...) VALUES (...), ...` from a script-phase `List<Struct>`.
     List {
         expr: Box<ExprIr>,
@@ -747,6 +757,19 @@ pub struct ModPlan {
     pub returning: Option<ReturningClause>,
 }
 
+impl ModPlan {
+    /// Constructs a no-op modification plan for `mod::noop` that executes no SQL.
+    pub fn noop() -> Self {
+        Self {
+            table: String::new(),
+            row_type: RecordType::empty(),
+            generated: BTreeSet::new(),
+            kind: ModPlanKind::Noop,
+            returning: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ModPlanKind {
     InsertValues {
@@ -782,6 +805,8 @@ pub enum ModPlanKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exists_filters: Vec<ModExistsFilter>,
     },
+    /// Explicit `mod::noop`; lowers to `Ok(None)` without executing SQL.
+    Noop,
 }
 
 /// Correlated `EXISTS` (`positive = true`) or `NOT EXISTS` (`positive = false`) predicate attached
@@ -828,6 +853,8 @@ pub struct ReturningClause {
     pub row: RowId,
     pub proj: ScalarIr,
     pub row_type: Type,
+    #[serde(default, skip_serializing_if = "RowCardinality::is_many")]
+    pub cardinality: RowCardinality,
 }
 
 /// Assertion kind used in `suite` `test` blocks.

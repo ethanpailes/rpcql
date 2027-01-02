@@ -76,8 +76,17 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+// ASKHUMAN: Should `rename` auto-escape bare reserved keywords (e.g. `type` -> `r#type`) or keep
+// requiring an explicit `r#type` prefix (matching existing LSP tests and rust-analyzer)?
 pub fn is_valid_ident(name: &str) -> bool {
-    let mut chars = name.chars();
+    let (body, is_raw) = match name.strip_prefix("r#") {
+        Some(rest) => (rest, true),
+        None => (name, false),
+    };
+    if is_raw && body == "_" {
+        return false;
+    }
+    let mut chars = body.chars();
     let Some(first) = chars.next() else {
         return false;
     };
@@ -87,13 +96,13 @@ pub fn is_valid_ident(name: &str) -> bool {
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return false;
     }
-    TokenKind::keyword(name).is_none()
+    is_raw || TokenKind::keyword(body).is_none()
 }
 
 pub const KEYWORDS: &[&str] = &[
     "break", "continue", "else", "enum", "false", "fn", "for", "if", "import", "in", "let",
-    "match", "mod", "modify", "query", "rel", "return", "schema", "struct", "suite", "true", "type",
-    "typeof", "unknown", "var", "while", "Maybe", "List", "First", "One",
+    "match", "mod", "modify", "query", "rel", "return", "rowof", "schema", "struct", "suite",
+    "true", "type", "typeof", "unknown", "var", "while", "Maybe", "List", "First", "One",
 ];
 
 pub const REL_OPS: &[(&str, &str, &str)] = &[
@@ -208,6 +217,19 @@ pub const MOD_OPS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+pub const MOD_REL_OPS: &[(&str, &str, &str)] = &[
+    (
+        "first",
+        "first() -> mod First<S>",
+        "Return at most 1 row from a `.returning(...)` modification (enforced on returned rows; does not cap or truncate the mutation).",
+    ),
+    (
+        "one",
+        "one() -> mod One<S>",
+        "Return exactly 1 row from a `.returning(...)` modification (enforced on returned rows; errors if 0 or >1 rows are returned).",
+    ),
+];
+
 pub const BUILTINS: &[(&str, &str, &str)] = &[
     ("cast", "cast(value: S, target_type: T) -> T", "Explicitly convert a scalar value (or `Maybe<S>`) to another dialect scalar type (e.g. `cast(\"...\", uuid)`)."),
     ("is_unknown", "is_unknown(value: Maybe<T>) -> bool", "Returns `true` when `value` is `unknown`."),
@@ -242,6 +264,13 @@ pub fn rel_op_info(name: &str) -> Option<(&'static str, &'static str)> {
     REL_OPS
         .iter()
         .chain(MOD_OPS.iter())
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, sig, doc)| (*sig, *doc))
+}
+
+pub fn mod_rel_op_info(name: &str) -> Option<(&'static str, &'static str)> {
+    MOD_REL_OPS
+        .iter()
         .find(|(n, _, _)| *n == name)
         .map(|(_, sig, doc)| (*sig, *doc))
 }

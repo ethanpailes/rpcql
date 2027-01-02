@@ -425,22 +425,30 @@ where
                 dialect.lower_mod_to_sql(&eval_out.plan, &shapes)
             }
             .map_err(|e| format!("failed to lower modify `{}`: {e}", modify.name))?;
+            let header = match eval_out.return_type.mod_return_row() {
+                Some((card @ (RowCardinality::Optional | RowCardinality::One), _)) => {
+                    format!(
+                        "-- modify {} ({dialect_name}, {})",
+                        modify.name,
+                        cardinality_label(card)
+                    )
+                }
+                _ => format!("-- modify {} ({dialect_name})", modify.name),
+            };
             let Some(sql_query) = lowered else {
                 let reason = match &eval_out.plan.kind {
+                    ModPlanKind::Noop => "no-op (mod::noop)",
                     ModPlanKind::InsertMany { rows, .. } if rows.is_empty() => {
                         "no-op (no rows to insert)"
                     }
                     _ => "no-op (no columns assigned)",
                 };
-                return Ok(ExplainPlan::NoSql {
-                    header: format!("-- modify {} ({dialect_name})", modify.name),
-                    reason,
-                });
+                return Ok(ExplainPlan::NoSql { header, reason });
             };
             let formatted_params =
                 format_bound_params(&eval_out.params, &sql_query.param_bindings, fmt_scalar)?;
             Ok(ExplainPlan::Statements(vec![LoweredStmt {
-                label: format!("-- modify {} ({dialect_name})", modify.name),
+                label: header,
                 sql_query,
                 params: eval_out.params,
                 formatted_params,

@@ -71,17 +71,29 @@ impl RecordType {
     }
 }
 
-/// Expected row cardinality of a staged relation query when materialized.
+/// Expected row cardinality of a staged relation query or `modify ... .returning(...)` result
+/// when materialized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowCardinality {
-    /// Zero or more rows (`rel R`).
+    /// Zero or more rows (`rel R` or `mod rel R`).
     #[default]
     Many,
-    /// Zero or one row (`r.first()`, type `First<R>`, lowered with `LIMIT 1`).
+    /// Zero or one row (`.first()`, type `First<R>` or `mod First<R>`). Queries lower with
+    /// `LIMIT 1`; `modify ... .returning(...)` enforces cardinality on returned rows without
+    /// injecting `LIMIT`.
     Optional,
-    /// Exactly one row (`r.one()`, type `One<R>`, lowered with `LIMIT 2`; errors on 0 or >1 rows).
+    /// Exactly one row (`.one()`, type `One<R>` or `mod One<R>`; errors on 0 or >1 rows).
+    /// Queries lower with `LIMIT 2`; `modify ... .returning(...)` enforces cardinality on
+    /// returned rows without injecting `LIMIT`.
     One,
+}
+
+impl RowCardinality {
+    /// Returns `true` when this cardinality is [`RowCardinality::Many`].
+    pub fn is_many(&self) -> bool {
+        *self == Self::Many
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -104,9 +116,9 @@ pub enum Type {
     Ptr(Box<Type>),
     Record(RecordType),
     Rel(Box<Type>),
-    /// Staged 0-or-1 row query result (`r.first()`).
+    /// Staged 0-or-1 row query or returning-modification result (`.first()`).
     First(Box<Type>),
-    /// Staged exactly-1 row query result (`r.one()`).
+    /// Staged exactly-1 row query or returning-modification result (`.one()`).
     One(Box<Type>),
     Mod(Box<Type>),
     Fn {
@@ -163,6 +175,25 @@ impl Type {
 
     pub fn mod_ty(inner: Type) -> Self {
         Type::Mod(Box::new(inner))
+    }
+
+    /// Returns the row cardinality and row type for `rel R`, `First<R>`, or `One<R>`.
+    pub fn row_cardinality_and_type(&self) -> Option<(RowCardinality, &Type)> {
+        match self {
+            Type::Rel(r) => Some((RowCardinality::Many, r)),
+            Type::First(r) => Some((RowCardinality::Optional, r)),
+            Type::One(r) => Some((RowCardinality::One, r)),
+            _ => None,
+        }
+    }
+
+    /// Returns the returning row cardinality and row type for `mod rel R`, `mod First<R>`, or
+    /// `mod One<R>`.
+    pub fn mod_return_row(&self) -> Option<(RowCardinality, &Type)> {
+        match self {
+            Type::Mod(inner) => inner.row_cardinality_and_type(),
+            _ => None,
+        }
     }
 
     pub fn is_maybe(&self) -> bool {

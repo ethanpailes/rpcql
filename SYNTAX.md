@@ -38,10 +38,17 @@ Whitespace (` `, `\t`, `\r`, `\n`) separates tokens and is otherwise insignifica
 ### 2.2 Identifiers
 
 ```ebnf
-IDENT       = IDENT_START IDENT_CONT* - KEYWORD ;
+IDENT       = ( IDENT_START IDENT_CONT* - KEYWORD )
+            | "r#" ( IDENT_START IDENT_CONT* - "_" ) ;
 IDENT_START = "a".."z" | "A".."Z" | "_" ;
 IDENT_CONT  = IDENT_START | "0".."9" ;
 ```
+
+**Raw identifiers (`r#ident`)**:
+- Rust-style `r#ident` is accepted uniformly in any `IDENT` position (for example, `:r#ident` field selectors, `e.r#type`, `{ r#type: "x" }`, `{ r#type }`, `schema::r#type`, `import schema::r#type;`, `let r#type = ...`, `struct S { r#type: text }`, `db d { r#type { ... } }`, and `seed r#type { ... };`).
+- The lexer strips the `r#` prefix into the stored identifier string (so `r#type` matches a database column named `"type"` directly, and `r#foo` is the same identifier as `foo`).
+- Empty `r#` (at end of input), `r#` followed by a non-`IDENT_START` character (e.g. `r#123`, `r# foo`), and `r#_` (so it does not alias the `_` wildcard) are lexer errors.
+- The pretty-printer re-emits the `r#` prefix whenever an identifier matches a reserved keyword.
 
 **Conventions** (not enforced by the lexer unless noted in [SEMANTICS.md](./SEMANTICS.md)):
 - `snake_case` for variables, functions, queries, fields, and tables.
@@ -50,7 +57,7 @@ IDENT_CONT  = IDENT_START | "0".."9" ;
 
 ### 2.3 Keywords
 
-**Reserved keywords** (cannot be used as `IDENT`):
+**Reserved keywords** (cannot be used as a bare `IDENT`; use `r#<keyword>` for a raw identifier):
 
 ```text
 break    continue  else      enum      false     fn
@@ -68,6 +75,8 @@ var      while
 | `sort_key` | `asc`, `desc`, `unknowns_first`, `unknowns_last` |
 | `window(...)` clauses | `partition`, `sort`, `rows`, `range` |
 | `lock_for_update` / `lock_for_share` | `nowait`, `skip_locked` |
+| `type_expr` (immediately followed by `(`) | `rowof` |
+| `mod::noop` expression (immediately after `mod::`) | `noop` |
 | `suite` blocks & `test` bodies | `db`, `from`, `test`, `using`, `params`, `seed` |
 
 ### 2.4 Literals
@@ -99,7 +108,7 @@ Field selectors name a record field in dedicated relational- and modification-op
 field_selector = ":" IDENT ;
 ```
 
-No whitespace is permitted between `:` and `IDENT`.
+No whitespace is permitted between `:` and `IDENT` (including raw identifiers such as `:r#type`, with no whitespace between `:`, `r#`, and the identifier text).
 
 ### 2.6 Punctuation and Operators
 
@@ -182,7 +191,7 @@ param          = pattern ":" type_expr ;
 
 - `fn` defines a script helper function. If `-> type_expr` is omitted, the return type is inferred from the body (a block with no trailing expression and no value-bearing `return` infers `()`).
 - `query` defines an RPC query entry point. Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. It may resolve to `rel R`, `First<R>`, `One<R>`, or any RPC-serializable script value containing zero or more staged relation/row values (see [SEMANTICS.md](./SEMANTICS.md) §2.4).
-- `modify` defines a write RPC entry point (`insert`, `update`, `update_from_join`, or `delete`). Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a modification type `mod int` (affected-row count) or `mod rel R` (when `.returning(...)` is attached).
+- `modify` defines a write RPC entry point (`insert`, `update`, `update_from_join`, `delete`, or `mod::noop`). Its `-> type_expr` annotation is optional; when omitted, the return type is inferred from the body. In either case, it must resolve to a modification type `mod int` (affected-row count), `mod rel R` (when `.returning(...)` is attached), `mod First<R>` (`.returning(...).first()`), or `mod One<R>` (`.returning(...).one()`).
 - Functions always conceptually take a **single parameter**:
   - `fn f() -> T` desugars to a single parameter of type `()`.
   - `fn f(a: A, b: B) -> T` desugars to a single tuple parameter `(a, b): (A, B)`.
@@ -199,7 +208,7 @@ suite_item     = "import" type_path ( "as" IDENT )? ";"
 
 db_decl        = "db" IDENT ( "from" type_path )? "{" seed_table* "}" ;
 seed_table     = IDENT "{" ( seed_row ( "," seed_row )* ","? )? "}" ;
-seed_row       = "{" ( IDENT ":" expr ( "," IDENT ":" expr )* ","? )? "}" ;
+seed_row       = "{" ( IDENT ( ":" expr )? ( "," IDENT ( ":" expr )? )* ","? )? "}" ;
 
 test_decl      = "test" IDENT "(" param_list? ")" ( "using" type_path )? block
                  ( "params" "{" ( test_case ( "," test_case )* ","? )? "}" )? ;
@@ -230,10 +239,12 @@ postfix_type       = primary_type record_type_update* ;
 
 primary_type       = named_type
                    | typeof_type
+                   | rowof_type
                    | record_type
                    | tuple_or_paren_type ;
 
 typeof_type        = "typeof" "(" expr ")" ;
+rowof_type         = "rowof" "(" expr ")" ;
 
 named_type         = type_path type_args? ;
 type_args          = "<" type_expr ( "," type_expr )* ","? ">" ;
@@ -256,7 +267,8 @@ type_list          = type_expr ( "," type_expr )* ","? ;
 
 **Notes**:
 - `rel` binds looser than record type updates, so `rel User {-deleted_at}` parses as `rel (User {-deleted_at})`.
-- `mod` wraps either a `rel_type` (e.g. `mod rel { id: int }`) or a `postfix_type` (specifically `mod int`).
+- `mod` wraps either a `rel_type` (e.g. `mod rel { id: int }`) or a `postfix_type` (specifically `mod int`, `mod First<R>`, or `mod One<R>`).
+- `rowof` is a contextual keyword in `type_expr` position only when immediately followed by `(`; variables, columns, and types named `rowof` remain valid without `r#`. Like `typeof`, `rowof(expr)` is a `primary_type`, so `rel rowof(users) { -password_hash }` parses as `rel (rowof(users) { -password_hash })`.
 - `fn(A, B) -> C` desugars to `fn((A, B)) -> C`; `fn() -> C` desugars to `fn(()) -> C`.
 - Multi-parameter relation callbacks use a tuple type: `\(R1, R2) -> bool`.
 - `->` is right-associative: `fn(A) -> fn(B) -> C` parses as `fn(A) -> (fn(B) -> C)`.
@@ -358,7 +370,7 @@ seed_stmt      = "seed" seed_table ";" ;
 
 rpcql has two syntactic/semantic expression contexts that share core operators and literals:
 
-- **Script expressions** (`expr`): evaluated during the script phase. May contain control flow (`if`, `match`, `while`, `for`), blocks, script lambdas (`fn`), `struct` and `enum` literals, `List` literals, relation values, modification values, and relation/modification operations (`rel.op(...)`, `mod.returning(...)`). May **not** contain standalone record literals or record updates (except as the direct argument to `.insert({ ... })`, or record literals inside `suite` `db`/`seed` rows and `test` bodies).
+- **Script expressions** (`expr`): evaluated during the script phase. May contain control flow (`if`, `match`, `while`, `for`), blocks, script lambdas (`fn`), `struct` and `enum` literals, `List` literals, relation values, modification values (including `mod::noop`), and relation/modification operations (`rel.op(...)`, `mod.returning(...)`, `mod.returning(...).first()`, `mod.returning(...).one()`). May **not** contain standalone record literals or record updates (except as the direct argument to `.insert({ ... })`, or record literals inside `suite` `db`/`seed` rows and `test` bodies).
 - **Query expressions** (`qexpr`): appear inside relation callbacks (`\r -> ...`) and compile into the database query expression. May contain literals, operators, field access, conditional `if`/`else`, host-engine function calls, record literals, and record updates. May **not** contain blocks with statements, `match`, loops (`while`, `for`), `let`/`var`, script lambdas, or `struct`/`enum` literals.
 
 ### 7.1 Operator Precedence and Associativity
@@ -368,16 +380,18 @@ Listed from **lowest** to **highest** precedence:
 | Precedence | Operators | Associativity | Description |
 | --- | --- | --- | --- |
 | 1 | `\p -> e`, `fn(...) -> e` | Right | Callback / script lambda |
-| 2 | `??` | Right | Unknown-coalescing |
-| 3 | `\|\|` | Left | Logical OR (Kleene 3VL) |
-| 4 | `&&` | Left | Logical AND (Kleene 3VL) |
-| 5 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | Non-associative | Comparison, list membership |
+| 2 | `\|\|` | Left | Logical OR (Kleene 3VL) |
+| 3 | `&&` | Left | Logical AND (Kleene 3VL) |
+| 4 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | Non-associative | Comparison, list membership |
+| 5 | `??` | Right\* | Unknown-coalescing |
 | 6 | `+`, `-` | Left | Addition, subtraction |
 | 7 | `*`, `/`, `%` | Left | Multiplication, division, remainder |
 | 8 | `!`, `-`, `&`, `*` | Right (prefix) | Logical NOT, unary negation, address-of, dereference |
 | 9 | `e(args)`, `e.f`, `e.0`, `e.op(...)`, `e { ... }` | Left (postfix) | Call, field/tuple access, relation/modification op, record update |
 
 Comparison operators are non-associative, so `a < b < c` is a syntax error; write `a < b && b < c`.
+
+\*`??` is right-associative (`a ?? b ?? c` parses as `a ?? (b ?? c)`) and binds looser than `+`, `-`, `*`, `/`, `%`, unary, and postfix operators, so `a + b ?? 0` parses as `(a + b) ?? 0`. Mixing `??` unparenthesized with `||`, `&&`, or any comparison/membership operator (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`) is a **parse error** in both script `expr` and query `qexpr`; parentheses are required (e.g. `(a ?? b) == c`, `a == (b ?? c)`, `(a ?? b) && c`, `(a in xs) ?? false`).
 
 ### 7.2 Header-Expression Restriction (`expr_no_brace`)
 
@@ -392,10 +406,11 @@ expr           = if_expr
                | match_expr
                | while_expr
                | for_expr
+               | script_record_lit             /* `suite` `test` blocks only; `{ id }` is a block */
                | block
                | script_lambda
                | query_callback
-               | coalesce_expr ;
+               | or_expr ;
 
 if_expr        = "if" "let" match_pattern "=" expr_no_brace block else_clause?
                | "if" expr_no_brace block else_clause? ;
@@ -415,11 +430,11 @@ script_lambda  = "fn" "(" lambda_param_list? ")" "->" expr
 lambda_param_list = lambda_param ( "," lambda_param )* ","? ;
 lambda_param   = pattern ( ":" type_expr )? ;
 
-coalesce_expr  = or_expr ( "??" coalesce_expr )? ;
 or_expr        = and_expr ( "||" and_expr )* ;
 and_expr       = cmp_expr ( "&&" cmp_expr )* ;
-cmp_expr       = add_expr ( cmp_op add_expr )? ;
+cmp_expr       = coalesce_expr ( cmp_op coalesce_expr )? ;
 cmp_op         = "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" ;
+coalesce_expr  = add_expr ( "??" coalesce_expr )? ; /* cannot mix unparenthesized with ||, &&, or cmp_op */
 add_expr       = mul_expr ( ( "+" | "-" ) mul_expr )* ;
 mul_expr       = unary_expr ( ( "*" | "/" | "%" ) unary_expr )* ;
 unary_expr     = ( "!" | "-" | "&" | "*" ) unary_expr
@@ -432,13 +447,20 @@ postfix_op     = "(" arg_list? ")"             /* function call */
                | "." INT_LIT ;                 /* tuple element access */
 
 primary_expr   = literal
+               | mod_noop                      /* polymorphic no-op modification */
                | struct_lit                    /* excluded in expr_no_brace */
                | type_path                     /* variable IDENT or enum variant Enum::Variant */
                | list_lit
                | tuple_or_paren_expr ;
 
+mod_noop       = "mod" "::" "noop" ;
+
 struct_lit     = type_path "{" ( struct_lit_field ( "," struct_lit_field )* ","? )? "}" ;
 struct_lit_field = IDENT ( ":" expr )? ;       /* shorthand `a` desugars to `a: a` */
+
+script_record_lit
+               = "{" IDENT ":" expr ( "," struct_lit_field )* ","? "}"
+               | "{" IDENT "," ( struct_lit_field ( "," struct_lit_field )* ","? )? "}" ;
 
 list_lit       = "[" ( expr ( "," expr )* ","? )? "]" ;
 
@@ -455,7 +477,7 @@ literal        = INT_LIT | FLOAT_LIT | STRING_LIT | BOOL_LIT | "unknown" ;
 
 **Notes**:
 - For `script_lambda`, a single-expression body uses `->` (e.g. `fn(x) -> x + 1`). When both a return type and a single-expression body are desired, use a block: `fn(x: int) -> int { x + 1 }`. (More precisely: `fn(params) -> expr` and `fn(params) ( "->" type_expr )? block`.)
-- Methods on non-relation/non-modification values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R` (or `First<R>` / `One<R>` for `lock_for_update` / `lock_for_share`, or `mod T` for `on_conflict` and `returning`).
+- Methods on non-relation/non-modification values do not exist in rpcql. Any `e.name(...)` is parsed as `rel_op_call` and requires `e` to have type `rel R` (or `First<R>` / `One<R>` for `lock_for_update` / `lock_for_share`, or `mod T` for `on_conflict`, `returning`, and — on `mod rel R` — `first` / `one`).
 
 ### 7.4 Relation and Modification Operations
 
@@ -508,6 +530,7 @@ Standard `IDENT "(" arg_list? ")"` modification operations in v1 are (in additio
 - `update_from_join(source, pred, updater)` (where `pred: \(R, S) -> Bool3` and `updater: \(R, S) -> R`)
 - `delete()`
 - `returning(proj)` (where `proj` is a query callback `\R -> S`)
+- `first()` and `one()` (on `mod rel S`, yielding `mod First<S>` and `mod One<S>`)
 
 `group_by`, `aggregate`, and `window` require an inline `query_callback` literal (rather than an arbitrary callback expression) so that aggregate/window-context rules can be checked statically.
 
@@ -516,18 +539,18 @@ Standard `IDENT "(" arg_list? ")"` modification operations in v1 are (in additio
 ```ebnf
 query_callback = "\" pattern ( ":" type_expr )? "->" qexpr ;
 
-qexpr          = q_if_expr
-               | q_coalesce_expr ;
+qexpr           = q_if_expr
+                | q_or_expr ;
 
-q_if_expr      = "if" qexpr_no_brace "{" qexpr "}" "else" ( q_if_expr | "{" qexpr "}" ) ;
+q_if_expr       = "if" qexpr_no_brace "{" qexpr "}" "else" ( q_if_expr | "{" qexpr "}" ) ;
 
-q_coalesce_expr = q_or_expr ( "??" q_coalesce_expr )? ;
-q_or_expr      = q_and_expr ( "||" q_and_expr )* ;
-q_and_expr     = q_cmp_expr ( "&&" q_cmp_expr )* ;
-q_cmp_expr     = q_add_expr ( q_cmp_op q_add_expr | "in" q_in_rhs )? ;
-q_cmp_op       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
-q_in_rhs       = "[" ( qexpr ( "," qexpr )* ","? )? "]"
-               | "*"* IDENT ( "." IDENT | "." INT_LIT )* ;
+q_or_expr       = q_and_expr ( "||" q_and_expr )* ;
+q_and_expr      = q_cmp_expr ( "&&" q_cmp_expr )* ;
+q_cmp_expr      = q_coalesce_expr ( q_cmp_op q_coalesce_expr | "in" q_in_rhs )? ;
+q_cmp_op        = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+q_in_rhs        = "[" ( qexpr ( "," qexpr )* ","? )? "]"
+                | "*"* IDENT ( "." IDENT | "." INT_LIT )* ;
+q_coalesce_expr = q_add_expr ( "??" q_coalesce_expr )? ; /* cannot mix unparenthesized with ||, &&, q_cmp_op, or in */
 q_add_expr     = q_mul_expr ( ( "+" | "-" ) q_mul_expr )* ;
 q_mul_expr     = q_unary_expr ( ( "*" | "/" | "%" ) q_unary_expr )* ;
 q_unary_expr   = ( "!" | "-" | "*" ) q_unary_expr
@@ -548,6 +571,8 @@ q_primary_expr = literal
 q_call         = IDENT "(" ( qexpr ( "," qexpr )* ","? )? ")" ;
 ```
 
+Mixing `??` unparenthesized with `||`, `&&`, `q_cmp_op`, or `in` — including a trailing `??` after `q_in_rhs` such as `x in xs ?? false` — is a parse error (see §7.1).
+
 `q_call` invokes a built-in query-available scalar function (`is_unknown`, or `cast(expr, T)` where `T` is a dialect scalar type identifier), a built-in aggregate function (only valid in an aggregate or window context), a built-in window function (only valid inside `window(...)`), a host-engine scalar function, or a captured `\T -> U` query callback bound in an enclosing script scope (where `cb(a, b)` passes the tuple `(a, b)` and `cb()` passes `()`). User-defined script `fn` calls are not permitted inside `qexpr`.
 
 ### 7.6 Record Literals and Record Updates
@@ -555,7 +580,8 @@ q_call         = IDENT "(" ( qexpr ( "," qexpr )* ","? )? ")" ;
 ```ebnf
 record_lit     = "{" ( record_lit_item ( "," record_lit_item )* ","? )? "}" ;
 record_lit_item = IDENT ":" qexpr              /* explicit field */
-                | IDENT "." IDENT ;            /* shorthand projection: rec.field */
+                | IDENT "." IDENT              /* shorthand projection: rec.field */
+                | IDENT ;                      /* bare shorthand: id -> id: id */
 
 record_update  = "{" ( record_update_clause ( "," record_update_clause )* ","? )? "}" ;
 record_update_clause
@@ -574,6 +600,10 @@ Examples:
 // Shorthand projection (produces {field1, field2})
 {old_rec.field1, old_rec.field2}
 
+// Bare identifier shorthand (produces {id: id, amount: amount} or {id: id, name: r.name})
+{id, amount}
+{id, r.name}
+
 // Record update mixing add/overwrite, shorthand, remove, and rename
 old_rec {
     new_field: r.x * 2,
@@ -583,12 +613,15 @@ old_rec {
 }
 ```
 
+Bare identifier shorthand (`{ id, amount }` as sugar for `{ id: id, amount: amount }`) is supported in `record_lit` (including `insert({ id, amount })`, `map(\r -> { id, r.name })`, and `returning(\r -> { id })`), in `suite` `db` / `seed` rows, and in script-phase `script_record_lit` inside `suite` `test` blocks. In script `expr` position, a single-field record literal must be written `{ id, }` or `{ id: id }` because `{ id }` parses as a block; `{ id }` works directly in `qexpr`, `insert`, `db`, and `seed`.
+
 ---
 
 ## 8. Grammar Disambiguation Notes
 
-1. **Empty `{}` (block vs. record literal)**:
-   Because `expr` (script) and `qexpr` (query) are syntactically separate, `{}` is always an empty block (evaluating to `()`) in `expr`, and always an empty record literal in `qexpr`.
+1. **Braces `{}` and `{ id }` (block vs. record literal)**:
+   - `{}` is always an empty block (evaluating to `()`) in `expr`, and always an empty record literal in `qexpr` (as well as `insert({})`, `db`, and `seed` rows).
+   - In script `expr` position, `{ ... }` is parsed as a `script_record_lit` (valid only inside `suite` `test` blocks) only when it starts with `IDENT ":"` or `IDENT ","` (e.g. `{ id: 1 }`, `{ id, amount }`, `{ id, }`). A bare `{ id }` with no `:` or trailing `,` always parses as a block; write `{ id, }` or `{ id: id }` for a single-field record literal in script `expr` position. In `qexpr`, `insert({ ... })`, `db`, and `seed` rows, `{ id }` parses directly as a record literal.
 2. **`struct_lit` vs. `block` and `record_update` vs. `block`**:
    Inside `if`, `match`, `while`, and `for` headers (`expr_no_brace` / `qexpr_no_brace`), `type_path { ... }` is never parsed as a struct/enum-variant literal or record update; `{` starts the body block. Parenthesize the literal or record update when needed.
 3. **`-field` inside `record_update`**:

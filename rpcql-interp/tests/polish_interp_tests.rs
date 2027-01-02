@@ -149,6 +149,7 @@ fn assert_mod_pure(plan: &rpcql_core::ModPlan) {
                 assert_scalar_pure(&ef.pred);
             }
         }
+        ModPlanKind::Noop => {}
     }
     if let Some(ret) = &plan.returning {
         assert_scalar_pure(&ret.proj);

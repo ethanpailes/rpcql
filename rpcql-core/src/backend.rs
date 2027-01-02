@@ -1,6 +1,6 @@
 use crate::catalog::Catalog;
 use crate::dialect::{Capabilities, Dialect, DialectError, FnSig, ParamShape, SqlQuery};
-use crate::ir::{CompiledModule, CompiledTestPlan, ModPlan, RelGraph};
+use crate::ir::{CompiledModule, CompiledTestPlan, ModPlan, ModPlanKind, RelGraph};
 use crate::ops::{BinOp, UnOp};
 use crate::types::ScalarType;
 use serde::{Deserialize, Serialize};
@@ -525,6 +525,9 @@ impl Dialect for SubprocessDialect {
         plan: &ModPlan,
         param_shapes: &[ParamShape],
     ) -> Result<Option<SqlQuery>, DialectError> {
+        if matches!(plan.kind, ModPlanKind::Noop) {
+            return Ok(None);
+        }
         #[derive(Serialize)]
         struct Params<'a> {
             plan: &'a ModPlan,

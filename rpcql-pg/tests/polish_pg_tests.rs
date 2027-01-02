@@ -2413,7 +2413,10 @@ fn codegen_qualified_names_collisions_and_invalid_mod_return_types() {
     // Malformed modify return types.
     for (bad_ret, needle) in [
         (Type::Mod(Box::new(Type::Rel(Box::new(Type::int())))), "not a record"),
-        (Type::Mod(Box::new(Type::scalar("text"))), "must be `mod int` or `mod rel"),
+        (
+            Type::Mod(Box::new(Type::scalar("text"))),
+            "must be `mod int`, `mod rel {...}`, `mod First<{...}>`, or `mod One<{...}>`",
+        ),
         (Type::int(), "not a modification"),
     ] {
         let mut m = empty_module();

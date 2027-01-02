@@ -1635,3 +1635,171 @@ fn pg_versioned_does_not_panic_on_multibyte_content_hash() {
         "rpcql-gen panicked on multi-byte content_hash:\n{stderr}"
     );
 }
+
+#[test]
+fn modify_returning_cardinality_sanity_all_languages() {
+    let dir = TempDir::new("mod_card");
+    for dialect in ["postgres", "sqlite"] {
+        let iface = json!({
+            "format_version": 0,
+            "dialect": dialect,
+            "content_hash": "abcdef0123456789",
+            "structs": [
+                {
+                    "name": "Boxed",
+                    "type_params": ["T"],
+                    "fields": [{ "name": "val", "type": { "kind": "type_param", "name": "T" } }]
+                }
+            ],
+            "modifications": [
+                {
+                    "name": "add_default",
+                    "params": [],
+                    "returns": { "kind": "rows", "fields": { "id": { "kind": "scalar", "name": "int" } } }
+                },
+                {
+                    "name": "add_opt",
+                    "params": [],
+                    "returns": {
+                        "kind": "rows",
+                        "cardinality": "optional",
+                        "fields": { "id": { "kind": "scalar", "name": "int" } }
+                    }
+                },
+                {
+                    "name": "add_one",
+                    "params": [],
+                    "returns": {
+                        "kind": "rows",
+                        "cardinality": "one",
+                        "fields": { "id": { "kind": "scalar", "name": "int" } }
+                    }
+                },
+                {
+                    "name": "add_empty_opt",
+                    "params": [],
+                    "returns": { "kind": "rows", "cardinality": "optional", "fields": {} }
+                }
+            ]
+        });
+        for lang in ALL_LANGS {
+            let code = run_gen_iface_ok(&dir, &iface, lang, needs_module(dialect), &[]);
+            match lang {
+                "rust" => {
+                    assert!(code.contains("Result<Vec<AddDefaultRow>, Error>"), "{dialect}:\n{code}");
+                    assert!(code.contains("Result<Option<AddOptRow>, Error>"), "{dialect}:\n{code}");
+                    assert!(code.contains("Result<AddOneRow, Error>"), "{dialect}:\n{code}");
+                    assert!(code.contains("Result<Option<AddEmptyOptRow>, Error>"), "{dialect}:\n{code}");
+                    assert!(code.contains("Error::Decode("), "{dialect}:\n{code}");
+                }
+                "go" => {
+                    assert!(code.contains("[]AddDefaultRow"), "{dialect}:\n{code}");
+                    assert!(code.contains("*AddOptRow"), "{dialect}:\n{code}");
+                    assert!(code.contains("AddOneRow, err error"), "{dialect}:\n{code}");
+                    assert!(code.contains("\"fmt\""), "{dialect}:\n{code}");
+                }
+                "python" => {
+                    assert!(code.contains("-> list[AddDefaultRow]:"), "{dialect}:\n{code}");
+                    assert!(code.contains("-> AddOptRow | None:"), "{dialect}:\n{code}");
+                    assert!(code.contains("-> AddOneRow:"), "{dialect}:\n{code}");
+                    assert!(code.contains("raise ValueError("), "{dialect}:\n{code}");
+                    check_python_syntax(&code).expect("generated Python must parse cleanly");
+                }
+                "java" => {
+                    assert!(code.contains("public List<AddDefaultRow> addDefault("), "{dialect}:\n{code}");
+                    assert!(code.contains("public AddOptRow addOpt("), "{dialect}:\n{code}");
+                    assert!(code.contains("public AddOneRow addOne("), "{dialect}:\n{code}");
+                    assert!(code.contains("isEmpty() ? null :"), "{dialect}:\n{code}");
+                    if dialect == "postgres" {
+                        assert!(code.contains("throw new SQLException("), "{code}");
+                    } else {
+                        assert!(code.contains("throw new IllegalStateException("), "{code}");
+                    }
+                }
+                "kotlin" => {
+                    assert!(code.contains("fun addDefault(): List<AddDefaultRow>"), "{dialect}:\n{code}");
+                    assert!(code.contains("fun addOpt(): AddOptRow?"), "{dialect}:\n{code}");
+                    assert!(code.contains("fun addOne(): AddOneRow"), "{dialect}:\n{code}");
+                    assert!(code.contains(".firstOrNull()"), "{dialect}:\n{code}");
+                    if dialect == "postgres" {
+                        assert!(code.contains("throw SQLException("), "{code}");
+                    } else {
+                        assert!(code.contains("error("), "{code}");
+                    }
+                }
+                "typescript" => {
+                    assert!(code.contains("AddDefaultRow[]"), "{dialect}:\n{code}");
+                    assert!(code.contains("AddOptRow | null"), "{dialect}:\n{code}");
+                    assert!(code.contains("AddOneRow"), "{dialect}:\n{code}");
+                    assert!(code.contains("_rpcqlRows[0] ?? null"), "{dialect}:\n{code}");
+                    assert!(code.contains("throw new Error("), "{dialect}:\n{code}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // Ensure `one()`-only helpers/imports/variants stay omitted when no `one` modify exists.
+    let opt_only = json!({
+        "format_version": 0,
+        "dialect": "postgres",
+        "content_hash": "abcdef0123456789",
+        "modifications": [
+            {
+                "name": "m_opt",
+                "params": [],
+                "returns": {
+                    "kind": "rows",
+                    "cardinality": "optional",
+                    "fields": { "id": { "kind": "scalar", "name": "int" } }
+                }
+            }
+        ]
+    });
+    assert!(!run_gen_iface_ok(&dir, &opt_only, "rust", false, &[]).contains("Decode("));
+    assert!(!run_gen_iface_ok(&dir, &opt_only, "go", false, &[]).contains("\"fmt\""));
+    assert!(!run_gen_iface_ok(&dir, &opt_only, "kotlin", false, &[]).contains("SQLException"));
+
+    // Rust escapes raw-keyword type parameters consistently at declaration and use sites.
+    let raw_tp = json!({
+        "format_version": 0,
+        "dialect": "postgres",
+        "content_hash": "abcdef0123456789",
+        "structs": [
+            {
+                "name": "Boxed",
+                "type_params": ["type"],
+                "fields": [{ "name": "type", "type": { "kind": "type_param", "name": "type" } }]
+            }
+        ]
+    });
+    let rust_tp = run_gen_iface_ok(&dir, &raw_tp, "rust", false, &[]);
+    assert!(rust_tp.contains("pub struct Boxed<r#type>"), "{rust_tp}");
+    assert!(rust_tp.contains("pub r#type: r#type,"), "{rust_tp}");
+
+    // MySQL and MariaDB continue rejecting returning modifies regardless of cardinality.
+    for dialect in ["mysql", "mariadb"] {
+        for cardinality in ["optional", "one"] {
+            let bad = json!({
+                "format_version": 0,
+                "dialect": dialect,
+                "content_hash": "abcdef0123456789",
+                "modifications": [
+                    {
+                        "name": "m",
+                        "params": [],
+                        "returns": {
+                            "kind": "rows",
+                            "cardinality": cardinality,
+                            "fields": { "id": { "kind": "scalar", "name": "int" } }
+                        }
+                    }
+                ]
+            });
+            for lang in ALL_LANGS {
+                let out = run_gen_iface(&dir, &bad, lang, true, &[]);
+                assert!(!out.status.success(), "{dialect}/{cardinality}/{lang} unexpectedly succeeded");
+            }
+        }
+    }
+}

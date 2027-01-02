@@ -3,7 +3,7 @@ use super::{
     row_struct_name, to_camel_case, to_pascal_case, DecodeHelpers,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceModReturn, InterfaceType};
+use crate::interface::{InterfaceModReturn, InterfaceType, RowCardinality};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -157,11 +157,19 @@ func New{client_name}(exec Executor) *{client_name} {{\n\treturn &{client_name}{
                     m.runtime_name()
                 );
             }
-            InterfaceModReturn::Rows { .. } => {
+            InterfaceModReturn::Rows { cardinality, .. } => {
                 let row_name = row_struct_name(&m.name);
+                let (ret_sig, err_ret) = match cardinality {
+                    RowCardinality::Many => (format!("([]{row_name}, error)"), "nil"),
+                    RowCardinality::Optional => (format!("(*{row_name}, error)"), "nil"),
+                    RowCardinality::One => {
+                        imports.insert("fmt".to_string());
+                        (format!("(_zero {row_name}, err error)"), "_zero")
+                    }
+                };
                 let _ = writeln!(
                     out,
-                    "func (c *{client_name}) {method}({}) ([]{row_name}, error) {{",
+                    "func (c *{client_name}) {method}({}) {ret_sig} {{",
                     sig.join(", ")
                 );
                 let _ = writeln!(
@@ -169,15 +177,34 @@ func New{client_name}(exec Executor) *{client_name} {{\n\treturn &{client_name}{
                     "\targs, err := json.Marshal([]any{{{}}})",
                     args_list.join(", ")
                 );
-                out.push_str("\tif err != nil {\n\t\treturn nil, err\n\t}\n");
+                let _ = writeln!(out, "\tif err != nil {{\n\t\treturn {err_ret}, err\n\t}}");
                 let _ = writeln!(
                     out,
                     "\traw, err := c.exec.ModRowsJSON(rpcqlModuleJSON, {:?}, args)",
                     m.runtime_name()
                 );
-                out.push_str("\tif err != nil {\n\t\treturn nil, err\n\t}\n");
+                let _ = writeln!(out, "\tif err != nil {{\n\t\treturn {err_ret}, err\n\t}}");
                 let _ = writeln!(out, "\tout := []{row_name}{{}}");
-                out.push_str("\tif err := json.Unmarshal(raw, &out); err != nil {\n\t\treturn nil, err\n\t}\n\treturn out, nil\n}\n\n");
+                let _ = writeln!(
+                    out,
+                    "\tif err := json.Unmarshal(raw, &out); err != nil {{\n\t\treturn {err_ret}, err\n\t}}"
+                );
+                match cardinality {
+                    RowCardinality::Many => {
+                        out.push_str("\treturn out, nil\n}\n\n");
+                    }
+                    RowCardinality::Optional => {
+                        out.push_str("\tif len(out) == 0 {\n\t\treturn nil, nil\n\t}\n\treturn &out[0], nil\n}\n\n");
+                    }
+                    RowCardinality::One => {
+                        let name_lit = serde_json::to_string(&m.name)
+                            .expect("string serialization is infallible");
+                        let _ = writeln!(
+                            out,
+                            "\tif len(out) != 1 {{\n\t\treturn _zero, fmt.Errorf(\"rpcql modify %q: `one()` expected exactly 1 row, got %d\", {name_lit}, len(out))\n\t}}\n\treturn out[0], nil\n}}\n"
+                        );
+                    }
+                }
             }
         }
     }

@@ -4,7 +4,7 @@ use rpcql_core::{BinOp, Literal, SortDir, Span, Spanned, UnOp, UnknownsOrder};
 
 const IDENTS: &[&str] = &[
     "a", "b", "c", "x", "y", "foo", "bar", "id", "name", "is", "not", "asc", "desc", "users",
-    "orders", "Foo", "Bar", "Mode", "Opt", "Result",
+    "orders", "Foo", "Bar", "Mode", "Opt", "Result", "type", "match", "in", "mod",
 ];
 
 const REL_OPS: &[&str] = &[
@@ -322,7 +322,7 @@ fn gen_type_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<TypeExpr> {
             },
         }
     } else {
-        match u.int_in_range(0..=8)? {
+        match u.int_in_range(0..=9)? {
             0 => TypeExprKind::Unit,
             1 => {
                 let na = u.int_in_range(0..=2)?;
@@ -335,14 +335,15 @@ fn gen_type_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<TypeExpr> {
                 }
             }
             2 => TypeExprKind::Typeof(Box::new(gen_expr(u, depth - 1)?)),
-            3 => {
+            3 => TypeExprKind::Rowof(Box::new(gen_expr(u, depth - 1)?)),
+            4 => {
                 let nf = u.int_in_range(0..=3)?;
                 let fields = (0..nf)
                     .map(|_| Ok((gen_ident(u)?, gen_type_expr(u, depth - 1)?)))
                     .collect::<Result<_>>()?;
                 TypeExprKind::Record(fields)
             }
-            4 => {
+            5 => {
                 let base = gen_type_expr(u, depth - 1)?;
                 let nc = u.int_in_range(0..=3)?;
                 let mut clauses = Vec::with_capacity(nc);
@@ -364,14 +365,14 @@ fn gen_type_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<TypeExpr> {
                     clauses,
                 }
             }
-            5 => {
+            6 => {
                 let nt = u.int_in_range(1..=3)?;
                 let items = (0..nt)
                     .map(|_| gen_type_expr(u, depth - 1))
                     .collect::<Result<_>>()?;
                 TypeExprKind::Tuple(items)
             }
-            6 => {
+            7 => {
                 let inner = Box::new(gen_type_expr(u, depth - 1)?);
                 if u.arbitrary()? {
                     TypeExprKind::Rel(inner)
@@ -379,7 +380,7 @@ fn gen_type_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<TypeExpr> {
                     TypeExprKind::Ptr(inner)
                 }
             }
-            7 => {
+            8 => {
                 let np = u.int_in_range(0..=2)?;
                 let params = (0..np)
                     .map(|_| gen_type_expr(u, depth - 1))
@@ -664,13 +665,14 @@ fn gen_if_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
 
 fn gen_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
     let kind = if depth == 0 {
-        match u.int_in_range(0..=1)? {
+        match u.int_in_range(0..=2)? {
             0 => ExprKind::Literal(gen_expr_lit(u, true)?),
-            _ => ExprKind::Path(gen_type_path(u, true)?),
+            1 => ExprKind::Path(gen_type_path(u, true)?),
+            _ => ExprKind::ModNoop,
         }
     } else {
         let d = depth - 1;
-        match u.int_in_range(0..=18)? {
+        match u.int_in_range(0..=19)? {
             0 => ExprKind::Literal(gen_expr_lit(u, true)?),
             1 => ExprKind::Path(gen_type_path(u, true)?),
             2 => {
@@ -917,11 +919,12 @@ fn gen_expr(u: &mut Unstructured<'_>, depth: usize) -> Result<Expr> {
                 cond: Box::new(gen_expr(u, d)?),
                 body: gen_block(u, d)?,
             },
-            _ => ExprKind::For {
+            18 => ExprKind::For {
                 pattern: gen_irref_pattern(u, d.min(1))?,
                 iter: Box::new(gen_expr(u, d)?),
                 body: gen_block(u, d)?,
             },
+            _ => ExprKind::ModNoop,
         }
     };
     Ok(Expr { kind, span: z() })
@@ -963,16 +966,16 @@ fn gen_qexpr(u: &mut Unstructured<'_>, depth: usize) -> Result<QExpr> {
                 let ni = u.int_in_range(0..=3)?;
                 let mut items = Vec::with_capacity(ni);
                 for _ in 0..ni {
-                    if u.arbitrary()? {
-                        items.push(RecordLitItem::Assign {
+                    match u.int_in_range(0..=2)? {
+                        0 => items.push(RecordLitItem::Assign {
                             name: gen_ident(u)?,
                             value: gen_qexpr(u, d)?,
-                        });
-                    } else {
-                        items.push(RecordLitItem::Shorthand {
+                        }),
+                        1 => items.push(RecordLitItem::Shorthand {
                             base: gen_ident(u)?,
                             field: gen_ident(u)?,
-                        });
+                        }),
+                        _ => items.push(RecordLitItem::BareShorthand(gen_ident(u)?)),
                     }
                 }
                 QExprKind::RecordLit(items)

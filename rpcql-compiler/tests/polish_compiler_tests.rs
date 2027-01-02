@@ -419,7 +419,10 @@ fn operator_precedence_and_associativity() {
     );
     assert_eq!(tail("!a in xs"), tail("(!a) in xs"));
     assert_eq!(tail("*p.a"), tail("*(p.a)"));
-    assert_eq!(tail("a ?? b || c"), tail("a ?? (b || c)"));
+    assert_eq!(tail("a + b ?? 0"), tail("(a + b) ?? 0"));
+    assert_eq!(tail("0 ?? a + b"), tail("0 ?? (a + b)"));
+    assert_eq!(tail("!a ?? false"), tail("(!a) ?? false"));
+    parse_fails("fn f() { a ?? b || c }", "without parentheses");
 }
 
 #[test]

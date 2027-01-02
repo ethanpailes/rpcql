@@ -3,9 +3,9 @@
 use rpcql_compiler::{MemoryModuleLoader, NoopModuleLoader, compile_for_tests, compile_with_loader};
 use rpcql_core::{
     BACKEND_PROTOCOL_VERSION, Backend, BinOp, Capabilities, Catalog, CompiledModule, Dialect,
-    EmittedArtifact, ExplainRequest, FORMAT_VERSION, InterfaceSchema, ParamShape, ScalarType,
-    SqlQuery, SubprocessBackend, TableSchema, TestCaseOutcome, TestSummary, Type, UnOp,
-    load_catalog_from_ddl_files,
+    EmittedArtifact, ExplainRequest, FORMAT_VERSION, InterfaceSchema, ModPlan, ParamShape,
+    RowCardinality, ScalarType, SqlQuery, SubprocessBackend, TableSchema, TestCaseOutcome,
+    TestSummary, Type, UnOp, load_catalog_from_ddl_files,
 };
 use rpcql_interp::{Interpreter, Value};
 use rpcql_mysql::{MariadbDialect, MysqlDialect};
@@ -2172,5 +2172,174 @@ for raw in sys.stdin:
     assert!(
         marker.exists(),
         "expected child process to finish handling `shutdown` before being killed"
+    );
+}
+
+#[test]
+fn subprocess_lower_mod_short_circuits_noop_without_rpc() {
+    let dir = TempDir::new("noop_short_circuit");
+    let cat = simple_items_catalog();
+    let src = r#"
+modify noop_count() -> mod int { mod::noop }
+modify noop_first() -> mod First<{ id: int }> { mod::noop }
+"#;
+    let compiled = compile_with_loader(src, &NoopModuleLoader, &cat, &SqliteDialect).unwrap();
+    let interp = Interpreter::new(&compiled.module, &SqliteRuntime);
+    let count_out = interp.eval_modify("noop_count", vec![]).unwrap();
+    let first_out = interp.eval_modify("noop_first", vec![]).unwrap();
+
+    for (label, extra) in [
+        ("omit", json!({})),
+        (
+            "error",
+            json!({ "lower_mod": { "__error__": "lower_mod must not be called for noop" } }),
+        ),
+    ] {
+        let log_path = dir.path().join(format!("{label}.jsonl"));
+        let mut responses = serde_json::Map::new();
+        responses.insert("info".to_string(), dialect_info_json(&SqliteDialect));
+        for (k, v) in extra.as_object().unwrap() {
+            responses.insert(k.clone(), v.clone());
+        }
+        let drv = write_fixture_driver(
+            dir.path(),
+            &format!("drv_{label}.py"),
+            JsonValue::Object(responses),
+            Some(&log_path),
+            None,
+        );
+        let backend = spawn_backend("sqlite", &drv).unwrap();
+        let sub = backend.dialect();
+
+        assert_eq!(sub.lower_mod_to_sql(&ModPlan::noop(), &[]).unwrap(), None);
+        assert_eq!(sub.lower_mod_to_sql(&count_out.plan, &[]).unwrap(), None);
+        assert_eq!(sub.lower_mod_to_sql(&first_out.plan, &[]).unwrap(), None);
+        drop(backend);
+
+        let log = read_jsonl_log(&log_path);
+        let lower_mod_calls: Vec<_> = log
+            .iter()
+            .filter(|e| e["method"] == "lower_mod")
+            .collect();
+        assert!(
+            lower_mod_calls.is_empty(),
+            "{label}: expected 0 lower_mod RPCs for ModPlanKind::Noop, got: {lower_mod_calls:?}"
+        );
+    }
+}
+
+#[test]
+fn subprocess_lower_mod_serializes_returning_cardinality() {
+    let dir = TempDir::new("returning_cardinality");
+    let cat = simple_items_catalog();
+    let src = r#"
+import schema::items;
+
+modify ins_many(id: int, title: text) {
+    items.insert({ id, title }).returning(\r -> { r.id, r.title })
+}
+
+modify ins_first(id: int, title: text) {
+    items.insert({ id, title }).returning(\r -> { r.id, r.title }).first()
+}
+
+modify ins_one(id: int, title: text) {
+    items.insert({ id, title }).returning(\r -> { r.id, r.title }).one()
+}
+"#;
+    let compiled = compile_with_loader(src, &NoopModuleLoader, &cat, &SqliteDialect).unwrap();
+    let interp = Interpreter::new(&compiled.module, &SqliteRuntime);
+    let args = || {
+        vec![
+            Value::Scalar(SqliteScalar::Int(1)),
+            Value::Scalar(SqliteScalar::Text("alpha".to_string())),
+        ]
+    };
+    let many = interp.eval_modify("ins_many", args()).unwrap();
+    let first = interp.eval_modify("ins_first", args()).unwrap();
+    let one = interp.eval_modify("ins_one", args()).unwrap();
+
+    assert_eq!(
+        many.plan.returning.as_ref().unwrap().cardinality,
+        RowCardinality::Many
+    );
+    assert_eq!(
+        first.plan.returning.as_ref().unwrap().cardinality,
+        RowCardinality::Optional
+    );
+    assert_eq!(
+        one.plan.returning.as_ref().unwrap().cardinality,
+        RowCardinality::One
+    );
+
+    let many_shapes: Vec<ParamShape> = many.params.iter().map(ParamShape::from_value).collect();
+    let first_shapes: Vec<ParamShape> = first.params.iter().map(ParamShape::from_value).collect();
+    let one_shapes: Vec<ParamShape> = one.params.iter().map(ParamShape::from_value).collect();
+    let expected_many = SqliteDialect
+        .lower_mod_to_sql(&many.plan, &many_shapes)
+        .unwrap()
+        .unwrap();
+    let expected_first = SqliteDialect
+        .lower_mod_to_sql(&first.plan, &first_shapes)
+        .unwrap()
+        .unwrap();
+    let expected_one = SqliteDialect
+        .lower_mod_to_sql(&one.plan, &one_shapes)
+        .unwrap()
+        .unwrap();
+    for sql in [&expected_many.sql, &expected_first.sql, &expected_one.sql] {
+        assert!(sql.contains("RETURNING"), "{sql}");
+        assert!(!sql.to_ascii_uppercase().contains("LIMIT"), "{sql}");
+    }
+
+    let log_path = dir.path().join("cardinality.jsonl");
+    let drv = write_fixture_driver(
+        dir.path(),
+        "drv_card.py",
+        json!({
+            "info": dialect_info_json(&SqliteDialect),
+            "lower_mod": {
+                "__queue__": true,
+                "items": [expected_many, expected_first, expected_one],
+            }
+        }),
+        Some(&log_path),
+        None,
+    );
+    let backend = spawn_backend("sqlite", &drv).unwrap();
+    let sub = backend.dialect();
+
+    assert_eq!(
+        sub.lower_mod_to_sql(&many.plan, &many_shapes).unwrap(),
+        Some(expected_many)
+    );
+    assert_eq!(
+        sub.lower_mod_to_sql(&first.plan, &first_shapes).unwrap(),
+        Some(expected_first)
+    );
+    assert_eq!(
+        sub.lower_mod_to_sql(&one.plan, &one_shapes).unwrap(),
+        Some(expected_one)
+    );
+    drop(backend);
+
+    let log = read_jsonl_log(&log_path);
+    let calls: Vec<_> = log
+        .iter()
+        .filter(|e| e["method"] == "lower_mod")
+        .collect();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let many_ret = calls[0]["params"]["plan"]["returning"].as_object().unwrap();
+    assert!(
+        !many_ret.contains_key("cardinality"),
+        "expected `cardinality` omitted for Many, got: {many_ret:?}"
+    );
+    assert_eq!(
+        calls[1]["params"]["plan"]["returning"]["cardinality"],
+        json!("optional")
+    );
+    assert_eq!(
+        calls[2]["params"]["plan"]["returning"]["cardinality"],
+        json!("one")
     );
 }

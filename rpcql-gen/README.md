@@ -7,7 +7,7 @@ Standalone, multi-language code generator CLI that emits minimal, typed client s
 - **Generic front-end (`src/main.rs`, `src/interface.rs`, `src/backend.rs`, `src/config.rs`)**:
   - Reads `interface.json` either from `--interface-json` (plus `--module-in` for embedded SQLite/MySQL modules) or by invoking `rpcqlc` on a `.rpcql` source file.
   - Supports single-module output (`-o` / stdout), multi-module directory output (`--out-dir`), and `rpcql-gen.toml` overrides (e.g. custom type mappings).
-  - Normalizes composite and single-row `query` return types (`normalize_interface`), synthesizing named `output_only` row structs for inline records/relations and mapping relation cardinality (`Many` / `Optional` / `One`) before handing off to language backends. Plain top-level `rel R` queries stay on their direct fast path.
+  - Normalizes composite and single-row `query` return types (`normalize_interface`), synthesizing named `output_only` row structs for inline records/relations and mapping relation cardinality (`Many` / `Optional` / `One`) before handing off to language backends. Plain top-level `rel R` queries stay on their direct fast path. Returning `modify` entry points likewise read `InterfaceModReturn::Rows.cardinality` (`Many` / `Optional` / `One`, omitted in JSON when `"many"`) to emit list, optional, or single-row returns across all six languages for `sqlite` and `postgres`.
 - **Language backends** (each supporting `sqlite`, `postgres`, and `mysql`):
   - `src/rust/` — Rust (`rusqlite`, `tokio-postgres`, `postgres`, `sqlx`, driver-agnostic MySQL).
   - `src/go/` — Go (`rpcql-sqlite`, `pgx`, `database-sql`).

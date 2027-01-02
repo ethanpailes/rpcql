@@ -548,7 +548,9 @@ impl<'a> SqliteRunner<'a> {
         }
     }
 
-    /// Executes a `modify` entry point returning `RETURNING` rows (`mod rel R`).
+    /// Executes a `modify` entry point returning `RETURNING` rows (`mod rel R`, `mod First<R>`, or
+    /// `mod One<R>`), enforcing cardinality on the returned rows (0..=1 for `First`, exactly 1 or
+    /// error for `One`).
     pub fn execute_mod_rows(
         &self,
         module: &CompiledModule,
@@ -575,43 +577,79 @@ impl<'a> SqliteRunner<'a> {
         let shapes: Vec<ParamShape> = eval_out.params.iter().map(ParamShape::from_value).collect();
         let lowered = SqliteDialect.lower_mod_to_sql(&eval_out.plan, &shapes)?;
 
-        let returns_rows = matches!(
-            &eval_out.return_type,
-            Type::Mod(inner) if matches!(inner.as_ref(), Type::Rel(_))
-        );
+        let row_return = eval_out.return_type.mod_return_row();
         let Some(SqlQuery {
             sql,
             param_bindings,
         }) = lowered
         else {
-            return Ok(if returns_rows {
-                ModExecution::Rows {
-                    sql: None,
-                    rows: Vec::new(),
+            return match row_return {
+                Some((RowCardinality::One, _)) => Err(SqliteError::Module(format!(
+                    "modify `{modify}` expected exactly 1 row, got 0"
+                ))),
+                Some((RowCardinality::Many | RowCardinality::Optional, _)) => {
+                    Ok(ModExecution::Rows {
+                        sql: None,
+                        rows: Vec::new(),
+                    })
                 }
-            } else {
-                ModExecution::Count {
+                None => Ok(ModExecution::Count {
                     sql: None,
                     affected: 0,
-                }
-            });
+                }),
+            };
         };
 
         let bound_vals = bind_params(&eval_out.params, &param_bindings)?;
-        if returns_rows {
-            let col_specs: Vec<(String, Type)> = match &eval_out.return_type {
-                Type::Mod(inner) => match inner.as_ref() {
-                    Type::Rel(rel_inner) => match rel_inner.as_ref() {
-                        Type::Record(r) => {
-                            r.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                        }
-                        _ => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                },
+        if let Some((cardinality, row_ty)) = row_return {
+            let col_specs: Vec<(String, Type)> = match row_ty {
+                Type::Record(r) => {
+                    r.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                }
                 _ => Vec::new(),
             };
-            let rows = query_rows(self.conn, &sql, &bound_vals, &col_specs)?;
+            let rows = match cardinality {
+                RowCardinality::Many => query_rows(self.conn, &sql, &bound_vals, &col_specs)?,
+                RowCardinality::Optional => {
+                    // Drain all returned rows so the DML runs to completion before truncating.
+                    let mut rows = query_rows(self.conn, &sql, &bound_vals, &col_specs)?;
+                    rows.truncate(1);
+                    rows
+                }
+                RowCardinality::One => {
+                    self.conn.execute_batch("SAVEPOINT rpcql_mod_one;")?;
+                    let res =
+                        query_rows(self.conn, &sql, &bound_vals, &col_specs).and_then(|rows| {
+                            if rows.len() == 1 {
+                                Ok(rows)
+                            } else {
+                                Err(SqliteError::Module(format!(
+                                    "modify `{modify}` expected exactly 1 row, got {}",
+                                    rows.len()
+                                )))
+                            }
+                        });
+                    match res {
+                        Ok(rows) => {
+                            if let Err(release_err) =
+                                self.conn.execute_batch("RELEASE SAVEPOINT rpcql_mod_one;")
+                            {
+                                let _ = self.conn.execute_batch(
+                                    "ROLLBACK TO SAVEPOINT rpcql_mod_one; RELEASE SAVEPOINT rpcql_mod_one;",
+                                );
+                                return Err(release_err.into());
+                            }
+                            rows
+                        }
+                        Err(err) => {
+                            let _ = self.conn.execute_batch(
+                                "ROLLBACK TO SAVEPOINT rpcql_mod_one; RELEASE SAVEPOINT rpcql_mod_one;",
+                            );
+                            return Err(err);
+                        }
+                    }
+                }
+            };
             Ok(ModExecution::Rows {
                 sql: Some(sql),
                 rows,
@@ -925,10 +963,23 @@ impl rpcql_interp::TestDbHost<SqliteScalar> for SqliteTestHost<'_> {
         mod_name: &str,
         args: Vec<Value<SqliteScalar>>,
     ) -> Result<Value<SqliteScalar>, String> {
+        let cardinality = module
+            .modifications
+            .iter()
+            .find(|m| m.name == mod_name)
+            .and_then(|m| m.return_type.mod_return_row())
+            .map(|(c, _)| c);
         match self.runner.execute_mod_with_sql(module, mod_name, args) {
             Ok(ModExecution::Count { affected, .. }) => Ok(Value::Scalar(SqliteScalar::Int(affected))),
             Ok(ModExecution::Rows { rows, .. }) => {
-                Ok(Value::List(rows.into_iter().map(Value::Record).collect()))
+                let mut vals = rows.into_iter().map(Value::Record);
+                match cardinality {
+                    Some(RowCardinality::Optional) => Ok(vals.next().unwrap_or(Value::Unknown)),
+                    Some(RowCardinality::One) => vals.next().ok_or_else(|| {
+                        format!("modify `{mod_name}` expected exactly 1 row, got 0")
+                    }),
+                    Some(RowCardinality::Many) | None => Ok(Value::List(vals.collect())),
+                }
             }
             Err(e) => Err(e.to_string()),
         }

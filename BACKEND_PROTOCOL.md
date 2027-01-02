@@ -44,7 +44,7 @@ requests (e.g. for the lifetime of an `rpcqlc` invocation or an `rpcql-lsp` work
 | `can_cast` | `{"from":"<scalar>","to":"<scalar>"}` | `bool` | Called only when both `from` and `to` are declared scalar types. Responses are cached for the lifetime of the backend session, so `can_cast` must be pure and deterministic. |
 | `load_ddl` | `{"ddl":"..."}` | `Catalog` | Parses DDL text into an `rpcql-core` `Catalog` offline. |
 | `lower_query` | `{"graph":RelGraph,"param_shapes":[ParamShape]}` | `SqlQuery` | Lowers a callback-free `RelGraph` into parameterized SQL. |
-| `lower_mod` | `{"plan":ModPlan,"param_shapes":[ParamShape]}` | `SqlQuery \| null` | Lowers a `ModPlan` (`null` for a dynamic zero-column no-op `update`). |
+| `lower_mod` | `{"plan":ModPlan,"param_shapes":[ParamShape]}` | `SqlQuery \| null` | Lowers a `ModPlan` (`null` for a dynamic zero-column `update`, an empty `InsertMany`, or `ModPlanKind::Noop`; `SubprocessDialect::lower_mod_to_sql` short-circuits `ModPlanKind::Noop` to `None` before sending an RPC). When `plan.returning` is present, its `cardinality` field (`"many"`, `"optional"`, or `"one"`, omitted when `"many"`) is enforced on returned rows by the runtime — do not inject `LIMIT` into `RETURNING`. |
 | `emit_artifacts` | `{"module_name":"...","module":CompiledModule,"options":{...}}` | `[{"filename":"...","content":"..."}]` | Optional extra compile-time files (e.g. PostgreSQL wrapper SQL). |
 | `run_tests` | `{"plan":CompiledTestPlan,"ddl_sql":"...","db_url":"..." \| null,"filter":"..." \| null}` | `TestSummary` | Executes `suite` tests and returns `passed`, `failed`, and `outcomes`. |
 | `explain` | `{"module":CompiledModule,"entry":"...","args":...,"sql_only":bool,"db_url":"..." \| null,"ddl_sql":"..." \| null}` | `{"output":"..."}` | Returns rendered SQL/params (and DB `EXPLAIN` output unless `sql_only` is `true`). |
@@ -84,7 +84,7 @@ requests (e.g. for the lifetime of an `rpcqlc` invocation or an `rpcql-lsp` work
 - `protocol_version` must equal `1` (`rpcql_core::BACKEND_PROTOCOL_VERSION`).
 - `name` must match the requested `dialect`.
 - `capabilities` fields default to `true` when omitted and are checked during typechecking (and in `rpcql-lsp`):
-  - `returning` — `.returning(...)` on `insert` / `update` / `delete`.
+  - `returning` — `.returning(...)` (and `.returning(...).first()` / `.one()`) on `insert` / `update` / `delete` (`false` on `mysql`/`mariadb`).
   - `full_outer_join` — `.outer_join(...)` (`FULL OUTER JOIN`).
   - `targeted_on_conflict` — explicit conflict columns in `.on_conflict(:col, ...)`.
   - `framed_ranking_windows` — explicit `rows(...)` / `range(...)` frames with ranking or navigation window functions (`row_number`, `rank`, `dense_rank`, `ntile`, `percent_rank`, `cume_dist`, `lag`, `lead`).

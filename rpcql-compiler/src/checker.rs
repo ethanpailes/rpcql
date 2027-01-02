@@ -278,6 +278,7 @@ enum PendingOp {
         left: InfType,
         right: InfType,
         ret: Option<InfType>,
+        in_qexpr: bool,
         span: Span,
     },
     In {
@@ -419,9 +420,12 @@ struct Checker<'a, D: Dialect + ?Sized> {
     pending_field_checks: Vec<(InfType, Ident, InfType)>,
     deferred_field_vars: HashSet<u32>,
     pending_op_checks: Vec<PendingOp>,
+    pending_eq_checks: Vec<(BinOp, InfType, bool, Span)>,
     pending_bool3_checks: Vec<(InfType, Span, String)>,
     pending_capture_checks: Vec<(InfType, Span)>,
+    pending_mod_noop_checks: Vec<(InfType, Span)>,
     resolving_pending_ops: bool,
+    resolving_pending_eqs: bool,
 
     /// Optional semantic side-table (populated only while checking `collect_semantics_for`).
     semantics: Option<SemanticIndex>,
@@ -506,9 +510,12 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             pending_field_checks: Vec::new(),
             deferred_field_vars: HashSet::new(),
             pending_op_checks: Vec::new(),
+            pending_eq_checks: Vec::new(),
             pending_bool3_checks: Vec::new(),
             pending_capture_checks: Vec::new(),
+            pending_mod_noop_checks: Vec::new(),
             resolving_pending_ops: false,
+            resolving_pending_eqs: false,
             semantics: None,
             struct_spans: HashMap::new(),
             struct_modules: HashMap::new(),
@@ -974,7 +981,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             | ExprIrKind::FnRef(_)
             | ExprIrKind::Builtin(_)
             | ExprIrKind::EnumTupleCtor { .. }
-            | ExprIrKind::AddrOfPlace(_) => {}
+            | ExprIrKind::AddrOfPlace(_)
+            | ExprIrKind::ModNoop => {}
             ExprIrKind::EnumVariant { fields, .. } => match fields {
                 EnumVariantInitIr::Unit => {}
                 EnumVariantInitIr::Tuple(es) => {
@@ -1100,7 +1108,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 match source {
                     InsertSourceIr::Values(cb) => self.finalize_callback(cb, span),
                     InsertSourceIr::Rel(rel_expr) => self.finalize_expr(rel_expr, span),
-                    InsertSourceIr::List { expr, columns } => {
+                    InsertSourceIr::Struct { expr, columns }
+                    | InsertSourceIr::List { expr, columns } => {
                         self.finalize_expr(expr, span);
                         for (_, ty) in columns {
                             self.finalize_type(ty, span);
@@ -1473,9 +1482,12 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         self.pending_field_checks.clear();
         self.deferred_field_vars.clear();
         self.pending_op_checks.clear();
+        self.pending_eq_checks.clear();
         self.pending_bool3_checks.clear();
         self.pending_capture_checks.clear();
+        self.pending_mod_noop_checks.clear();
         self.resolving_pending_ops = false;
+        self.resolving_pending_eqs = false;
         self.pending_struct_decls.clear();
         self.pending_enum_decls.clear();
         self.pending_fn_decls.clear();
@@ -1851,149 +1863,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             mod_ret_tys.push((ret_ty, md.span));
         }
 
-        // Resolve deferred tuple indexing before deferred record field accesses (e.g. `x.0.id`).
-        let pending_tuples = std::mem::take(&mut self.pending_tuple_checks);
-        for (tuple_ty, index, ispan, elem_ty) in pending_tuples {
-            let resolved = self.tctx.deep_resolve(&tuple_ty);
-            match resolved {
-                InfType::Tuple(ts) if index < ts.len() => {
-                    if let Err(msg) = self.tctx.unify(&elem_ty, &ts[index]) {
-                        self.error(ispan, msg);
-                    }
-                }
-                InfType::Tuple(_) => {
-                    self.error(
-                        ispan,
-                        format!(
-                            "invalid tuple index {index} on `{}`",
-                            self.tctx.fmt(&tuple_ty)
-                        ),
-                    );
-                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
-                }
-                InfType::Var(_) => {
-                    self.error(
-                        ispan,
-                        format!(
-                            "cannot infer tuple type for index `.{index}`; add a type annotation on the callback parameter"
-                        ),
-                    );
-                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
-                }
-                InfType::Error => {
-                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
-                }
-                _ => {
-                    self.error(
-                        ispan,
-                        "tuple indexing inside a query expression requires a tuple row parameter or captured script tuple",
-                    );
-                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
-                }
-            }
-        }
-
-        // Resolve deferred record field accesses now that call sites have unified callback params.
-        let pending = std::mem::take(&mut self.pending_field_checks);
-        for (row_ty, field, field_ty) in pending {
-            let resolved = self.tctx.deep_resolve(&row_ty);
-            match resolved {
-                InfType::Record(fs) => match fs.get(&field.node) {
-                    Some(actual) => {
-                        if let Err(msg) = self.tctx.unify(&field_ty, actual) {
-                            self.error(field.span, msg);
-                        }
-                    }
-                    None => {
-                        self.error(field.span, format!("unknown field `{}` on record", field.node));
-                        let _ = self.tctx.unify(&field_ty, &InfType::Error);
-                    }
-                },
-                InfType::Var(_) => {
-                    self.error(
-                        field.span,
-                        format!(
-                            "cannot infer record type for field access `.{}`; add a type annotation on the callback parameter",
-                            field.node
-                        ),
-                    );
-                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
-                }
-                InfType::Error => {
-                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
-                }
-                other => {
-                    self.error(
-                        field.span,
-                        format!("field access `.{}` requires a record, found `{}`", field.node, self.tctx.fmt(&other)),
-                    );
-                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
-                }
-            }
-        }
-
-        // Re-check deferred unary/binary/`in` operator constraints in insertion order,
-        // repeating while any deferred field/op variable resolves.
-        self.resolving_pending_ops = true;
-        let mut remaining_ops = std::mem::take(&mut self.pending_op_checks);
-        while !remaining_ops.is_empty() {
-            let mut next_ops = Vec::new();
-            let mut progressed = false;
-            for item in remaining_ops {
-                let waiting = match &item {
-                    PendingOp::Un { operand, .. } => self.is_deferred_var(operand),
-                    PendingOp::Bin { left, right, .. } => {
-                        self.is_deferred_var(left) || self.is_deferred_var(right)
-                    }
-                    PendingOp::In { lhs, elem, .. } => {
-                        self.is_deferred_var(lhs) || self.is_deferred_var(elem)
-                    }
-                    PendingOp::Cast { src, .. } => self.is_deferred_var(src),
-                    PendingOp::HostCall { args, .. } => {
-                        args.iter().any(|(ty, _)| self.is_deferred_var(ty))
-                    }
-                };
-                if waiting {
-                    next_ops.push(item);
-                    continue;
-                }
-                progressed = true;
-                self.run_pending_op(item);
-            }
-            if !progressed {
-                for item in next_ops {
-                    self.run_pending_op(item);
-                }
-                break;
-            }
-            remaining_ops = next_ops;
-        }
-        self.resolving_pending_ops = false;
-
-        let pending_caps = std::mem::take(&mut self.pending_capture_checks);
-        for (ty, span) in pending_caps {
-            let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
-            if !matches!(inner, InfType::Scalar(_) | InfType::Var(_) | InfType::Error) {
-                self.error(
-                    span,
-                    format!(
-                        "cannot capture value of type `{}` inside a query expression (only scalars and `Maybe<scalar>` may be captured as values)",
-                        self.tctx.fmt(&ty)
-                    ),
-                );
-            }
-        }
-
-        let pending_bool3 = std::mem::take(&mut self.pending_bool3_checks);
-        for (ty, span, prefix) in pending_bool3 {
-            let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
-            if !matches!(inner, InfType::Scalar(ref s) if s.as_str() == "bool")
-                && !matches!(inner, InfType::Error)
-                && self.tctx.unify(&inner, &InfType::bool()).is_err()
-            {
-                self.error(span, format!("{prefix}, found `{}`", self.tctx.fmt(&ty)));
-            }
-        }
+        self.drain_pending_checks();
 
         // Pass 4: finalize all encoded type variables across the module.
         for (sfn, (ret_ty, span)) in functions.iter_mut().zip(fn_ret_tys.iter()) {
@@ -2041,16 +1911,14 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             }
             self.finalize_block(&mut sm.body, *span);
 
-            // Verify modify returns `mod int` or a concrete `mod rel R`.
+            // Verify modify returns `mod int` or a concrete `mod rel R`, `mod First<R>`, or `mod One<R>`.
             if self.errors.len() == initial_errors {
                 let valid = match &sm.return_type {
-                    Type::Mod(inner) => match inner.as_ref() {
-                        t if t.is_int() => true,
-                        Type::Rel(rel_inner) => {
-                            matches!(rel_inner.as_ref(), Type::Record(_))
-                                && !rel_inner.has_type_params()
+                    Type::Mod(inner) => match inner.row_cardinality_and_type() {
+                        Some((_, row_ty)) => {
+                            matches!(row_ty, Type::Record(_)) && !row_ty.has_type_params()
                         }
-                        _ => false,
+                        None => inner.is_int(),
                     },
                     _ => false,
                 };
@@ -2058,7 +1926,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     self.error(
                         *span,
                         format!(
-                            "modify `{}` must return `mod int` or a concrete `mod rel {{...}}`, found `{}`",
+                            "modify `{}` must return `mod int` or a concrete `mod rel {{...}}`, `mod First<{{...}}>`, or `mod One<{{...}}>`, found `{}`",
                             sm.name, sm.return_type
                         ),
                     );
@@ -2925,6 +2793,31 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
 
     // ---- Type resolution ----
 
+    fn infer_static_type_expr(&mut self, expr: &ast::Expr) -> InfType {
+        // Static evaluation only; snapshot and discard any temporary captures, locals, or lock flags.
+        let saved_caps = self.fn_captures.clone();
+        let saved_uses_lock = self.current_query_uses_lock;
+        let saved_locals_len = self.current_locals.len();
+        let (_, ty) = self.check_expr(expr, None);
+        self.fn_captures = saved_caps;
+        self.current_query_uses_lock = saved_uses_lock;
+        self.current_locals.truncate(saved_locals_len);
+        self.tctx.deep_resolve(&ty)
+    }
+
+    fn suppress_pending_mod_noop_var(&mut self, ty: &InfType, expr_span: Span) {
+        // `TypeCtx::unify` short-circuits `InfType::Error` without binding `Var`, so remove
+        // matching deferred `mod::noop` checks inside `expr_span` to avoid duplicate diagnostics.
+        if let InfType::Mod(inner) = ty
+            && let InfType::Var(vid) = self.tctx.resolve(inner)
+        {
+            self.pending_mod_noop_checks.retain(|(p_inner, p_span)| {
+                let in_expr = p_span.start >= expr_span.start && p_span.end <= expr_span.end;
+                !in_expr || !matches!(self.tctx.resolve(p_inner), InfType::Var(pid) if pid == vid)
+            });
+        }
+    }
+
     fn resolve_type_expr(&mut self, te: &ast::TypeExpr) -> InfType {
         match &te.kind {
             ast::TypeExprKind::Unit => InfType::Unit,
@@ -2973,17 +2866,60 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
             }
             ast::TypeExprKind::Typeof(expr) => {
-                // Static evaluation only; snapshot and discard any temporary locals/captures.
-                let (_, ty) = self.check_expr(expr, None);
-                let resolved = self.tctx.deep_resolve(&ty);
+                let resolved = self.infer_static_type_expr(expr);
                 if self.tctx.to_core(&resolved).is_err() && !matches!(resolved, InfType::Error) {
                     self.error(
                         te.span,
                         format!("cannot determine unambiguous type in `typeof(...)`: `{}`", self.tctx.fmt(&resolved)),
                     );
+                    self.suppress_pending_mod_noop_var(&resolved, expr.span);
                     InfType::Error
                 } else {
                     resolved
+                }
+            }
+            ast::TypeExprKind::Rowof(expr) => {
+                // ASKHUMAN: Should fn/query/modify/lambda return types be able to reference earlier
+                // parameters inside `rowof(param)` / `typeof(param)`? Both currently share `typeof`'s
+                // existing signature scoping where parameters are only bound inside the body.
+                let resolved = self.infer_static_type_expr(expr);
+                let inner = match &resolved {
+                    InfType::Error => return InfType::Error,
+                    InfType::Rel(r) | InfType::First(r) | InfType::One(r) => Some(r.as_ref()),
+                    InfType::Mod(m) => match m.as_ref() {
+                        InfType::Error => return InfType::Error,
+                        InfType::Rel(r) | InfType::First(r) | InfType::One(r) => Some(r.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match inner {
+                    Some(r) => {
+                        let row = self.tctx.deep_resolve(r);
+                        if self.tctx.to_core(&row).is_err() && !matches!(row, InfType::Error) {
+                            self.error(
+                                te.span,
+                                format!(
+                                    "cannot determine unambiguous row type in `rowof(...)`: `{}`",
+                                    self.tctx.fmt(&row)
+                                ),
+                            );
+                            InfType::Error
+                        } else {
+                            row
+                        }
+                    }
+                    None => {
+                        self.error(
+                            te.span,
+                            format!(
+                                "`rowof(...)` expects an expression of type `rel`, `First`, `One`, `mod rel`, `mod First`, or `mod One`, found `{}`",
+                                self.tctx.fmt(&resolved)
+                            ),
+                        );
+                        self.suppress_pending_mod_noop_var(&resolved, expr.span);
+                        InfType::Error
+                    }
                 }
             }
             ast::TypeExprKind::Record(fields) => {
@@ -3599,6 +3535,163 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         v
     }
 
+    fn drain_pending_checks(&mut self) {
+        // Resolve deferred tuple indexing before deferred record field accesses (e.g. `x.0.id`).
+        let pending_tuples = std::mem::take(&mut self.pending_tuple_checks);
+        for (tuple_ty, index, ispan, elem_ty) in pending_tuples {
+            let resolved = self.tctx.deep_resolve(&tuple_ty);
+            match resolved {
+                InfType::Tuple(ts) if index < ts.len() => {
+                    if let Err(msg) = self.tctx.unify(&elem_ty, &ts[index]) {
+                        self.error(ispan, msg);
+                    }
+                }
+                InfType::Tuple(_) => {
+                    self.error(
+                        ispan,
+                        format!(
+                            "invalid tuple index {index} on `{}`",
+                            self.tctx.fmt(&tuple_ty)
+                        ),
+                    );
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+                InfType::Var(_) => {
+                    self.error(
+                        ispan,
+                        format!(
+                            "cannot infer tuple type for index `.{index}`; add a type annotation on the callback parameter"
+                        ),
+                    );
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+                InfType::Error => {
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+                _ => {
+                    self.error(
+                        ispan,
+                        "tuple indexing inside a query expression requires a tuple row parameter or captured script tuple",
+                    );
+                    let _ = self.tctx.unify(&elem_ty, &InfType::Error);
+                }
+            }
+        }
+
+        // Resolve deferred record field accesses now that call sites have unified callback params.
+        let pending = std::mem::take(&mut self.pending_field_checks);
+        for (row_ty, field, field_ty) in pending {
+            let resolved = self.tctx.deep_resolve(&row_ty);
+            match resolved {
+                InfType::Record(fs) => match fs.get(&field.node) {
+                    Some(actual) => {
+                        if let Err(msg) = self.tctx.unify(&field_ty, actual) {
+                            self.error(field.span, msg);
+                        }
+                    }
+                    None => {
+                        self.error(field.span, format!("unknown field `{}` on record", field.node));
+                        let _ = self.tctx.unify(&field_ty, &InfType::Error);
+                    }
+                },
+                InfType::Var(_) => {
+                    self.error(
+                        field.span,
+                        format!(
+                            "cannot infer record type for field access `.{}`; add a type annotation on the callback parameter",
+                            field.node
+                        ),
+                    );
+                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
+                }
+                InfType::Error => {
+                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
+                }
+                other => {
+                    self.error(
+                        field.span,
+                        format!("field access `.{}` requires a record, found `{}`", field.node, self.tctx.fmt(&other)),
+                    );
+                    let _ = self.tctx.unify(&field_ty, &InfType::Error);
+                }
+            }
+        }
+
+        // Re-check deferred unary/binary/`in` operator constraints in insertion order,
+        // repeating while any deferred field/op variable resolves.
+        self.resolving_pending_ops = true;
+        let mut remaining_ops = std::mem::take(&mut self.pending_op_checks);
+        while !remaining_ops.is_empty() {
+            let mut next_ops = Vec::new();
+            let mut progressed = false;
+            for item in remaining_ops {
+                let waiting = match &item {
+                    PendingOp::Un { operand, .. } => self.is_deferred_var(operand),
+                    PendingOp::Bin { left, right, .. } => {
+                        self.is_deferred_var(left) || self.is_deferred_var(right)
+                    }
+                    PendingOp::In { lhs, elem, .. } => {
+                        self.is_deferred_var(lhs) || self.is_deferred_var(elem)
+                    }
+                    PendingOp::Cast { src, .. } => self.is_deferred_var(src),
+                    PendingOp::HostCall { args, .. } => {
+                        args.iter().any(|(ty, _)| self.is_deferred_var(ty))
+                    }
+                };
+                if waiting {
+                    next_ops.push(item);
+                    continue;
+                }
+                progressed = true;
+                self.run_pending_op(item);
+            }
+            if !progressed {
+                for item in next_ops {
+                    self.run_pending_op(item);
+                }
+                break;
+            }
+            remaining_ops = next_ops;
+        }
+        self.resolving_pending_ops = false;
+
+        // Re-check deferred equality constraints once all operator and field variables have settled.
+        self.resolving_pending_eqs = true;
+        let pending_eqs = std::mem::take(&mut self.pending_eq_checks);
+        for (op, ty, in_qexpr, span) in pending_eqs {
+            self.check_equality_type(op, &ty, in_qexpr, span);
+        }
+        self.resolving_pending_eqs = false;
+
+        let pending_caps = std::mem::take(&mut self.pending_capture_checks);
+        for (ty, span) in pending_caps {
+            let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
+            if !matches!(inner, InfType::Scalar(_) | InfType::Var(_) | InfType::Error) {
+                self.error(
+                    span,
+                    format!(
+                        "cannot capture value of type `{}` inside a query expression (only scalars and `Maybe<scalar>` may be captured as values)",
+                        self.tctx.fmt(&ty)
+                    ),
+                );
+            }
+        }
+
+        let pending_bool3 = std::mem::take(&mut self.pending_bool3_checks);
+        for (ty, span, prefix) in pending_bool3 {
+            let (_, inner) = unwrap_inf_maybe(&mut self.tctx, &ty);
+            if !matches!(inner, InfType::Scalar(ref s) if s.as_str() == "bool")
+                && !matches!(inner, InfType::Error)
+                && self.tctx.unify(&inner, &InfType::bool()).is_err()
+            {
+                self.error(span, format!("{prefix}, found `{}`", self.tctx.fmt(&ty)));
+            }
+        }
+
+        self.check_pending_mod_noops();
+        self.deferred_field_vars.clear();
+    }
+
     fn run_pending_op(&mut self, item: PendingOp) {
         match item {
             PendingOp::Un {
@@ -3626,6 +3719,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 left,
                 right,
                 ret,
+                in_qexpr,
                 span,
             } => {
                 let (_, li) = unwrap_inf_maybe(&mut self.tctx, &left);
@@ -3636,7 +3730,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     } else if matches!(li, InfType::Var(_)) && matches!(ri, InfType::Var(_)) {
                         InfType::Error
                     } else {
-                        self.check_binop(op, &left, &right, span)
+                        self.check_binop(op, &left, &right, span, in_qexpr)
                     };
                     if let Err(msg) = self.tctx.unify(&ret, &out) {
                         self.error(span, msg);
@@ -3644,7 +3738,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 } else if !matches!(li, InfType::Var(_) | InfType::Error)
                     && !matches!(ri, InfType::Var(_) | InfType::Error)
                 {
-                    let _ = self.check_binop(op, &li, &ri, span);
+                    let _ = self.check_binop(op, &li, &ri, span, in_qexpr);
                 }
             }
             PendingOp::In {
@@ -4618,6 +4712,11 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 };
                 self.make_expr(ExprIrKind::Literal(lit.clone()), ty, span)
             }
+            ast::ExprKind::ModNoop => {
+                let inner = self.tctx.fresh_var();
+                self.pending_mod_noop_checks.push((inner.clone(), span));
+                self.make_expr(ExprIrKind::ModNoop, InfType::mod_ty(inner), span)
+            }
             ast::ExprKind::Path(path) => {
                 if !path.is_single() {
                     if path.segments.len() == 2 && path.segments[0].node == "schema" {
@@ -4861,12 +4960,20 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 });
                 let mut map = BTreeMap::new();
                 let mut inits = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
+                for f in fields {
+                    let k = &f.name;
                     if map.contains_key(&k.node) {
                         self.error(k.span, format!("duplicate field `{}` in record literal", k.node));
                     }
                     let exp_v = exp_fields.as_ref().and_then(|fs| fs.get(&k.node));
-                    let (vir, mut vty) = self.check_expr(v, exp_v);
+                    let val_expr = match &f.value {
+                        Some(v) => v.clone(),
+                        None => ast::Expr {
+                            kind: ast::ExprKind::Path(ast::TypePath::single(k.clone())),
+                            span: k.span,
+                        },
+                    };
+                    let (vir, mut vty) = self.check_expr(&val_expr, exp_v);
                     if let Some(ev) = exp_v
                         && self.tctx.coerce(&vty, ev).is_ok()
                     {
@@ -5146,8 +5253,14 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             }
             ast::ExprKind::Binary { op, left, right } => {
                 let (lir, lty) = self.check_expr(left, None);
-                let (rir, rty) = self.check_expr(right, None);
-                let out_ty = self.check_binop(*op, &lty, &rty, span);
+                let rhs_exp = if self.in_test && op.is_equality() {
+                    let resolved = self.tctx.deep_resolve(&lty);
+                    inf_type_contains_materialized(&resolved).then_some(resolved)
+                } else {
+                    None
+                };
+                let (rir, rty) = self.check_expr(right, rhs_exp.as_ref());
+                let out_ty = self.check_binop(*op, &lty, &rty, span, false);
                 self.make_expr(
                     ExprIrKind::Binary {
                         op: *op,
@@ -5207,7 +5320,22 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         (p, r)
                     }
                     other => {
-                        self.error(callee.span, format!("cannot call value of type `{}`", self.tctx.fmt(&other)));
+                        if matches!(cir.kind, ExprIrKind::ModNoop) {
+                            self.error(
+                                callee.span,
+                                "cannot call `mod::noop` (it is a value, not a function)",
+                            );
+                            if let InfType::Mod(ref inner) = other
+                                && matches!(self.tctx.resolve(inner), InfType::Var(_))
+                            {
+                                let _ = self.tctx.unify(inner, &InfType::Error);
+                            }
+                        } else {
+                            self.error(
+                                callee.span,
+                                format!("cannot call value of type `{}`", self.tctx.fmt(&other)),
+                            );
+                        }
                         (InfType::Error, InfType::Error)
                     }
                 };
@@ -5976,7 +6104,14 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         }
     }
 
-    fn check_binop(&mut self, op: BinOp, left: &InfType, right: &InfType, span: Span) -> InfType {
+    fn check_binop(
+        &mut self,
+        op: BinOp,
+        left: &InfType,
+        right: &InfType,
+        span: Span,
+        in_qexpr: bool,
+    ) -> InfType {
         let l = self.tctx.resolve(left);
         let r = self.tctx.resolve(right);
         if matches!(l, InfType::Error) || matches!(r, InfType::Error) {
@@ -5992,6 +6127,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 left: l,
                 right: r,
                 ret: Some(ret.clone()),
+                in_qexpr,
                 span,
             });
             return ret;
@@ -6065,30 +6201,33 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 );
                 return InfType::Error;
             }
-            let s = self.tctx.resolve(&li);
-            if let InfType::Scalar(sc) = &s {
-                if op.is_equality() && !self.dialect.is_equatable(sc) {
-                    self.error(span, format!("type `{sc}` does not support equality `{op}`"));
-                } else if op.is_ordering() && !self.dialect.is_orderable(sc) {
-                    self.error(span, format!("type `{sc}` is not orderable with `{op}`"));
-                }
-            } else if matches!(s, InfType::Var(_)) {
-                if !self.resolving_pending_ops {
-                    self.pending_op_checks.push(PendingOp::Bin {
-                        op,
-                        left: li.clone(),
-                        right: ri.clone(),
-                        ret: None,
+            if op.is_equality() {
+                self.check_equality_type(op, &li, in_qexpr, span);
+            } else {
+                let s = self.tctx.resolve(&li);
+                if let InfType::Scalar(sc) = &s {
+                    if op.is_ordering() && !self.dialect.is_orderable(sc) {
+                        self.error(span, format!("type `{sc}` is not orderable with `{op}`"));
+                    }
+                } else if matches!(s, InfType::Var(_)) {
+                    if !self.resolving_pending_ops {
+                        self.pending_op_checks.push(PendingOp::Bin {
+                            op,
+                            left: li.clone(),
+                            right: ri.clone(),
+                            ret: None,
+                            in_qexpr,
+                            span,
+                        });
+                    }
+                } else if matches!(s, InfType::Ptr(_)) && op.is_ordering() {
+                    self.error(span, format!("pointers do not support ordering `{op}`"));
+                } else if op.is_ordering() && !matches!(s, InfType::Error | InfType::TypeParam { .. }) {
+                    self.error(
                         span,
-                    });
+                        format!("type `{}` does not support ordering `{op}`", self.tctx.fmt(&s)),
+                    );
                 }
-            } else if matches!(s, InfType::Ptr(_)) && op.is_ordering() {
-                self.error(span, format!("pointers do not support ordering `{op}`"));
-            } else if op.is_ordering() && !matches!(s, InfType::Error | InfType::TypeParam { .. }) {
-                self.error(
-                    span,
-                    format!("type `{}` does not support ordering `{op}`", self.tctx.fmt(&s)),
-                );
             }
             InfType::bool()
         } else if op.is_arithmetic() {
@@ -6116,6 +6255,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                             left: li.clone(),
                             right: ri.clone(),
                             ret: None,
+                            in_qexpr,
                             span,
                         });
                     }
@@ -6141,6 +6281,262 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             InfType::maybe(base_ret)
         } else {
             base_ret
+        }
+    }
+
+    fn check_equality_type(&mut self, op: BinOp, ty: &InfType, in_qexpr: bool, span: Span) {
+        let (_, inner) = unwrap_inf_maybe(&mut self.tctx, ty);
+        let resolved = self.tctx.deep_resolve(&inner);
+        if in_qexpr {
+            match &resolved {
+                InfType::Error => {}
+                InfType::Var(_) => {
+                    if !self.resolving_pending_eqs {
+                        self.pending_eq_checks.push((op, resolved, true, span));
+                    }
+                }
+                InfType::Scalar(sc) => {
+                    if !self.dialect.is_equatable(sc) {
+                        self.error(span, format!("type `{sc}` does not support equality `{op}`"));
+                    }
+                }
+                other => {
+                    self.error(
+                        span,
+                        format!(
+                            "query-phase equality `{op}` requires a scalar type, found `{}`",
+                            self.tctx.fmt(other)
+                        ),
+                    );
+                }
+            }
+            return;
+        }
+        let mut visited = Vec::new();
+        let mut path = Vec::new();
+        match self.check_script_equatable(&resolved, false, &mut visited, &mut path, 0) {
+            EqCheck::Ok => {}
+            EqCheck::Pending => {
+                if !self.resolving_pending_eqs {
+                    self.pending_eq_checks.push((op, resolved, false, span));
+                }
+            }
+            EqCheck::Err(reason) => {
+                let root_fmt = self.tctx.fmt(&resolved);
+                if reason.is_empty() {
+                    self.error(span, format!("type `{root_fmt}` does not support equality `{op}`"));
+                } else {
+                    self.error(
+                        span,
+                        format!("type `{root_fmt}` does not support equality `{op}`: {reason}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Recursively checks whether a resolved script-phase type supports structural `==` / `!=`.
+    /// Outer `Maybe` lifting is handled by the caller; nested `Maybe<T>` compares with 2-valued
+    /// equality (`unknown == unknown` is `true`). Pointers compare by identity without
+    /// dereferencing their pointee.
+    fn check_script_equatable(
+        &mut self,
+        ty: &InfType,
+        is_mat: bool,
+        visited: &mut Vec<EqVisitKey>,
+        path: &mut Vec<String>,
+        depth: usize,
+    ) -> EqCheck {
+        match ty {
+            InfType::Error | InfType::Unit | InfType::Ptr(_) => EqCheck::Ok,
+            InfType::Var(_) => EqCheck::Pending,
+            InfType::Scalar(sc) => {
+                if self.dialect.is_equatable(sc) {
+                    EqCheck::Ok
+                } else {
+                    EqCheck::Err(format_non_eq(path, &format!("`{sc}`")))
+                }
+            }
+            InfType::Maybe(inner) => {
+                self.check_script_equatable(inner, is_mat, visited, path, depth)
+            }
+            InfType::Materialized(inner) => {
+                self.check_script_equatable(inner, true, visited, path, depth)
+            }
+            InfType::List(inner) => {
+                path.push("list element".to_string());
+                let res = self.check_script_equatable(inner, is_mat, visited, path, depth);
+                path.pop();
+                res
+            }
+            InfType::Tuple(ts) => {
+                let mut saw_pending = false;
+                for (i, t) in ts.iter().enumerate() {
+                    path.push(format!("tuple element `{i}`"));
+                    let res = self.check_script_equatable(t, is_mat, visited, path, depth);
+                    path.pop();
+                    match res {
+                        EqCheck::Ok => {}
+                        EqCheck::Pending => saw_pending = true,
+                        EqCheck::Err(msg) => return EqCheck::Err(msg),
+                    }
+                }
+                if saw_pending { EqCheck::Pending } else { EqCheck::Ok }
+            }
+            InfType::Record(fields) => {
+                let mut saw_pending = false;
+                for (name, fty) in fields {
+                    path.push(format!("field `{name}`"));
+                    let res = self.check_script_equatable(fty, is_mat, visited, path, depth);
+                    path.pop();
+                    match res {
+                        EqCheck::Ok => {}
+                        EqCheck::Pending => saw_pending = true,
+                        EqCheck::Err(msg) => return EqCheck::Err(msg),
+                    }
+                }
+                if saw_pending { EqCheck::Pending } else { EqCheck::Ok }
+            }
+            InfType::Struct { id, args, .. } => {
+                if depth >= MAX_EQ_CHECK_DEPTH {
+                    return EqCheck::Err(
+                        "type nesting depth limit exceeded while checking equality".to_string(),
+                    );
+                }
+                let key = EqVisitKey {
+                    is_enum: false,
+                    id: id.0,
+                    is_mat,
+                    args: args.clone(),
+                };
+                if visited.contains(&key) {
+                    return EqCheck::Ok;
+                }
+                visited.push(key);
+                self.ensure_struct_def(*id);
+                let Some(def) = self.structs.get(id).cloned() else {
+                    return EqCheck::Ok;
+                };
+                if def.type_params.len() != args.len() {
+                    return EqCheck::Ok;
+                }
+                let mut saw_pending = false;
+                for f in &def.fields {
+                    let mut fty = InfType::from_core(&f.ty).substitute_params(args);
+                    if is_mat {
+                        fty = self.materialize_inf_type(fty);
+                    }
+                    path.push(format!("field `{}`", f.name));
+                    let res = self.check_script_equatable(&fty, is_mat, visited, path, depth + 1);
+                    path.pop();
+                    match res {
+                        EqCheck::Ok => {}
+                        EqCheck::Pending => saw_pending = true,
+                        EqCheck::Err(msg) => return EqCheck::Err(msg),
+                    }
+                }
+                if saw_pending { EqCheck::Pending } else { EqCheck::Ok }
+            }
+            InfType::Enum { id, args, .. } => {
+                if depth >= MAX_EQ_CHECK_DEPTH {
+                    return EqCheck::Err(
+                        "type nesting depth limit exceeded while checking equality".to_string(),
+                    );
+                }
+                let key = EqVisitKey {
+                    is_enum: true,
+                    id: id.0,
+                    is_mat,
+                    args: args.clone(),
+                };
+                if visited.contains(&key) {
+                    return EqCheck::Ok;
+                }
+                visited.push(key);
+                self.ensure_enum_def(*id);
+                let Some(def) = self.enums.get(id).cloned() else {
+                    return EqCheck::Ok;
+                };
+                if def.type_params.len() != args.len() {
+                    return EqCheck::Ok;
+                }
+                let mut saw_pending = false;
+                for v in &def.variants {
+                    match &v.kind {
+                        EnumVariantKind::Unit => {}
+                        EnumVariantKind::Tuple(ts) => {
+                            for (i, t) in ts.iter().enumerate() {
+                                let mut fty = InfType::from_core(t).substitute_params(args);
+                                if is_mat {
+                                    fty = self.materialize_inf_type(fty);
+                                }
+                                let seg = if ts.len() == 1 {
+                                    format!("variant `{}`", v.name)
+                                } else {
+                                    format!("variant `{}` element `{i}`", v.name)
+                                };
+                                path.push(seg);
+                                let res = self.check_script_equatable(
+                                    &fty,
+                                    is_mat,
+                                    visited,
+                                    path,
+                                    depth + 1,
+                                );
+                                path.pop();
+                                match res {
+                                    EqCheck::Ok => {}
+                                    EqCheck::Pending => saw_pending = true,
+                                    EqCheck::Err(msg) => return EqCheck::Err(msg),
+                                }
+                            }
+                        }
+                        EnumVariantKind::Struct(fs) => {
+                            for f in fs {
+                                let mut fty = InfType::from_core(&f.ty).substitute_params(args);
+                                if is_mat {
+                                    fty = self.materialize_inf_type(fty);
+                                }
+                                path.push(format!("variant `{}` field `{}`", v.name, f.name));
+                                let res = self.check_script_equatable(
+                                    &fty,
+                                    is_mat,
+                                    visited,
+                                    path,
+                                    depth + 1,
+                                );
+                                path.pop();
+                                match res {
+                                    EqCheck::Ok => {}
+                                    EqCheck::Pending => saw_pending = true,
+                                    EqCheck::Err(msg) => return EqCheck::Err(msg),
+                                }
+                            }
+                        }
+                    }
+                }
+                if saw_pending { EqCheck::Pending } else { EqCheck::Ok }
+            }
+            InfType::TypeParam { name, .. } => {
+                if path.is_empty() {
+                    EqCheck::Err(format!(
+                        "generic type parameter `{name}` has no equality constraint"
+                    ))
+                } else {
+                    EqCheck::Err(format_non_eq(
+                        path,
+                        &format!("`{name}` (generic type parameter)"),
+                    ))
+                }
+            }
+            InfType::Rel(_)
+            | InfType::First(_)
+            | InfType::One(_)
+            | InfType::Mod(_)
+            | InfType::Fn { .. }
+            | InfType::Callback { .. } => {
+                EqCheck::Err(format_non_eq(path, &format!("`{}`", self.tctx.fmt(ty))))
+            }
         }
     }
 
@@ -6544,6 +6940,13 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                                     };
                                     (field.clone(), q, field.span)
                                 }
+                                ast::RecordLitItem::BareShorthand(ident) => {
+                                    let q = QExpr {
+                                        kind: QExprKind::Ident(ident.clone()),
+                                        span: ident.span,
+                                    };
+                                    (ident.clone(), q, ident.span)
+                                }
                             };
                             if !seen.insert(col_ident.node.clone()) {
                                 self.error(
@@ -6581,98 +6984,101 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     ast::InsertSource::Expr(rel_expr) => {
                         let (rir, rty) = self.check_expr(rel_expr, None);
                         let resolved_rty = self.tctx.deep_resolve(&rty);
-                        if let InfType::List(elem) = resolved_rty {
-                            let elem_r = self.tctx.deep_resolve(&elem);
-                            let mut columns = Vec::new();
-                            match elem_r {
-                                InfType::Struct { id, name, args } => {
-                                    if let Some(def) = self.structs.get(&id).cloned() {
-                                        if def.fields.is_empty() {
-                                            self.error(
-                                                rel_expr.span,
-                                                format!(
-                                                    "bulk `insert` requires a struct with at least one field (struct `{name}` is empty)"
-                                                ),
-                                            );
-                                        }
-                                        for f in &def.fields {
-                                            let src_ty = InfType::from_core(&f.ty)
-                                                .substitute_params(&args);
-                                            match row_fields.get(&f.name) {
-                                                Some(dst_ty) => {
-                                                    if let Err(msg) =
-                                                        self.tctx.coerce(&src_ty, dst_ty)
-                                                    {
-                                                        self.error(
-                                                            rel_expr.span,
-                                                            format!(
-                                                                "insert column `{}`: {msg}",
-                                                                f.name
-                                                            ),
-                                                        );
-                                                    }
-                                                    let enc =
-                                                        self.encode_type(dst_ty, rel_expr.span);
-                                                    columns.push((f.name.clone(), enc));
-                                                }
-                                                None => {
+                        match resolved_rty {
+                            InfType::List(elem) => {
+                                let elem_r = self.tctx.deep_resolve(&elem);
+                                let columns = match elem_r {
+                                    InfType::Struct { id, name, args } => self
+                                        .check_insert_struct_columns(
+                                            id,
+                                            &name,
+                                            &args,
+                                            &row_fields,
+                                            rel_expr.span,
+                                            "bulk `insert`",
+                                        ),
+                                    InfType::Var(_) => {
+                                        self.error(
+                                            rel_expr.span,
+                                            "cannot infer element struct type for bulk `insert`; add a type annotation",
+                                        );
+                                        Vec::new()
+                                    }
+                                    InfType::Error => Vec::new(),
+                                    other => {
+                                        self.error(
+                                            rel_expr.span,
+                                            format!(
+                                                "bulk `insert` expects `List<Struct>`, found `List<{}>`",
+                                                self.tctx.fmt(&other)
+                                            ),
+                                        );
+                                        Vec::new()
+                                    }
+                                };
+                                InsertSourceIr::List {
+                                    expr: Box::new(rir),
+                                    columns,
+                                }
+                            }
+                            InfType::Struct { id, name, args } => {
+                                let columns = self.check_insert_struct_columns(
+                                    id,
+                                    &name,
+                                    &args,
+                                    &row_fields,
+                                    rel_expr.span,
+                                    "`insert`",
+                                );
+                                InsertSourceIr::Struct {
+                                    expr: Box::new(rir),
+                                    columns,
+                                }
+                            }
+                            InfType::Rel(_) => {
+                                if let Some(src_fields) =
+                                    self.expect_rel_record(&resolved_rty, rel_expr.span, "insert")
+                                {
+                                    for (col, src_ty) in &src_fields {
+                                        match row_fields.get(col) {
+                                            Some(dst_ty) => {
+                                                if let Err(msg) = self.tctx.coerce(src_ty, dst_ty) {
                                                     self.error(
                                                         rel_expr.span,
-                                                        format!(
-                                                            "unknown column `{}` in `insert`",
-                                                            f.name
-                                                        ),
+                                                        format!("insert column `{col}`: {msg}"),
                                                     );
                                                 }
                                             }
-                                        }
-                                    }
-                                }
-                                InfType::Var(_) => {
-                                    self.error(
-                                        rel_expr.span,
-                                        "cannot infer element struct type for bulk `insert`; add a type annotation",
-                                    );
-                                }
-                                InfType::Error => {}
-                                other => {
-                                    self.error(
-                                        rel_expr.span,
-                                        format!(
-                                            "bulk `insert` expects `List<Struct>`, found `List<{}>`",
-                                            self.tctx.fmt(&other)
-                                        ),
-                                    );
-                                }
-                            }
-                            InsertSourceIr::List {
-                                expr: Box::new(rir),
-                                columns,
-                            }
-                        } else {
-                            if let Some(src_fields) =
-                                self.expect_rel_record(&rty, rel_expr.span, "insert")
-                            {
-                                for (col, src_ty) in &src_fields {
-                                    match row_fields.get(col) {
-                                        Some(dst_ty) => {
-                                            if let Err(msg) = self.tctx.coerce(src_ty, dst_ty) {
+                                            None => {
                                                 self.error(
                                                     rel_expr.span,
-                                                    format!("insert column `{col}`: {msg}"),
+                                                    format!("unknown column `{col}` in `insert`"),
                                                 );
                                             }
                                         }
-                                        None => {
-                                            self.error(
-                                                rel_expr.span,
-                                                format!("unknown column `{col}` in `insert`"),
-                                            );
-                                        }
                                     }
                                 }
+                                InsertSourceIr::Rel(Box::new(rir))
                             }
-                            InsertSourceIr::Rel(Box::new(rir))
+                            InfType::Var(_) => {
+                                self.error(
+                                    rel_expr.span,
+                                    "cannot infer argument type for `insert`; add a type annotation",
+                                );
+                                let _ = self.tctx.unify(&resolved_rty, &InfType::Error);
+                                InsertSourceIr::Rel(Box::new(rir))
+                            }
+                            InfType::Error => InsertSourceIr::Rel(Box::new(rir)),
+                            other => {
+                                self.error(
+                                    rel_expr.span,
+                                    format!(
+                                        "`.insert(...)` expects a record literal, `struct`, `List<struct>`, or `rel R`, found `{}`",
+                                        self.tctx.fmt(&other)
+                                    ),
+                                );
+                                InsertSourceIr::Rel(Box::new(rir))
+                            }
                         }
                     }
                 };
@@ -6698,14 +7104,40 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     );
                 }
                 let resolved_b = self.tctx.deep_resolve(&bty);
+                if matches!(bir.kind, ExprIrKind::ModNoop) {
+                    self.error(span, "cannot call `.on_conflict(...)` on `mod::noop`");
+                    if let InfType::Mod(ref inner) = resolved_b
+                        && matches!(inner.as_ref(), InfType::Var(_))
+                    {
+                        let _ = self.tctx.unify(inner, &InfType::Error);
+                    }
+                    return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                }
                 match &resolved_b {
                     InfType::Mod(inner)
                         if matches!(inner.as_ref(), InfType::Scalar(s) if s.0 == "int") => {}
-                    InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Rel(_)) => {
+                    InfType::Mod(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            InfType::Rel(_) | InfType::First(_) | InfType::One(_)
+                        ) =>
+                    {
                         self.error(
                             span,
                             "`on_conflict` must be called before `returning` on an `insert`",
                         );
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Var(_)) => {
+                        self.error(
+                            base.span,
+                            "`on_conflict` requires a `mod int` `insert` receiver (cannot be called on an unconstrained `mod::noop`)",
+                        );
+                        let _ = self.tctx.unify(inner, &InfType::Error);
                         return self.make_expr(
                             ExprIrKind::Literal(Literal::Unit),
                             InfType::Error,
@@ -7085,33 +7517,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         span,
                     )
                 }
-                "first" => {
-                    let Some(row_ty) = self.expect_rel_any(&bty, base.span, "first") else {
-                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
-                    };
-                    if !args.is_empty() {
-                        self.error(span, format!("`first` expects 0 arguments, found {}", args.len()));
-                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
-                    }
-                    self.make_expr(
-                        ExprIrKind::First(Box::new(bir)),
-                        InfType::first(row_ty),
-                        span,
-                    )
-                }
-                "one" => {
-                    let Some(row_ty) = self.expect_rel_any(&bty, base.span, "one") else {
-                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
-                    };
-                    if !args.is_empty() {
-                        self.error(span, format!("`one` expects 0 arguments, found {}", args.len()));
-                        return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
-                    }
-                    self.make_expr(
-                        ExprIrKind::One(Box::new(bir)),
-                        InfType::one(row_ty),
-                        span,
-                    )
+                op_name @ ("first" | "one") => {
+                    self.check_row_cardinality_op(bir, &bty, base.span, args, span, op_name)
                 }
                 op_name @ ("lock_for_update" | "lock_for_share") => {
                     let mode = if op_name == "lock_for_update" {
@@ -7258,10 +7665,36 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                         return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                     }
                     let resolved_b = self.tctx.deep_resolve(&bty);
+                    if matches!(bir.kind, ExprIrKind::ModNoop) {
+                        self.error(span, "cannot call `.returning(...)` on `mod::noop`");
+                        if let InfType::Mod(ref inner) = resolved_b
+                            && matches!(inner.as_ref(), InfType::Var(_))
+                        {
+                            let _ = self.tctx.unify(inner, &InfType::Error);
+                        }
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
                     match &resolved_b {
                         InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Scalar(s) if s.0 == "int") => {}
-                        InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Rel(_)) => {
+                        InfType::Mod(inner)
+                            if matches!(
+                                inner.as_ref(),
+                                InfType::Rel(_) | InfType::First(_) | InfType::One(_)
+                            ) =>
+                        {
                             self.error(span, "cannot call `returning` more than once on a modification");
+                            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+                        }
+                        InfType::Mod(inner) if matches!(inner.as_ref(), InfType::Var(_)) => {
+                            self.error(
+                                base.span,
+                                "`returning` requires a `mod int` receiver with a known target table (cannot be called on an unconstrained `mod::noop`)",
+                            );
+                            let _ = self.tctx.unify(inner, &InfType::Error);
                             return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
                         }
                         InfType::Error => {
@@ -7309,6 +7742,225 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span)
                 }
             },
+        }
+    }
+
+    fn check_insert_struct_columns(
+        &mut self,
+        id: StructId,
+        name: &str,
+        args: &[InfType],
+        row_fields: &BTreeMap<String, InfType>,
+        span: Span,
+        label: &str,
+    ) -> Vec<(String, Type)> {
+        self.ensure_struct_def(id);
+        let mut columns = Vec::new();
+        if let Some(def) = self.structs.get(&id).cloned() {
+            if def.fields.is_empty() {
+                self.error(
+                    span,
+                    format!(
+                        "{label} requires a struct with at least one field (struct `{name}` is empty)"
+                    ),
+                );
+            }
+            for f in &def.fields {
+                let src_ty = InfType::from_core(&f.ty).substitute_params(args);
+                match row_fields.get(&f.name) {
+                    Some(dst_ty) => {
+                        if let Err(msg) = self.tctx.coerce(&src_ty, dst_ty) {
+                            self.error(span, format!("insert column `{}`: {msg}", f.name));
+                        }
+                        let enc = self.encode_type(dst_ty, span);
+                        columns.push((f.name.clone(), enc));
+                    }
+                    None => {
+                        self.error(span, format!("unknown column `{}` in `insert`", f.name));
+                    }
+                }
+            }
+        }
+        columns
+    }
+
+    fn check_row_cardinality_op(
+        &mut self,
+        bir: ExprIr,
+        bty: &InfType,
+        base_span: Span,
+        args: &[ast::Expr],
+        span: Span,
+        op_name: &str,
+    ) -> (ExprIr, InfType) {
+        let wrap_row = |row: InfType| {
+            if op_name == "first" {
+                InfType::first(row)
+            } else {
+                InfType::one(row)
+            }
+        };
+        let resolved_b = self.tctx.resolve(bty);
+        let out_ty = match resolved_b {
+            InfType::Rel(row_ty) => wrap_row(*row_ty),
+            InfType::First(_) | InfType::One(_) => {
+                self.error(
+                    base_span,
+                    format!(
+                        "cannot call `.{op_name}()` on `{}` (already a single-row query)",
+                        self.tctx.fmt(&resolved_b)
+                    ),
+                );
+                return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
+            InfType::Mod(inner) => {
+                let resolved_inner = self.tctx.resolve(&inner);
+                match resolved_inner {
+                    InfType::Rel(row_ty) => {
+                        if op_name == "one" && matches!(bir.kind, ExprIrKind::ModNoop) {
+                            self.error(
+                                span,
+                                "cannot call `.one()` on `mod::noop` because a no-op always yields 0 rows",
+                            );
+                            return self.make_expr(
+                                ExprIrKind::Literal(Literal::Unit),
+                                InfType::Error,
+                                span,
+                            );
+                        }
+                        InfType::mod_ty(wrap_row(*row_ty))
+                    }
+                    InfType::Scalar(ref s) if s.as_str() == "int" => {
+                        self.error(
+                            base_span,
+                            format!(
+                                "`.{op_name}()` on a modification requires `.returning(...)` first, found `mod int`"
+                            ),
+                        );
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    InfType::First(_) | InfType::One(_) => {
+                        self.error(
+                            base_span,
+                            format!(
+                                "cannot call `.{op_name}()` on `{}` (already a single-row modification)",
+                                self.tctx.fmt(&InfType::mod_ty(resolved_inner))
+                            ),
+                        );
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    InfType::Var(_) => {
+                        let msg = if matches!(bir.kind, ExprIrKind::ModNoop) {
+                            format!(
+                                "cannot call `.{op_name}()` on `mod::noop` without an explicit `mod rel {{ ... }}` type"
+                            )
+                        } else {
+                            format!(
+                                "cannot infer receiver type for `.{op_name}()`; add a `mod rel {{ ... }}` type annotation"
+                            )
+                        };
+                        self.error(base_span, msg);
+                        let _ = self.tctx.unify(&inner, &InfType::Error);
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    InfType::Error => {
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                    other => {
+                        self.error(
+                            base_span,
+                            format!(
+                                "`.{op_name}()` on a modification requires `mod rel R`, found `mod {}`",
+                                self.tctx.fmt(&other)
+                            ),
+                        );
+                        return self.make_expr(
+                            ExprIrKind::Literal(Literal::Unit),
+                            InfType::Error,
+                            span,
+                        );
+                    }
+                }
+            }
+            InfType::Error => {
+                return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
+            other => {
+                self.error(
+                    base_span,
+                    format!(
+                        "`.{op_name}(...)` requires a relation `rel R` or `mod rel R`, found `{}`",
+                        self.tctx.fmt(&other)
+                    ),
+                );
+                return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+            }
+        };
+        if !args.is_empty() {
+            self.error(
+                span,
+                format!("`{op_name}` expects 0 arguments, found {}", args.len()),
+            );
+            return self.make_expr(ExprIrKind::Literal(Literal::Unit), InfType::Error, span);
+        }
+        let kind = if op_name == "first" {
+            ExprIrKind::First(Box::new(bir))
+        } else {
+            ExprIrKind::One(Box::new(bir))
+        };
+        self.make_expr(kind, out_ty, span)
+    }
+
+    fn check_pending_mod_noops(&mut self) {
+        let pending = std::mem::take(&mut self.pending_mod_noop_checks);
+        for (inner, span) in pending {
+            let resolved = self.tctx.deep_resolve(&inner);
+            match &resolved {
+                InfType::Error => {}
+                InfType::Scalar(s) if s.as_str() == "int" => {}
+                InfType::Rel(_) | InfType::First(_) => {}
+                InfType::One(_) => {
+                    self.error(
+                        span,
+                        format!(
+                            "`mod::noop` cannot be used as `mod {}` because a no-op always yields 0 rows",
+                            self.tctx.fmt(&resolved)
+                        ),
+                    );
+                }
+                InfType::Var(_) => {
+                    self.error(
+                        span,
+                        "cannot infer type of `mod::noop`; add a type annotation (e.g. `mod int`, `mod rel { ... }`, or `mod First<{ ... }>`)",
+                    );
+                    let _ = self.tctx.unify(&inner, &InfType::Error);
+                }
+                _ => {
+                    self.error(
+                        span,
+                        format!(
+                            "`mod::noop` can only have type `mod int`, `mod rel S`, or `mod First<S>`, found `mod {}`",
+                            self.tctx.fmt(&resolved)
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -8046,14 +8698,20 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 }
             }
 
+            let non_inline_pred =
+                pred_expr.is_some_and(|pe| !matches!(pe.kind, ast::ExprKind::QueryCallback(_)));
             for k in r1.keys() {
                 if r2.contains_key(k) && !merged.contains_key(k) {
-                    self.error(
-                        span,
+                    let msg = if non_inline_pred {
+                        format!(
+                            "duplicate field `{k}` in `{op_name}`; automatic merging of overlapping same-name key columns only applies to inline `\\(l, r) -> ...` predicates; pass a 3rd projection callback `\\(l, r) -> {{ ... }}` or inline the predicate"
+                        )
+                    } else {
                         format!(
                             "duplicate field `{k}` in `{op_name}`; rename with `map`, pass a projection callback, or join directly on `r1.{k} == r2.{k}`"
-                        ),
-                    );
+                        )
+                    };
+                    self.error(span, msg);
                 }
             }
 
@@ -8819,7 +9477,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             QExprKind::Binary { op, left, right } => {
                 let (lir, lty) = self.check_qexpr(left, qctx, None);
                 let (rir, rty) = self.check_qexpr(right, qctx, None);
-                let out_ty = self.check_binop(*op, &lty, &rty, span);
+                let out_ty = self.check_binop(*op, &lty, &rty, span, true);
                 self.make_scalar(
                     ScalarIrKind::Binary {
                         op: *op,
@@ -8960,6 +9618,19 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                             self.check_column_type(&vty, synth.span);
                             fields.insert(field.node.clone(), vty);
                             irs.push((field.node.clone(), vir));
+                        }
+                        ast::RecordLitItem::BareShorthand(ident) => {
+                            if fields.contains_key(&ident.node) {
+                                self.error(ident.span, format!("duplicate field `{}` in record literal", ident.node));
+                            }
+                            let synth = QExpr {
+                                kind: QExprKind::Ident(ident.clone()),
+                                span: ident.span,
+                            };
+                            let (vir, vty) = self.check_qexpr(&synth, qctx, None);
+                            self.check_column_type(&vty, synth.span);
+                            fields.insert(ident.node.clone(), vty);
+                            irs.push((ident.node.clone(), vir));
                         }
                     }
                 }
@@ -9714,6 +10385,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
             let mut seeds = Vec::with_capacity(db.tables.len());
             for tbl in &db.tables {
                 let mut compiled = self.check_seed_table_block(tbl);
+                self.drain_pending_checks();
                 for row in &mut compiled.rows {
                     for (_, e) in row {
                         self.finalize_expr(e, tbl.span);
@@ -9859,6 +10531,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                                 if let Err(msg) = self.tctx.coerce(&aty, &param_tys[0]) {
                                     self.error(c.value.span, msg);
                                 }
+                                self.drain_pending_checks();
                                 self.finalize_expr(&mut air, c.value.span);
                                 case_args.push(air);
                             } else {
@@ -9869,6 +10542,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                                             if let Err(msg) = self.tctx.coerce(&aty, pty) {
                                                 self.error(item.span, msg);
                                             }
+                                            self.drain_pending_checks();
                                             self.finalize_expr(&mut air, item.span);
                                             case_args.push(air);
                                         }
@@ -9906,6 +10580,7 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                 let (mut body_ir, _) = self.check_block(&t.body, None);
                 self.pop_scope();
                 self.current_ret_ty = None;
+                self.drain_pending_checks();
 
                 let mut locals = std::mem::take(&mut self.current_locals);
                 let mut param_type = self.encode_type(&packed_param_ty, t.span);
@@ -9982,7 +10657,8 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
         for row in &tbl.rows {
             let mut supplied = HashSet::new();
             let mut cols = Vec::with_capacity(row.node.len());
-            for (k, v) in &row.node {
+            for f in &row.node {
+                let k = &f.name;
                 if !supplied.insert(k.node.clone()) {
                     self.error(k.span, format!("duplicate column `{}` in seed row", k.node));
                     continue;
@@ -10002,9 +10678,16 @@ impl<'a, D: Dialect + ?Sized> Checker<'a, D> {
                     continue;
                 };
                 let expected = InfType::from_core(col_ty);
-                let (vir, vty) = self.check_expr(v, Some(&expected));
+                let val_expr = match &f.value {
+                    Some(v) => v.clone(),
+                    None => ast::Expr {
+                        kind: ast::ExprKind::Path(ast::TypePath::single(k.clone())),
+                        span: k.span,
+                    },
+                };
+                let (vir, vty) = self.check_expr(&val_expr, Some(&expected));
                 if let Err(msg) = self.tctx.coerce(&vty, &expected) {
-                    self.error(v.span, msg);
+                    self.error(val_expr.span, msg);
                 }
                 cols.push((k.node.clone(), vir));
             }
@@ -10541,6 +11224,56 @@ fn unpack_param_types(ty: &InfType, arity: usize) -> Vec<InfType> {
         (t, 1) => vec![t.clone()],
         (InfType::Tuple(ts), n) if ts.len() == n => ts.clone(),
         _ => Vec::new(),
+    }
+}
+
+const MAX_EQ_CHECK_DEPTH: usize = 128;
+
+enum EqCheck {
+    Ok,
+    Pending,
+    Err(String),
+}
+
+#[derive(PartialEq, Eq)]
+struct EqVisitKey {
+    is_enum: bool,
+    id: u32,
+    is_mat: bool,
+    args: Vec<InfType>,
+}
+
+fn format_non_eq(path: &[String], leaf: &str) -> String {
+    if path.is_empty() {
+        String::new()
+    } else {
+        format!("{} has non-equatable type {leaf}", path.join(" -> "))
+    }
+}
+
+fn inf_type_contains_materialized(ty: &InfType) -> bool {
+    match ty {
+        InfType::Materialized(_) => true,
+        InfType::Maybe(t)
+        | InfType::List(t)
+        | InfType::Rel(t)
+        | InfType::First(t)
+        | InfType::One(t)
+        | InfType::Mod(t)
+        | InfType::Ptr(t) => inf_type_contains_materialized(t),
+        InfType::Tuple(ts) => ts.iter().any(inf_type_contains_materialized),
+        InfType::Struct { args, .. } | InfType::Enum { args, .. } => {
+            args.iter().any(inf_type_contains_materialized)
+        }
+        InfType::Record(fs) => fs.values().any(inf_type_contains_materialized),
+        InfType::Fn { param, ret } | InfType::Callback { param, ret } => {
+            inf_type_contains_materialized(param) || inf_type_contains_materialized(ret)
+        }
+        InfType::Var(_)
+        | InfType::Error
+        | InfType::Scalar(_)
+        | InfType::Unit
+        | InfType::TypeParam { .. } => false,
     }
 }
 

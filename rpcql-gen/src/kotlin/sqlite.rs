@@ -4,7 +4,7 @@ use super::{
     KotlinModuleCtx, ValueDecoderCollector, ValueDialect,
 };
 use crate::backend::GenContext;
-use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType};
+use crate::interface::{InterfaceField, InterfaceModReturn, InterfaceType, RowCardinality};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -65,6 +65,7 @@ pub(super) fn emit_client(
                 q.doc.as_deref(),
                 &q.params,
                 &q.returns.fields,
+                RowCardinality::Many,
                 ctx,
                 mod_ctx,
                 needs_json_writer,
@@ -88,7 +89,10 @@ pub(super) fn emit_client(
                 );
                 out.push_str("    }\n\n");
             }
-            InterfaceModReturn::Rows { fields } => {
+            InterfaceModReturn::Rows {
+                fields,
+                cardinality,
+            } => {
                 has_rows_method = true;
                 emit_rows_method(
                     out,
@@ -98,6 +102,7 @@ pub(super) fn emit_client(
                     m.doc.as_deref(),
                     &m.params,
                     fields,
+                    *cardinality,
                     ctx,
                     mod_ctx,
                     needs_json_writer,
@@ -138,6 +143,7 @@ fn emit_rows_method(
     doc: Option<&str>,
     params: &[InterfaceField],
     fields: &BTreeMap<String, InterfaceType>,
+    cardinality: RowCardinality,
     ctx: &GenContext<'_>,
     mod_ctx: KotlinModuleCtx<'_>,
     needs_json_writer: &mut bool,
@@ -147,7 +153,16 @@ fn emit_rows_method(
     let sig = format_params_sig(params, ctx, mod_ctx)?;
     let method = kt_ident(&to_camel_case(name));
     let row_name = row_class_name(name);
-    let _ = writeln!(out, "    fun {method}({sig}): List<{row_name}> {{");
+    let ret_ty = match cardinality {
+        RowCardinality::Many => format!("List<{row_name}>"),
+        RowCardinality::Optional => format!("{row_name}?"),
+        RowCardinality::One => row_name.clone(),
+    };
+    let lead = match cardinality {
+        RowCardinality::Many => "return",
+        RowCardinality::Optional | RowCardinality::One => "val _rpcqlOut =",
+    };
+    let _ = writeln!(out, "    fun {method}({sig}): {ret_ty} {{");
     emit_args_json(out, params, needs_json_writer);
     let _ = writeln!(
         out,
@@ -156,9 +171,9 @@ fn emit_rows_method(
     );
     out.push_str("        val _rpcqlParsed = JsonParser(_rpcqlRaw).parseArray()\n");
     if fields.is_empty() {
-        let _ = writeln!(out, "        return _rpcqlParsed.map {{ {row_name}() }}");
+        let _ = writeln!(out, "        {lead} _rpcqlParsed.map {{ {row_name}() }}");
     } else {
-        out.push_str("        return _rpcqlParsed.map { _rpcqlItem ->\n");
+        let _ = writeln!(out, "        {lead} _rpcqlParsed.map {{ _rpcqlItem ->");
         out.push_str("            @Suppress(\"UNCHECKED_CAST\")\n");
         out.push_str("            val _rpcqlRow = _rpcqlItem as Map<String, Any?>\n");
         let _ = writeln!(out, "            {row_name}(");
@@ -169,6 +184,22 @@ fn emit_rows_method(
             let _ = writeln!(out, "                {expr}{comma}");
         }
         out.push_str("            )\n        }\n");
+    }
+    match cardinality {
+        RowCardinality::Many => {}
+        RowCardinality::Optional => {
+            out.push_str("        return _rpcqlOut.firstOrNull()\n");
+        }
+        RowCardinality::One => {
+            let err_prefix = kotlin_string_literal(&format!(
+                "rpcql modify `{name}`: `one()` expected exactly 1 row, got "
+            ));
+            let _ = writeln!(
+                out,
+                "        if (_rpcqlOut.size != 1) error({err_prefix} + _rpcqlOut.size)"
+            );
+            out.push_str("        return _rpcqlOut[0]\n");
+        }
     }
     out.push_str("    }\n\n");
     Ok(())

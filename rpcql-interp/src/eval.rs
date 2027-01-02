@@ -267,6 +267,16 @@ impl<'a, R: HostRuntime> Interpreter<'a, R> {
                 "modify `{name}` did not evaluate to a modification"
             )));
         };
+        if matches!(plan.kind, ModPlanKind::Noop)
+            && matches!(
+                modify.return_type.mod_return_row(),
+                Some((RowCardinality::One, _))
+            )
+        {
+            return Err(RuntimeError::HostError(format!(
+                "modify `{name}` evaluated to `mod::noop`, which yields 0 rows and expected 1 row"
+            )));
+        }
         Ok(EvalModOutput {
             plan: *plan,
             params: std::mem::take(&mut state.params),
@@ -1266,6 +1276,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 updater,
             } => self.eval_on_conflict(base, target, updater.as_deref()),
             ExprIrKind::Returning { base, proj } => self.eval_returning(base, proj, &expr.ty),
+            ExprIrKind::ModNoop => Ok(Value::Mod(Box::new(ModPlan::noop()))),
             ExprIrKind::ExecQuery { query, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -1477,7 +1488,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             _ => {
                 let lv = self.eval_expr(left)?;
                 let rv = self.eval_expr(right)?;
-                match (lv, rv) {
+                let res = match (&lv, &rv) {
                     (Value::Unknown, _) | (_, Value::Unknown) => Ok(Value::Unknown),
                     (Value::Ptr(a), Value::Ptr(b)) if op.is_equality() => {
                         let eq = a == b;
@@ -1488,36 +1499,45 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                             let eq = ls == rs;
                             self.bool_val(if op == BinOp::Eq { eq } else { !eq })
                         } else if op.is_ordering() {
-                            let ord = self
-                                .rt
-                                .cmp_scalar(&ls, &rs)
-                                .map_err(RuntimeError::HostError)?;
-                            let b = match op {
-                                BinOp::Lt => ord == Ordering::Less,
-                                BinOp::Le => ord != Ordering::Greater,
-                                BinOp::Gt => ord == Ordering::Greater,
-                                BinOp::Ge => ord != Ordering::Less,
-                                _ => unreachable!(),
-                            };
-                            self.bool_val(b)
+                            match self.rt.cmp_scalar(ls, rs).map_err(RuntimeError::HostError) {
+                                Ok(ord) => {
+                                    let b = match op {
+                                        BinOp::Lt => ord == Ordering::Less,
+                                        BinOp::Le => ord != Ordering::Greater,
+                                        BinOp::Gt => ord == Ordering::Greater,
+                                        BinOp::Ge => ord != Ordering::Less,
+                                        _ => unreachable!(),
+                                    };
+                                    self.bool_val(b)
+                                }
+                                Err(e) => Err(Flow::Error(e)),
+                            }
                         } else {
-                            let res = self
-                                .rt
-                                .eval_binop(op, &ls, &rs)
+                            self.rt
+                                .eval_binop(op, ls, rs)
+                                .map(Value::Scalar)
                                 .map_err(|msg| {
-                                    if msg.contains("division by zero") {
+                                    Flow::Error(if msg.contains("division by zero") {
                                         RuntimeError::DivisionByZero
                                     } else {
                                         RuntimeError::HostError(msg)
-                                    }
-                                })?;
-                            Ok(Value::Scalar(res))
+                                    })
+                                })
                         }
                     }
+                    (Value::Unit, Value::Unit) if op.is_equality() => {
+                        self.bool_val(op == BinOp::Eq)
+                    }
+                    _ if op.is_equality() => structural_eq(&lv, &rv)
+                        .map_err(Flow::Error)
+                        .and_then(|eq| self.bool_val(if op == BinOp::Eq { eq } else { !eq })),
                     _ => Err(Flow::Error(RuntimeError::InternalTypeError(
                         "binary op on non-scalar".to_string(),
                     ))),
-                }
+                };
+                drop_value(lv);
+                drop_value(rv);
+                res
             }
         }
     }
@@ -1809,18 +1829,86 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
         cardinality: RowCardinality,
         limit: u64,
     ) -> EvalResult<R::Scalar> {
-        let bv = self.eval_expr(base)?;
-        let Value::Rel(input) = bv else {
+        match self.eval_expr(base)? {
+            Value::Rel(input) => {
+                let row_ty = self.rel_nodes[input.0 as usize].row_type.clone();
+                let limited = self.push_rel(RelNodeKind::Limit { input, count: limit }, &row_ty)?;
+                Ok(Value::Row {
+                    rel: limited,
+                    cardinality,
+                })
+            }
+            Value::Mod(mut plan) => {
+                let op_name = match cardinality {
+                    RowCardinality::Optional => "first",
+                    RowCardinality::One => "one",
+                    RowCardinality::Many => "first`/`one",
+                };
+                if matches!(plan.kind, ModPlanKind::Noop) {
+                    if cardinality == RowCardinality::One {
+                        return Err(Flow::Error(RuntimeError::HostError(
+                            "`mod::noop` yields 0 rows; `.one()` expected 1 row".to_string(),
+                        )));
+                    }
+                    return Ok(Value::Mod(plan));
+                }
+                let Some(rc) = plan.returning.as_mut() else {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(format!(
+                        "`{op_name}` on a modification requires `.returning(...)`"
+                    ))));
+                };
+                if !rc.cardinality.is_many() {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(format!(
+                        "`{op_name}` cannot be applied to a modification that already has single-row cardinality"
+                    ))));
+                }
+                // Do not inject SQL `LIMIT` on `RETURNING`; backends enforce cardinality on returned rows.
+                rc.cardinality = cardinality;
+                Ok(Value::Mod(plan))
+            }
+            _ => Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`first`/`one` receiver was not a relation or returning modification".to_string(),
+            ))),
+        }
+    }
+
+    fn snapshot_insert_struct(
+        &mut self,
+        item: Value<R::Scalar>,
+        columns: &[(String, Type)],
+        ctx: &str,
+        non_struct_msg: &str,
+    ) -> EvalResult<R::Scalar, Vec<ScalarIr>> {
+        let Value::Struct { mut fields, .. } = item else {
             return Err(Flow::Error(RuntimeError::InternalTypeError(
-                "`first`/`one` receiver was not a relation".to_string(),
+                non_struct_msg.to_string(),
             )));
         };
-        let row_ty = self.rel_nodes[input.0 as usize].row_type.clone();
-        let limited = self.push_rel(RelNodeKind::Limit { input, count: limit }, &row_ty)?;
-        Ok(Value::Row {
-            rel: limited,
-            cardinality,
-        })
+        let mut row_scalars = Vec::with_capacity(columns.len());
+        for (col, ty) in columns {
+            let val = fields.remove(col).ok_or_else(|| {
+                Flow::Error(RuntimeError::InternalTypeError(format!(
+                    "{ctx} struct missing field `{col}`"
+                )))
+            })?;
+            let pv = match val {
+                Value::Scalar(s) => ParamValue::Scalar(s),
+                Value::Unknown => ParamValue::Unknown,
+                _ => {
+                    return Err(Flow::Error(RuntimeError::InternalTypeError(format!(
+                        "{ctx} field `{col}` was not a scalar or unknown"
+                    ))));
+                }
+            };
+            self.ast_budget.charge(1)?;
+            let idx = self.params.len();
+            self.params.push(pv);
+            row_scalars.push(ScalarIr {
+                kind: ScalarIrKind::Param(idx),
+                ty: ty.clone(),
+            });
+        }
+        Ok(row_scalars)
     }
 
     fn eval_insert(&mut self, base: &ExprIr, source: &InsertSourceIr) -> EvalResult<R::Scalar> {
@@ -1868,6 +1956,21 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                     on_conflict: None,
                 }
             }
+            InsertSourceIr::Struct { expr, columns } => {
+                let sv = self.eval_expr(expr)?;
+                let col_names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
+                let values = self.snapshot_insert_struct(
+                    sv,
+                    columns,
+                    "`insert`",
+                    "`insert` source was not a struct",
+                )?;
+                ModPlanKind::InsertValues {
+                    columns: col_names,
+                    values,
+                    on_conflict: None,
+                }
+            }
             InsertSourceIr::List { expr, columns } => {
                 let lv = self.eval_expr(expr)?;
                 let Value::List(items) = lv else {
@@ -1878,36 +1981,12 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 let col_names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
                 let mut rows = Vec::with_capacity(items.len());
                 for item in items {
-                    let Value::Struct { mut fields, .. } = item else {
-                        return Err(Flow::Error(RuntimeError::InternalTypeError(
-                            "bulk `insert` list element was not a struct".to_string(),
-                        )));
-                    };
-                    let mut row_scalars = Vec::with_capacity(columns.len());
-                    for (col, ty) in columns {
-                        let val = fields.remove(col).ok_or_else(|| {
-                            Flow::Error(RuntimeError::InternalTypeError(format!(
-                                "bulk `insert` struct missing field `{col}`"
-                            )))
-                        })?;
-                        let pv = match val {
-                            Value::Scalar(s) => ParamValue::Scalar(s),
-                            Value::Unknown => ParamValue::Unknown,
-                            _ => {
-                                return Err(Flow::Error(RuntimeError::InternalTypeError(format!(
-                                    "bulk `insert` field `{col}` was not a scalar or unknown"
-                                ))));
-                            }
-                        };
-                        self.ast_budget.charge(1)?;
-                        let idx = self.params.len();
-                        self.params.push(pv);
-                        row_scalars.push(ScalarIr {
-                            kind: ScalarIrKind::Param(idx),
-                            ty: ty.clone(),
-                        });
-                    }
-                    rows.push(row_scalars);
+                    rows.push(self.snapshot_insert_struct(
+                        item,
+                        columns,
+                        "bulk `insert`",
+                        "bulk `insert` list element was not a struct",
+                    )?);
                 }
                 ModPlanKind::InsertMany {
                     columns: col_names,
@@ -2108,6 +2187,11 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 "`on_conflict` receiver was not a modification".to_string(),
             )));
         };
+        if matches!(plan.kind, ModPlanKind::Noop) {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`on_conflict` cannot be called on `mod::noop`".to_string(),
+            )));
+        }
         if plan.returning.is_some() {
             return Err(Flow::Error(RuntimeError::InternalTypeError(
                 "`on_conflict` must be called before `returning`".to_string(),
@@ -2167,15 +2251,22 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
                 "`returning` receiver was not a modification".to_string(),
             )));
         };
+        if matches!(plan.kind, ModPlanKind::Noop) {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "`returning` cannot be called on `mod::noop`".to_string(),
+            )));
+        }
+        if plan.returning.is_some() {
+            return Err(Flow::Error(RuntimeError::InternalTypeError(
+                "cannot call `returning` more than once on a modification".to_string(),
+            )));
+        }
         let cb = self.expect_callback(proj)?;
         let row = self.single_row(&cb.param);
-        let row_type = match result_ty {
-            Type::Mod(inner) => match inner.as_ref() {
-                Type::Rel(r) => (**r).clone(),
-                _ => Type::Record(RecordType::empty()),
-            },
-            _ => Type::Record(RecordType::empty()),
-        };
+        let row_type = result_ty
+            .mod_return_row()
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| Type::Record(RecordType::empty()));
         let mut proj_body = cb.body;
         concretize_scalar_row_types(&mut proj_body, &[(row, Type::Record(plan.row_type.clone()))]);
         let proj_body = normalize_record_scalar(&proj_body, &mut self.ast_budget)?;
@@ -2183,6 +2274,7 @@ impl<'a, R: HostRuntime> ExecState<'a, R> {
             row,
             proj: proj_body,
             row_type,
+            cardinality: RowCardinality::Many,
         });
         Ok(Value::Mod(plan))
     }
@@ -2955,7 +3047,8 @@ fn collect_escaped_locals_expr(expr: &ExprIr, out: &mut HashSet<LocalId>) {
         | ExprIrKind::FnRef(_)
         | ExprIrKind::Builtin(_)
         | ExprIrKind::EnumTupleCtor { .. }
-        | ExprIrKind::QueryCallback(_) => {}
+        | ExprIrKind::QueryCallback(_)
+        | ExprIrKind::ModNoop => {}
         ExprIrKind::EnumVariant { fields, .. } => match fields {
             EnumVariantInitIr::Unit => {}
             EnumVariantInitIr::Tuple(es) => {
@@ -3073,7 +3166,9 @@ fn collect_escaped_locals_expr(expr: &ExprIr, out: &mut HashSet<LocalId>) {
             collect_escaped_locals_expr(base, out);
             match source {
                 InsertSourceIr::Values(_) => {}
-                InsertSourceIr::Rel(e) | InsertSourceIr::List { expr: e, .. } => {
+                InsertSourceIr::Rel(e)
+                | InsertSourceIr::Struct { expr: e, .. }
+                | InsertSourceIr::List { expr: e, .. } => {
                     collect_escaped_locals_expr(e, out);
                 }
             }
@@ -3339,6 +3434,136 @@ fn extract_template<S>(
             "query returned a non-serializable value".to_string(),
         )),
     }
+}
+
+fn non_equatable_kind<S>(val: &Value<S>) -> Option<&'static str> {
+    match val {
+        Value::Rel(_) => Some("rel"),
+        Value::Row { .. } => Some("First/One"),
+        Value::Locked { .. } => Some("locked rel"),
+        Value::Mod(_) => Some("mod"),
+        Value::Fn(_) => Some("fn"),
+        Value::Builtin(_) => Some("builtin"),
+        Value::EnumTupleCtor { .. } => Some("enum constructor"),
+        Value::Closure(_) => Some("closure"),
+        Value::Callback(_) => Some("callback"),
+        Value::Scalar(_)
+        | Value::Unknown
+        | Value::Unit
+        | Value::Tuple(_)
+        | Value::List(_)
+        | Value::Struct { .. }
+        | Value::Record(_)
+        | Value::Enum { .. }
+        | Value::Ptr(_) => None,
+    }
+}
+
+/// Evaluates iterative 2-valued structural equality on non-`Unknown` script values.
+/// Nested `Value::Unknown` values compare equal to each other (`unknown == unknown` is `true`).
+fn structural_eq<S: PartialEq>(left: &Value<S>, right: &Value<S>) -> Result<bool, RuntimeError> {
+    let mut stack = vec![(left, right)];
+    while let Some((a, b)) = stack.pop() {
+        if let Some(kind) = non_equatable_kind(a).or_else(|| non_equatable_kind(b)) {
+            return Err(RuntimeError::InternalTypeError(format!(
+                "equality is not supported on `{kind}` values"
+            )));
+        }
+        match (a, b) {
+            (Value::Unknown, Value::Unknown) | (Value::Unit, Value::Unit) => {}
+            (Value::Unknown, _) | (_, Value::Unknown) => return Ok(false),
+            (Value::Scalar(x), Value::Scalar(y)) => {
+                if x != y {
+                    return Ok(false);
+                }
+            }
+            (Value::Ptr(x), Value::Ptr(y)) => {
+                if x != y {
+                    return Ok(false);
+                }
+            }
+            (Value::Tuple(xs), Value::Tuple(ys)) | (Value::List(xs), Value::List(ys)) => {
+                if xs.len() != ys.len() {
+                    return Ok(false);
+                }
+                for (x, y) in xs.iter().zip(ys.iter()).rev() {
+                    stack.push((x, y));
+                }
+            }
+            (
+                Value::Struct {
+                    struct_id: s1,
+                    fields: f1,
+                },
+                Value::Struct {
+                    struct_id: s2,
+                    fields: f2,
+                },
+            ) => {
+                if s1 != s2 || f1.len() != f2.len() {
+                    return Ok(false);
+                }
+                for ((k1, v1), (k2, v2)) in f1.iter().zip(f2.iter()).rev() {
+                    if k1 != k2 {
+                        return Ok(false);
+                    }
+                    stack.push((v1, v2));
+                }
+            }
+            (Value::Record(f1), Value::Record(f2)) => {
+                if f1.len() != f2.len() {
+                    return Ok(false);
+                }
+                for ((k1, v1), (k2, v2)) in f1.iter().zip(f2.iter()).rev() {
+                    if k1 != k2 {
+                        return Ok(false);
+                    }
+                    stack.push((v1, v2));
+                }
+            }
+            (
+                Value::Enum {
+                    enum_id: e1,
+                    variant: v1,
+                    payload: p1,
+                },
+                Value::Enum {
+                    enum_id: e2,
+                    variant: v2,
+                    payload: p2,
+                },
+            ) => {
+                if e1 != e2 || v1 != v2 {
+                    return Ok(false);
+                }
+                match (p1, p2) {
+                    (EnumPayload::Unit, EnumPayload::Unit) => {}
+                    (EnumPayload::Tuple(xs), EnumPayload::Tuple(ys)) => {
+                        if xs.len() != ys.len() {
+                            return Ok(false);
+                        }
+                        for (x, y) in xs.iter().zip(ys.iter()).rev() {
+                            stack.push((x, y));
+                        }
+                    }
+                    (EnumPayload::Struct(f1), EnumPayload::Struct(f2)) => {
+                        if f1.len() != f2.len() {
+                            return Ok(false);
+                        }
+                        for ((k1, v1), (k2, v2)) in f1.iter().zip(f2.iter()).rev() {
+                            if k1 != k2 {
+                                return Ok(false);
+                            }
+                            stack.push((v1, v2));
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Formats a runtime [`Value`] in a compact, human-readable form for test assertion messages.

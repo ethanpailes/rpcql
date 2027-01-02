@@ -142,23 +142,20 @@ pub fn build_interface(module: &CompiledModule) -> InterfaceSchema {
         .modifications
         .iter()
         .map(|m| {
-            let returns = match &m.return_type {
-                Type::Mod(inner) => match inner.as_ref() {
-                    Type::Rel(rel_inner) => match rel_inner.as_ref() {
-                        Type::Record(r) => InterfaceModReturn::Rows {
-                            fields: r
-                                .fields
-                                .iter()
-                                .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
-                                .collect(),
-                        },
-                        _ => InterfaceModReturn::Rows {
-                            fields: Default::default(),
-                        },
-                    },
-                    _ => InterfaceModReturn::Count,
+            let returns = match m.return_type.mod_return_row() {
+                Some((cardinality, Type::Record(r))) => InterfaceModReturn::Rows {
+                    fields: r
+                        .fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), to_interface_type(v, module)))
+                        .collect(),
+                    cardinality,
                 },
-                _ => InterfaceModReturn::Count,
+                Some((cardinality, _)) => InterfaceModReturn::Rows {
+                    fields: Default::default(),
+                    cardinality,
+                },
+                None => InterfaceModReturn::Count,
             };
             InterfaceMod {
                 module: m.module.clone(),

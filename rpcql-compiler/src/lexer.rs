@@ -182,6 +182,38 @@ impl<'a> Lexer<'a> {
 
     fn lex_ident(&mut self) -> Option<TokenKind> {
         let start = self.pos;
+        if self.peek() == Some('r') && self.peek_second() == Some('#') {
+            self.bump();
+            self.bump();
+            let ident_start = self.pos;
+            if self
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                self.bump();
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let text = &self.source[ident_start..self.pos];
+                if text == "_" {
+                    self.errors.push(Diagnostic::error(
+                        Span::new(start, self.pos),
+                        "`_` cannot be a raw identifier",
+                    ));
+                    return None;
+                }
+                return Some(TokenKind::Ident(text.to_string()));
+            }
+            self.errors.push(Diagnostic::error(
+                Span::new(start, self.pos),
+                "expected identifier after `r#`",
+            ));
+            return None;
+        }
         self.bump();
         while let Some(c) = self.peek() {
             if c.is_ascii_alphanumeric() || c == '_' {

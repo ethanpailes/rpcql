@@ -161,7 +161,7 @@ fn generate_module(
     }
 
     for m in &ctx.interface.modifications {
-        if let InterfaceModReturn::Rows { fields } = &m.returns {
+        if let InterfaceModReturn::Rows { fields, .. } = &m.returns {
             let row_name = row_interface_name(&m.name);
             let doc = format!("Output row for modify `{}`.", m.name);
             emit_row_interface(&mut body, &row_name, &doc, fields, ctx)?;
@@ -539,7 +539,7 @@ pub(super) fn format_ts_type(ty: &InterfaceType, ctx: &GenContext<'_>) -> Result
                 Ok(format!("{base}<{}>", parts.join(", ")))
             }
         }
-        InterfaceType::TypeParam { name } => Ok(name.clone()),
+        InterfaceType::TypeParam { name } => Ok(ts_type_param_ident(name)),
         InterfaceType::Record { .. } | InterfaceType::Rel { .. } => Err(
             "composite/single-row relation types are not yet supported by `rpcql-gen`".to_string(),
         ),
@@ -747,7 +747,7 @@ impl ValueDecoder {
         let ret_ty = format_named_ts_type(&st.module, &st.name, &st.type_params, ctx);
         let mut params = vec!["_rpcqlVal: unknown".to_string()];
         for p in &st.type_params {
-            params.push(format!("_rpcqlDec_{p}: (_v: unknown) => {p}"));
+            params.push(format!("_rpcqlDec_{p}: (_v: unknown) => {}", ts_type_param_ident(p)));
         }
         let _ = writeln!(
             out,
@@ -787,7 +787,7 @@ impl ValueDecoder {
         let ret_ty = format_named_ts_type(&en.module, &en.name, &en.type_params, ctx);
         let mut params = vec!["_rpcqlVal: unknown".to_string()];
         for p in &en.type_params {
-            params.push(format!("_rpcqlDec_{p}: (_v: unknown) => {p}"));
+            params.push(format!("_rpcqlDec_{p}: (_v: unknown) => {}", ts_type_param_ident(p)));
         }
         let _ = writeln!(
             out,
@@ -906,7 +906,8 @@ fn format_named_ts_type(
     if type_params.is_empty() {
         base
     } else {
-        format!("{base}<{}>", type_params.join(", "))
+        let escaped: Vec<String> = type_params.iter().map(|p| ts_type_param_ident(p)).collect();
+        format!("{base}<{}>", escaped.join(", "))
     }
 }
 
@@ -914,7 +915,8 @@ fn fmt_type_params(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
     } else {
-        format!("<{}>", params.join(", "))
+        let escaped: Vec<String> = params.iter().map(|p| ts_type_param_ident(p)).collect();
+        format!("<{}>", escaped.join(", "))
     }
 }
 
@@ -1006,6 +1008,29 @@ pub(super) fn ts_method_name(name: &str) -> String {
 
 pub(super) fn ts_ident(name: &str) -> String {
     if is_ts_keyword(name) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
+fn ts_type_param_ident(name: &str) -> String {
+    if is_ts_keyword(name)
+        || matches!(
+            name,
+            "any"
+                | "unknown"
+                | "never"
+                | "object"
+                | "boolean"
+                | "number"
+                | "bigint"
+                | "string"
+                | "symbol"
+                | "undefined"
+                | "intrinsic"
+        )
+    {
         format!("{name}_")
     } else {
         name.to_string()

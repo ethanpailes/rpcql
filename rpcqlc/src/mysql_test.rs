@@ -354,13 +354,26 @@ impl TestDbHost<MysqlScalar> for MysqlTestHost<'_> {
         let lowered = dialect
             .lower_mod_to_sql(&eval_out.plan, &shapes)
             .map_err(|e| e.to_string())?;
+        let row_return = eval_out.return_type.mod_return_row();
         let Some(SqlQuery {
             sql,
             param_bindings,
         }) = lowered
         else {
-            return Ok(Value::Scalar(MysqlScalar::Int(0)));
+            return match row_return {
+                Some((RowCardinality::One, _)) => {
+                    Err(format!("modify `{mod_name}` expected exactly 1 row, got 0"))
+                }
+                Some((RowCardinality::Optional, _)) => Ok(Value::Unknown),
+                Some((RowCardinality::Many, _)) => Ok(Value::List(Vec::new())),
+                None => Ok(Value::Scalar(MysqlScalar::Int(0))),
+            };
         };
+        if row_return.is_some() {
+            return Err(format!(
+                "MySQL/MariaDB does not support `RETURNING` in modify `{mod_name}`"
+            ));
+        }
         let params = bind_mysql_params(&eval_out.params, &param_bindings)?;
         self.conn
             .exec_drop(&sql, params)

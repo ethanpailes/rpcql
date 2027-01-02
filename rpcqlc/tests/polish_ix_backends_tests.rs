@@ -2718,3 +2718,895 @@ fn bug_sqlite_and_mysql_emit_bare_non_finite_float_literals() {
         }
     }
 }
+
+#[test]
+fn parity_filter_join_and_exclude_join_preserve_sort_order() {
+    let ddl = r#"
+CREATE TABLE users (id BIGINT PRIMARY KEY, score BIGINT, grp TEXT NOT NULL);
+CREATE TABLE keep (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL);
+CREATE TABLE drop_list (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL);
+CREATE TABLE events (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, score BIGINT NOT NULL, label TEXT NOT NULL);
+"#;
+    let src = r#"
+import schema::users;
+import schema::keep;
+import schema::drop_list;
+import schema::events;
+
+fn non_null_users() -> rel rowof(users) {
+    users.filter(\u -> !is_unknown(u.score))
+}
+
+query sort_then_filter_join() {
+    non_null_users()
+        .sort(:score desc)
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+        .map(\u -> { u.id, u.score, u.grp })
+}
+
+query sort_then_exclude_join() {
+    non_null_users()
+        .sort(:score desc)
+        .exclude_join(drop_list, \(u, d) -> u.id == d.user_id)
+        .map(\u -> { u.id, u.score, u.grp })
+}
+
+query sort_limit_then_filter_join() {
+    non_null_users()
+        .sort(:score desc)
+        .limit(3)
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+        .map(\u -> { id: u.id })
+}
+
+query sort_offset_then_filter_join() {
+    non_null_users()
+        .sort(:score desc)
+        .offset(1)
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+        .map(\u -> { id: u.id })
+}
+
+query sort_map_drop_then_filter_join() {
+    non_null_users()
+        .sort(:score desc)
+        .map(\u -> { u.id })
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+}
+
+query sort_map_overwrite_then_filter_join() {
+    non_null_users()
+        .sort(:score desc)
+        .map(\u -> { id: u.id, score: -u.score })
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+}
+
+query sort_filter_join_then_map_drop() {
+    non_null_users()
+        .sort(:score desc)
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+        .map(\u -> { u.id })
+}
+
+query sort_filter_join_then_exclude_join() {
+    non_null_users()
+        .sort(:score desc)
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+        .exclude_join(drop_list, \(u, d) -> u.id == d.user_id)
+        .map(\u -> { u.id })
+}
+
+query sort_unknowns_first_filter_join() {
+    users
+        .sort(:score desc unknowns_first, :id asc)
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+        .map(\u -> { u.id })
+}
+
+query sort_unknowns_last_filter_join() {
+    users
+        .sort(:score desc unknowns_last, :id asc)
+        .filter_join(keep, \(u, k) -> u.id == k.user_id)
+        .map(\u -> { u.id })
+}
+
+query sort_unknowns_first_exclude_join() {
+    users
+        .sort(:score desc unknowns_first, :id asc)
+        .exclude_join(drop_list, \(u, d) -> u.id == d.user_id)
+        .map(\u -> { u.id })
+}
+
+query sort_unknowns_last_exclude_join() {
+    users
+        .sort(:score desc unknowns_last, :id asc)
+        .exclude_join(drop_list, \(u, d) -> u.id == d.user_id)
+        .map(\u -> { u.id })
+}
+
+query sort_filter_join_distinct_labels() {
+    events
+        .sort(:score desc)
+        .filter_join(keep, \(e, k) -> e.user_id == k.user_id)
+        .map(\e -> { e.label })
+        .distinct()
+}
+
+query sort_filter_join_distinct_full() {
+    events
+        .map(\e -> { e.user_id, e.score, e.label })
+        .sort(:score desc)
+        .filter_join(keep, \(e, k) -> e.user_id == k.user_id)
+        .distinct()
+}
+
+suite s {
+    db d {
+        users {
+            // Non-null sorted by score desc: 3 (50), 1 (40), 5 (30), 2 (20), 4 (10).
+            { id: 1, score: 40, grp: "a" },
+            { id: 2, score: 20, grp: "b" },
+            { id: 3, score: 50, grp: "a" },
+            { id: 4, score: 10, grp: "b" },
+            { id: 5, score: 30, grp: "a" },
+            { id: 6, score: unknown, grp: "c" },
+            { id: 7, score: unknown, grp: "c" },
+        }
+        keep {
+            // Duplicate matches verify semi-join does not duplicate or scramble order.
+            { id: 101, user_id: 2 },
+            { id: 102, user_id: 3 },
+            { id: 103, user_id: 3 },
+            { id: 104, user_id: 4 },
+            { id: 105, user_id: 5 },
+            { id: 106, user_id: 6 },
+            { id: 107, user_id: 7 },
+        }
+        drop_list {
+            { id: 201, user_id: 5 },
+            { id: 202, user_id: 4 },
+            { id: 203, user_id: 6 },
+        }
+        events {
+            // Distinct labels in score desc order after filtering by keep: "top", "mid", "low".
+            { id: 1, user_id: 4, score: 10, label: "low" },
+            { id: 2, user_id: 3, score: 50, label: "top" },
+            { id: 3, user_id: 2, score: 20, label: "mid" },
+            { id: 4, user_id: 3, score: 50, label: "top" },
+            { id: 5, user_id: 5, score: 30, label: "mid" },
+            { id: 6, user_id: 1, score: 99, label: "ignored" },
+        }
+    }
+
+    test preserves_order_across_shapes() using d {
+        assert_eq(sort_then_filter_join(), [
+            { id: 3, score: 50, grp: "a" },
+            { id: 5, score: 30, grp: "a" },
+            { id: 2, score: 20, grp: "b" },
+            { id: 4, score: 10, grp: "b" },
+        ]);
+        assert_eq(sort_then_exclude_join(), [
+            { id: 3, score: 50, grp: "a" },
+            { id: 1, score: 40, grp: "a" },
+            { id: 2, score: 20, grp: "b" },
+        ]);
+        // Top 3 non-null are 3 (50), 1 (40), 5 (30); user 1 is not in keep, leaving 3 then 5.
+        assert_eq(sort_limit_then_filter_join(), [{ id: 3 }, { id: 5 }]);
+        // Offset 1 drops user 3 (50) before filtering, leaving 5, 2, 4.
+        assert_eq(sort_offset_then_filter_join(), [{ id: 5 }, { id: 2 }, { id: 4 }]);
+        assert_eq(sort_map_drop_then_filter_join(), [{ id: 3 }, { id: 5 }, { id: 2 }, { id: 4 }]);
+        assert_eq(sort_map_overwrite_then_filter_join(), [
+            { id: 3, score: -50 },
+            { id: 5, score: -30 },
+            { id: 2, score: -20 },
+            { id: 4, score: -10 },
+        ]);
+        assert_eq(sort_filter_join_then_map_drop(), [{ id: 3 }, { id: 5 }, { id: 2 }, { id: 4 }]);
+        assert_eq(sort_filter_join_then_exclude_join(), [{ id: 3 }, { id: 2 }]);
+        assert_eq(sort_unknowns_first_filter_join(), [
+            { id: 6 },
+            { id: 7 },
+            { id: 3 },
+            { id: 5 },
+            { id: 2 },
+            { id: 4 },
+        ]);
+        assert_eq(sort_unknowns_last_filter_join(), [
+            { id: 3 },
+            { id: 5 },
+            { id: 2 },
+            { id: 4 },
+            { id: 6 },
+            { id: 7 },
+        ]);
+        assert_eq(sort_unknowns_first_exclude_join(), [
+            { id: 7 },
+            { id: 3 },
+            { id: 1 },
+            { id: 2 },
+        ]);
+        assert_eq(sort_unknowns_last_exclude_join(), [
+            { id: 3 },
+            { id: 1 },
+            { id: 2 },
+            { id: 7 },
+        ]);
+        assert_bag_eq(sort_filter_join_distinct_labels(), [
+            { label: "top" },
+            { label: "mid" },
+            { label: "low" },
+        ]);
+    }
+}
+"#;
+    assert_suite_passes_on(&Backend::ALL, ddl, src);
+
+    // PostgreSQL preserves order through `distinct()` via DISTINCT ON + ROW_NUMBER().
+    let pg_distinct_src = format!(
+        "{src}\n{}",
+        r#"
+suite pg_distinct {
+    db d {
+        users { { id: 1, score: 1, grp: "a" } }
+        keep {
+            { id: 1, user_id: 2 },
+            { id: 2, user_id: 3 },
+            { id: 3, user_id: 4 },
+            { id: 4, user_id: 5 },
+        }
+        drop_list { { id: 1, user_id: 99 } }
+        events {
+            { id: 1, user_id: 4, score: 10, label: "low" },
+            { id: 2, user_id: 3, score: 50, label: "top" },
+            { id: 3, user_id: 2, score: 20, label: "mid" },
+            { id: 4, user_id: 3, score: 50, label: "top" },
+            { id: 5, user_id: 5, score: 30, label: "mid" },
+            { id: 6, user_id: 1, score: 99, label: "ignored" },
+        }
+    }
+
+    test distinct_preserves_order() using d {
+        assert_eq(sort_filter_join_distinct_labels(), [
+            { label: "top" },
+            { label: "mid" },
+            { label: "low" },
+        ]);
+        assert_eq(sort_filter_join_distinct_full(), [
+            { user_id: 3, score: 50, label: "top" },
+            { user_id: 5, score: 30, label: "mid" },
+            { user_id: 2, score: 20, label: "mid" },
+            { user_id: 4, score: 10, label: "low" },
+        ]);
+    }
+}
+"#
+    );
+    assert_suite_passes_on(&[Backend::Postgres], ddl, &pg_distinct_src);
+}
+
+#[test]
+fn parity_returning_single_row_first_and_one_sqlite_pg() {
+    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, grp TEXT NOT NULL, val BIGINT NOT NULL);";
+    let base = r#"
+import schema::items;
+
+struct ItemIn { id: int, grp: text, val: int }
+
+query all_items() {
+    items.sort(:id asc).map(\r -> { r.id, r.grp, r.val })
+}
+
+modify ins_first(rows: List<ItemIn>) -> mod First<{ id: int, val: int }> {
+    items.insert(rows).returning(\r -> { r.id, r.val }).first()
+}
+
+modify ins_one(rows: List<ItemIn>) -> mod One<{ id: int, val: int }> {
+    items.insert(rows).returning(\r -> { r.id, r.val }).one()
+}
+
+modify upd_first(grp: text, delta: int) -> mod First<{ id: int, val: int }> {
+    items
+        .filter(\r -> r.grp == grp)
+        .update(\r -> r { val: r.val + delta })
+        .returning(\r -> { r.id, r.val })
+        .first()
+}
+
+modify upd_one(grp: text, delta: int) -> mod One<{ id: int, val: int }> {
+    items
+        .filter(\r -> r.grp == grp)
+        .update(\r -> r { val: r.val + delta })
+        .returning(\r -> { r.id, r.val })
+        .one()
+}
+
+modify del_first(grp: text) -> mod First<{ id: int, val: int }> {
+    items
+        .filter(\r -> r.grp == grp)
+        .delete()
+        .returning(\r -> { r.id, r.val })
+        .first()
+}
+
+modify del_one(grp: text) -> mod One<{ id: int, val: int }> {
+    items
+        .filter(\r -> r.grp == grp)
+        .delete()
+        .returning(\r -> { r.id, r.val })
+        .one()
+}
+
+modify upsert_nothing_first(id: int, grp: text, val: int) -> mod First<{ id: int, val: int }> {
+    items.insert({ id, grp, val }).on_conflict(:id).returning(\r -> { r.id, r.val }).first()
+}
+
+modify upsert_nothing_one(id: int, grp: text, val: int) -> mod One<{ id: int, val: int }> {
+    items.insert({ id, grp, val }).on_conflict(:id).returning(\r -> { r.id, r.val }).one()
+}
+
+modify upsert_many_first(rows: List<ItemIn>) -> mod First<{ id: int, val: int }> {
+    items
+        .insert(rows)
+        .on_conflict(:id, \(e, x) -> e { val: e.val + x.val })
+        .returning(\r -> { r.id, r.val })
+        .first()
+}
+
+modify upsert_many_one(rows: List<ItemIn>) -> mod One<{ id: int, val: int }> {
+    items
+        .insert(rows)
+        .on_conflict(:id, \(e, x) -> e { val: e.val + x.val })
+        .returning(\r -> { r.id, r.val })
+        .one()
+}
+"#;
+    let shared_suite = format!(
+        "{base}\n{}",
+        r#"
+suite s {
+    db d {
+        items {
+            { id: 1, grp: "pair", val: 10 },
+            { id: 2, grp: "pair", val: 20 },
+            { id: 3, grp: "solo", val: 30 },
+        }
+    }
+
+    test first_insert_update_delete_and_upsert() using d {
+        let empty: List<ItemIn> = [];
+        assert_eq(ins_first(empty), unknown);
+        assert_eq(ins_first([ItemIn { id: 10, grp: "one", val: 100 }]), { id: 10, val: 100 });
+        let two_ins = ins_first([
+            ItemIn { id: 11, grp: "two", val: 110 },
+            ItemIn { id: 12, grp: "two", val: 120 },
+        ]);
+        assert(!is_unknown(two_ins));
+        assert_eq(two_ins, { id: 11, val: 110 });
+        // Both rows must be persisted because `.first()` does not inject LIMIT.
+        assert_eq(len(all_items()), 6);
+
+        assert_eq(upd_first("missing", 5), unknown);
+        assert_eq(upd_first("solo", 5), { id: 3, val: 35 });
+        let two_upd = upd_first("pair", 1);
+        assert(!is_unknown(two_upd));
+        // Both rows in "pair" must be updated.
+        assert_eq(all_items(), [
+            { id: 1, grp: "pair", val: 11 },
+            { id: 2, grp: "pair", val: 21 },
+            { id: 3, grp: "solo", val: 35 },
+            { id: 10, grp: "one", val: 100 },
+            { id: 11, grp: "two", val: 110 },
+            { id: 12, grp: "two", val: 120 },
+        ]);
+
+        assert_eq(upsert_nothing_first(1, "pair", 999), unknown);
+        assert_eq(upsert_nothing_first(13, "new", 130), { id: 13, val: 130 });
+        let two_ups = upsert_many_first([
+            ItemIn { id: 3, grp: "solo", val: 5 },
+            ItemIn { id: 14, grp: "new", val: 140 },
+        ]);
+        assert_eq(two_ups, { id: 3, val: 40 });
+        assert_eq(all_items(), [
+            { id: 1, grp: "pair", val: 11 },
+            { id: 2, grp: "pair", val: 21 },
+            { id: 3, grp: "solo", val: 40 },
+            { id: 10, grp: "one", val: 100 },
+            { id: 11, grp: "two", val: 110 },
+            { id: 12, grp: "two", val: 120 },
+            { id: 13, grp: "new", val: 130 },
+            { id: 14, grp: "new", val: 140 },
+        ]);
+
+        assert_eq(del_first("missing"), unknown);
+        assert_eq(del_first("one"), { id: 10, val: 100 });
+        let two_del = del_first("two");
+        assert(!is_unknown(two_del));
+        // Both rows in "two" must be deleted.
+        assert_eq(len(all_items()), 5);
+    }
+
+    test one_zero_and_single_row() using d {
+        let empty: List<ItemIn> = [];
+        assert_err(ins_one(empty));
+        assert_eq(ins_one([ItemIn { id: 10, grp: "x", val: 100 }]), { id: 10, val: 100 });
+        assert_err(upd_one("missing", 1));
+        assert_eq(upd_one("solo", 7), { id: 3, val: 37 });
+        assert_err(upsert_nothing_one(1, "pair", 99));
+        assert_eq(upsert_many_one([ItemIn { id: 3, grp: "solo", val: 3 }]), { id: 3, val: 40 });
+        assert_err(del_one("missing"));
+        assert_eq(del_one("x"), { id: 10, val: 100 });
+    }
+
+    test one_insert_two_errors() using d {
+        assert_err(ins_one([
+            ItemIn { id: 20, grp: "z", val: 200 },
+            ItemIn { id: 21, grp: "z", val: 210 },
+        ]));
+    }
+
+    test one_update_two_errors() using d {
+        assert_err(upd_one("pair", 50));
+    }
+
+    test one_delete_two_errors() using d {
+        assert_err(del_one("pair"));
+    }
+
+    test one_upsert_two_errors() using d {
+        assert_err(upsert_many_one([
+            ItemIn { id: 1, grp: "pair", val: 5 },
+            ItemIn { id: 2, grp: "pair", val: 5 },
+        ]));
+    }
+}
+"#
+    );
+    assert_suite_passes_on(&[Backend::Sqlite, Backend::Postgres], ddl, &shared_suite);
+
+    // On PostgreSQL, `one()` is enforced inside a statement savepoint so 2-row writes roll back.
+    let pg_rollback_suite = format!(
+        "{base}\n{}",
+        r#"
+suite pg_rb {
+    db d {
+        items {
+            { id: 1, grp: "pair", val: 10 },
+            { id: 2, grp: "pair", val: 20 },
+        }
+    }
+
+    test two_row_one_rolls_back_via_savepoint() using d {
+        let initial = all_items();
+        assert_err(ins_one([
+            ItemIn { id: 20, grp: "z", val: 200 },
+            ItemIn { id: 21, grp: "z", val: 210 },
+        ]));
+        assert_eq(all_items(), initial);
+
+        assert_err(upd_one("pair", 50));
+        assert_eq(all_items(), initial);
+
+        assert_err(del_one("pair"));
+        assert_eq(all_items(), initial);
+
+        assert_err(upsert_many_one([
+            ItemIn { id: 1, grp: "pair", val: 5 },
+            ItemIn { id: 99, grp: "new", val: 9 },
+        ]));
+        assert_eq(all_items(), initial);
+    }
+}
+"#
+    );
+    assert_suite_passes_on(&[Backend::Postgres], ddl, &pg_rollback_suite);
+}
+
+#[test]
+fn parity_mod_noop_polymorphic_across_backends() {
+    let ddl = "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);";
+    let all_src = r#"
+import schema::items;
+
+query all_items() { items.sort(:id asc).map(\r -> { r.id, r.val }) }
+
+modify noop_count() -> mod int { mod::noop }
+
+modify cond_update(c: bool, id: int, val: int) {
+    if c {
+        items.filter(\r -> r.id == id).update(\r -> r { val: val })
+    } else {
+        mod::noop
+    }
+}
+
+modify noop_first() -> mod First<{ id: int }> { mod::noop }
+modify noop_rel() -> mod rel { id: int } { mod::noop }
+
+suite s {
+    db d {
+        items { { id: 1, val: 10 } }
+    }
+
+    test noop_branches_and_poly_returns() using d {
+        assert_eq(noop_count(), 0);
+        assert_eq(all_items(), [{ id: 1, val: 10 }]);
+
+        assert_eq(cond_update(false, 1, 99), 0);
+        assert_eq(all_items(), [{ id: 1, val: 10 }]);
+
+        assert_eq(cond_update(true, 1, 42), 1);
+        assert_eq(all_items(), [{ id: 1, val: 42 }]);
+
+        assert_eq(noop_first(), unknown);
+        assert_eq(noop_rel(), []);
+        assert_eq(all_items(), [{ id: 1, val: 42 }]);
+    }
+}
+"#;
+    assert_suite_passes_on(&Backend::ALL, ddl, all_src);
+
+    let returning_src = r#"
+import schema::items;
+
+query all_items() { items.sort(:id asc).map(\r -> { r.id, r.val }) }
+
+modify cond_ins_first(c: bool, id: int, val: int) {
+    if c {
+        items.insert({ id, val }).returning(\r -> { r.id, r.val }).first()
+    } else {
+        mod::noop
+    }
+}
+
+modify cond_ins_rel(c: bool, id: int, val: int) {
+    if c {
+        items.insert({ id, val }).returning(\r -> { r.id, r.val })
+    } else {
+        mod::noop
+    }
+}
+
+suite s {
+    db d {
+        items { { id: 1, val: 10 } }
+    }
+
+    test returning_if_else_noop() using d {
+        assert_eq(cond_ins_first(false, 2, 20), unknown);
+        assert_eq(all_items(), [{ id: 1, val: 10 }]);
+        assert_eq(cond_ins_first(true, 2, 20), { id: 2, val: 20 });
+        assert_eq(all_items(), [{ id: 1, val: 10 }, { id: 2, val: 20 }]);
+
+        assert_eq(cond_ins_rel(false, 3, 30), []);
+        assert_eq(all_items(), [{ id: 1, val: 10 }, { id: 2, val: 20 }]);
+        assert_eq(cond_ins_rel(true, 3, 30), [{ id: 3, val: 30 }]);
+        assert_eq(all_items(), [{ id: 1, val: 10 }, { id: 2, val: 20 }, { id: 3, val: 30 }]);
+    }
+}
+"#;
+    assert_suite_passes_on(&[Backend::Sqlite, Backend::Postgres], ddl, returning_src);
+
+    for b in Backend::ALL {
+        assert!(
+            run_compile_only(
+                b,
+                ddl,
+                "modify bad() -> mod One<{ id: int }> { mod::noop }",
+            )
+            .is_err(),
+            "{}: expected mod::noop as mod One to fail",
+            b.name()
+        );
+    }
+}
+
+#[test]
+fn parity_insert_struct_shorthand_raw_ident_eq_and_rowof() {
+    let ddl_for = |b: Backend| match b {
+        Backend::Mysql | Backend::Mariadb => concat!(
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL);\n",
+            "CREATE TABLE `type` (id BIGINT PRIMARY KEY, `type` VARCHAR(64) NOT NULL);\n",
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR(64) NOT NULL, secret VARCHAR(64) NOT NULL);\n",
+        ),
+        Backend::Sqlite | Backend::Postgres => concat!(
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL);\n",
+            "CREATE TABLE \"type\" (id BIGINT PRIMARY KEY, \"type\" TEXT NOT NULL);\n",
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, secret TEXT NOT NULL);\n",
+        ),
+    };
+
+    let all_src = r#"
+import schema::orders;
+import schema::r#type;
+import schema::users;
+
+struct NewOrder { id: int, amount: int }
+struct Pair { a: int, b: Maybe<text> }
+enum Tag { Empty, Val(Maybe<int>), Rec { x: int, y: Maybe<int> } }
+struct EqChecks {
+    pair_eq: bool,
+    pair_ne: bool,
+    enum_eq: bool,
+    list_eq: bool,
+    list_ne: bool,
+    tuple_eq: bool,
+    tuple_ne: bool,
+    maybe_unk_eq: Maybe<bool>,
+    maybe_unk_ne: Maybe<bool>,
+    maybe_unk_some: Maybe<bool>,
+}
+type U = rowof(users);
+
+fn sum_fields(r: NewOrder) -> int {
+    r.id + r.amount
+}
+
+fn strip_secret(r: rel U) -> rel rowof(users) { -secret } {
+    r.map(\u -> { u.id, u.name })
+}
+
+query all_orders() {
+    orders.sort(:id asc).map(\o -> { o.id, o.amount })
+}
+
+query project_shorthand_text(name: text, secret: text) {
+    users.filter(\u -> u.id == 1).map(\_u -> { name, secret })
+}
+
+query sorted_types() {
+    r#type.sort(:r#type asc).map(\t -> { id: t.id, r#type: t.r#type })
+}
+
+query public_users() -> rel rowof(users) { -secret } {
+    strip_secret(users.sort(:id asc))
+}
+
+query script_eq_checks() -> EqChecks {
+    let p1 = Pair { a: 1, b: unknown };
+    let p2 = Pair { a: 1, b: unknown };
+    let p3 = Pair { a: 1, b: "x" };
+    let t1 = Tag::Val(unknown);
+    let t2 = Tag::Val(unknown);
+    let r1 = Tag::Rec { x: 2, y: unknown };
+    let r2 = Tag::Rec { x: 2, y: unknown };
+    let l1: List<Maybe<int>> = [1, unknown];
+    let l2: List<Maybe<int>> = [1, unknown];
+    let l3: List<Maybe<int>> = [1, 2];
+    let tup1: (int, Maybe<int>) = (7, unknown);
+    let tup2: (int, Maybe<int>) = (7, unknown);
+    let tup3: (int, Maybe<int>) = (7, 8);
+    let m1: Maybe<Pair> = unknown;
+    let m2: Maybe<Pair> = unknown;
+    let m3: Maybe<Pair> = p1;
+    EqChecks {
+        pair_eq: p1 == p2,
+        pair_ne: p1 != p3,
+        enum_eq: t1 == t2 && t1 != Tag::Empty && r1 == r2,
+        list_eq: l1 == l2,
+        list_ne: l1 != l3,
+        tuple_eq: tup1 == tup2,
+        tuple_ne: tup1 != tup3,
+        maybe_unk_eq: m1 == m2,
+        maybe_unk_ne: m1 != m2,
+        maybe_unk_some: m1 == m3,
+    }
+}
+
+modify insert_order_struct(row: NewOrder) {
+    orders.insert(row)
+}
+
+modify insert_order_struct_ignore(row: NewOrder) {
+    orders.insert(row).on_conflict()
+}
+
+modify insert_order_shorthand(id: int, amount: int) {
+    orders.insert({ id, amount })
+}
+
+modify insert_raw_type(id: int, val: text) {
+    r#type.insert({ id, r#type: val })
+}
+
+suite s {
+    db d {
+        orders {
+            { id: 1, amount: { let id = 2; let amount = 8; sum_fields(NewOrder { id, amount }) } },
+        }
+        r#type {
+            { id: 2, r#type: "b" },
+        }
+        users {
+            { id: 1, name: "alice", secret: "s3cr3t" },
+            { id: 2, name: "bob", secret: "hush" },
+        }
+    }
+
+    test struct_shorthand_raw_ident_eq_and_rowof() using d {
+        assert_eq(insert_order_struct(NewOrder { id: 2, amount: 20 }), 1);
+        assert_eq(insert_order_struct_ignore(NewOrder { id: 2, amount: 999 }), 0);
+        assert_eq(insert_order_shorthand(3, 30), 1);
+
+        let id = 4;
+        let amount = 40;
+        seed orders { { id, amount } };
+        assert_eq(all_orders(), [
+            { id: 1, amount: 10 },
+            { id: 2, amount: 20 },
+            { id: 3, amount: 30 },
+            { id: 4, amount: 40 },
+        ]);
+        assert_eq(project_shorthand_text("override", "redacted"), [
+            { name: "override", secret: "redacted" },
+        ]);
+
+        let one_rec = { id, };
+        let blk_val = { id };
+        assert_eq(one_rec, { id: 4 });
+        assert_eq(blk_val, 4);
+
+        seed r#type { { id: 1, r#type: "a" } };
+        assert_eq(insert_raw_type(3, "c"), 1);
+        assert_eq(sorted_types(), [
+            { id: 1, r#type: "a" },
+            { id: 2, r#type: "b" },
+            { id: 3, r#type: "c" },
+        ]);
+
+        assert_eq(public_users(), [
+            { id: 1, name: "alice" },
+            { id: 2, name: "bob" },
+        ]);
+
+        assert_eq(script_eq_checks(), EqChecks {
+            pair_eq: true,
+            pair_ne: true,
+            enum_eq: true,
+            list_eq: true,
+            list_ne: true,
+            tuple_eq: true,
+            tuple_ne: true,
+            maybe_unk_eq: unknown,
+            maybe_unk_ne: unknown,
+            maybe_unk_some: unknown,
+        });
+        let p_a = Pair { a: 9, b: unknown };
+        let p_b = Pair { a: 9, b: unknown };
+        let m_unk: Maybe<Pair> = unknown;
+        assert_eq(p_a == p_b, true);
+        assert_eq(p_a != Pair { a: 9, b: "y" }, true);
+        assert_eq(m_unk == m_unk, unknown);
+        assert_eq(m_unk != p_a, unknown);
+    }
+}
+"#;
+    assert_suite_passes_ddl_map(&Backend::ALL, ddl_for, all_src);
+
+    // Numeric bare shorthand `{ id, amount }` in `map` without a WHERE parameter runs on SQLite,
+    // MariaDB, and MySQL (PostgreSQL requires an explicit cast on bare `$N` `int` SELECT params).
+    let map_int_shorthand_src = r#"
+import schema::orders;
+
+query project_shorthand(id: int, amount: int) {
+    orders.filter(\o -> o.id == 2).map(\_o -> { id, amount })
+}
+
+suite s {
+    db d { orders { { id: 2, amount: 20 } } }
+    test map_int_shorthand() using d {
+        assert_eq(project_shorthand(2, 77), [{ id: 2, amount: 77 }]);
+    }
+}
+"#;
+    assert_suite_passes_ddl_map(
+        &[Backend::Sqlite, Backend::Mariadb, Backend::Mysql],
+        ddl_for,
+        map_int_shorthand_src,
+    );
+    assert!(
+        run_compile_only(Backend::Postgres, ddl_for(Backend::Postgres), map_int_shorthand_src)
+            .is_ok()
+    );
+
+    // Numeric bare shorthand `{ id, amount }` in `map` combined with a WHERE parameter runs on
+    // SQLite (MySQL/MariaDB emit FROM before SELECT with positional `?`, swapping bindings).
+    let map_int_filter_param_src = r#"
+import schema::orders;
+
+query project_shorthand(id: int, amount: int) {
+    orders.filter(\o -> o.id == id).map(\_o -> { id, amount })
+}
+
+suite s {
+    db d { orders { { id: 2, amount: 20 } } }
+    test map_int_shorthand_with_filter_param() using d {
+        assert_eq(project_shorthand(2, 77), [{ id: 2, amount: 77 }]);
+    }
+}
+"#;
+    assert_suite_passes_ddl_map(&[Backend::Sqlite], ddl_for, map_int_filter_param_src);
+
+    // SQLite & PG: `insert(struct)` with targeted `.on_conflict` and `.returning(...).first()/.one()`.
+    let returning_src = r#"
+import schema::orders;
+
+struct NewOrder { id: int, amount: int }
+
+modify upsert_first(row: NewOrder) -> mod First<{ id: int, amount: int }> {
+    orders
+        .insert(row)
+        .on_conflict(:id, \(e, x) -> e { amount: e.amount + x.amount })
+        .returning(\r -> { r.id, r.amount })
+        .first()
+}
+
+modify upsert_one(row: NewOrder) -> mod One<{ id: int, amount: int }> {
+    orders
+        .insert(row)
+        .on_conflict(:id, \(e, x) -> e { amount: e.amount + x.amount })
+        .returning(\r -> { r.id, r.amount })
+        .one()
+}
+
+modify upsert_skip_first(row: NewOrder) -> mod First<{ id: int, amount: int }> {
+    orders.insert(row).on_conflict(:id).returning(\r -> { r.id, r.amount }).first()
+}
+
+suite s {
+    db d {
+        orders { { id: 1, amount: 10 } }
+    }
+
+    test struct_insert_on_conflict_returning() using d {
+        assert_eq(upsert_first(NewOrder { id: 1, amount: 5 }), { id: 1, amount: 15 });
+        assert_eq(upsert_one(NewOrder { id: 2, amount: 25 }), { id: 2, amount: 25 });
+        assert_eq(upsert_skip_first(NewOrder { id: 1, amount: 999 }), unknown);
+    }
+}
+"#;
+    assert_suite_passes_ddl_map(&[Backend::Sqlite, Backend::Postgres], ddl_for, returning_src);
+
+    // MySQL & MariaDB: `insert(struct)` with untargeted `.on_conflict(\(e, x) -> ...)`.
+    let mysql_upsert_src = r#"
+import schema::orders;
+
+struct NewOrder { id: int, amount: int }
+
+query all_orders() { orders.sort(:id asc).map(\o -> { o.id, o.amount }) }
+
+modify upsert_order(row: NewOrder) {
+    orders.insert(row).on_conflict(\(e, x) -> e { amount: e.amount + x.amount })
+}
+
+suite s {
+    db d {
+        orders { { id: 1, amount: 10 } }
+    }
+
+    test struct_insert_on_conflict_update() using d {
+        let _ = upsert_order(NewOrder { id: 1, amount: 5 });
+        let _ = upsert_order(NewOrder { id: 2, amount: 25 });
+        assert_eq(all_orders(), [{ id: 1, amount: 15 }, { id: 2, amount: 25 }]);
+    }
+}
+"#;
+    assert_suite_passes_ddl_map(&[Backend::Mariadb, Backend::Mysql], ddl_for, mysql_upsert_src);
+
+    // Confirm bare shorthand `{ id, amount }` in a `db` row parses as identifier lookup (not syntax error).
+    let db_shorthand_run = run_suite_cli(
+        Backend::Sqlite,
+        ddl_for(Backend::Sqlite),
+        "suite s { db d { orders { { id, amount } } } }",
+        None,
+    )
+    .expect("sqlite suite run");
+    assert!(
+        !db_shorthand_run.success,
+        "expected unbound identifier error for bare shorthand in db row"
+    );
+    assert!(
+        db_shorthand_run.stderr.contains("id") && !db_shorthand_run.stderr.contains("expected `:`"),
+        "expected identifier resolution rather than syntax error, got:\n{}",
+        db_shorthand_run.stderr
+    );
+}
